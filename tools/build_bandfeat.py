@@ -14,8 +14,9 @@ import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "src"))
 import bandfeat                                                    # noqa: E402
+from app_paths import data_root
 
-LOCAL = os.path.join(os.environ["LOCALAPPDATA"], "AutoVJ")
+LOCAL = str(data_root())
 CFG = os.path.join(LOCAL, "config.json")
 
 cfg = json.load(open(CFG, encoding="utf-8"))

@@ -35,7 +35,9 @@ _EXCL_MODULES = [
     "engine", "beatgrid", "tagger", "genie", "match_engine", "colorfx",
     "postprocess", "glctx", "phrase_bt", "dxvnative", "music_cover",
     "music_meta", "genre_keywords", "genre_lookup", "genre_visual_default",
-    "charge_engine", "stallwatch", "output_window", "ui_main", "panels",
+    "charge_engine", "stallwatch", "output_window", "ui_main",
+    "ui_workers", "ui_widgets", "music_workflows", "media_workflows",
+    "multistage_controller", "settings_output_controller", "panels",
     "hotkeys", "theme", "i18n", "i18n_map", "beatgrid",
     # PySide6 未用模块
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",

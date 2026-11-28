@@ -41,6 +41,10 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 import numpy as np
+if __package__:
+    from .tempo import BPM_MIN, BPM_MAX, fast_feature_bpm
+else:  # Preserve the standalone self-test entry point.
+    from tempo import BPM_MIN, BPM_MAX, fast_feature_bpm
 
 log = logging.getLogger("ercue.model.bpm_core")
 
@@ -48,14 +52,13 @@ log = logging.getLogger("ercue.model.bpm_core")
 # 常量（★ 与 AutoVJ/src/beatgrid.py 逐值一致 —— 不要改）
 # ==========================================================================
 SR_TARGET = 22050          # 分析用采样率（节拍信息都在 20Hz~10kHz；比 44.1k 省一半）
-HOP = 1024                 # STFT 步长（22050 下 ≈ 46 ms）
+HOP = 512                  # STFT 步长（22050 下 ≈ 23 ms，与演出端一致）
 WIN = 2048                 # STFT 窗长（≈ 93 ms）
 
 F_LOW = (30.0, 200.0)      # kick / 低音
 F_MID = (200.0, 2000.0)    # 人声 / 主奏
 F_HIGH = (2000.0, 9000.0)  # hihat
 
-BPM_MIN, BPM_MAX = 60.0, 200.0
 BPM_PRIOR = (110.0, 210.0)  # 与 AutoVJ beatgrid.py 同步（2026-11-18）
 
 # VirtualDJ 库路径不硬编码，统一由 `vdj_db_path()` 自动探测（与 beatgrid 同名常量）。
@@ -580,8 +583,9 @@ def detect_bpm(mono, sr, maxsec=180.0, vdj=None, path="", dur=None):
         x, sr = resample(x, sr, SR_TARGET)
         f = features(x, sr)
         env = onset_env(f, "mix")
-        peaks = scan_bpm(f, env)
+        peaks = scan_bpm(f, env, topk=8)
         bpm, score = pick_bpm(peaks)
+        bpm = fast_feature_bpm(f, peaks) or bpm
         if bpm <= 0:
             return NO_BPM, 0.0, [], ""
         return float(bpm), float(score), [(float(b), float(s)) for b, s in peaks[:4]], "audio"
@@ -596,7 +600,7 @@ def detect_bpm(mono, sr, maxsec=180.0, vdj=None, path="", dur=None):
 def selftest() -> bool:
     """零 Qt 自检：常量与 AutoVJ 一致 + 合成 click track 能识别出正确 BPM。"""
     assert (SR_TARGET, HOP, WIN, BPM_MIN, BPM_MAX, BPM_PRIOR) == \
-        (22050, 1024, 2048, 60.0, 200.0, (110.0, 210.0)), "常量被改动（必须与 AutoVJ 一致）"
+        (22050, 512, 2048, 60.0, 300.0, (110.0, 210.0)), "常量被改动（必须与 AutoVJ 一致）"
     assert F_LOW == (30.0, 200.0) and F_MID == (200.0, 2000.0) and F_HIGH == (2000.0, 9000.0)
 
     # 合成 128 BPM 的 click track（44.1k / 60 秒）：每拍一个短促低频敲击

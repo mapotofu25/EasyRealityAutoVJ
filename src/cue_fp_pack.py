@@ -48,6 +48,7 @@
    `ingest_sheet()` 本身是同步实现（供后台线程与单测直接调用）。
 """
 from __future__ import annotations
+from app_paths import storage_join
 
 import hashlib
 import json
@@ -58,6 +59,7 @@ import threading
 import time
 import zipfile
 import zlib
+from song_identity import local_song_id
 
 # ==========================================================================
 # 常量（★ 两端契约）
@@ -130,6 +132,25 @@ def blob_name(fp_id) -> str:
 # ==========================================================================
 # 解包（★ 绝不抛）
 # ==========================================================================
+def pack_hashes(hashes):
+    """Encode the existing ERFP v1 format; invalid rows fail without dropping data."""
+    body = bytearray()
+    count = 0
+    for hash_hex, offset in hashes:
+        raw = bytes.fromhex(hash_hex)
+        if len(raw) != HASH_BYTES or type(offset) is not int:
+            raise ValueError("Invalid fingerprint row")
+        body.extend(raw)
+        body.extend(struct.pack("<i", offset))
+        count += 1
+        if count > MAX_RECORDS:
+            raise ValueError("Too many fingerprint rows")
+    if not count:
+        return b""
+    header = struct.pack("<4sBBHI", MAGIC, VERSION, HASH_HEX_LEN, RESERVED, count)
+    return zlib.compress(header + body, COMPRESS_LEVEL)
+
+
 def unpack_hashes(blob):
     """完整文件字节 → `[(hash_hex_str, offset_int), ...]`；**校验失败才 ⇒ `None`**。
 
@@ -419,7 +440,7 @@ def default_db_path() -> str:
     """指纹库默认位置（与 `ui_main._init_recognizer` 同一处：`app_base_dir()/fingerprints.db`）。"""
     try:
         from config import app_base_dir
-        return os.path.join(app_base_dir(), DB_FILE)
+        return storage_join(app_base_dir(), DB_FILE)
     except Exception:                                            # noqa: BLE001
         return ""
 
@@ -652,7 +673,7 @@ def match_pack_local(cfg, db, pkg_path, min_ratio=None):
     for p in lib:
         if isinstance(p, str) and p:
             try:
-                by_sid[int(hashlib.md5(p.encode("utf-8")).hexdigest()[:8], 16)] = p
+                by_sid[local_song_id(p, (cfg["music_meta"] or {}).get(p))] = p
             except Exception:                                    # noqa: BLE001
                 continue
     ratio_min = DEFAULT_SAME_RATIO if min_ratio is None else float(min_ratio)

@@ -23,6 +23,7 @@ r"""波形峰值包络（**数据层，零 Qt**）—— 把整轨音频压成�
 可离线自检：`python -m waveform`
 """
 from __future__ import annotations
+from app_paths import storage_join
 
 import hashlib
 import json
@@ -117,7 +118,7 @@ def _base_dir():
     """数据目录：源码运行=项目根；打包 exe=%LOCALAPPDATA%/AutoVJ。不可用退系统临时目录。"""
     try:
         from config import app_base_dir
-        return os.path.join(app_base_dir(), "waveforms")
+        return storage_join(app_base_dir(), "waveforms")
     except Exception:                                      # noqa: BLE001
         return os.path.join(tempfile.gettempdir(), "eravj_waveforms")
 
@@ -139,9 +140,9 @@ def waveform_cache_key(path, cps=CPS_DEFAULT):
     return hashlib.sha1(token.encode("utf-8", "replace")).hexdigest()[:24]
 
 
-def waveform_cache_path(path, cps=CPS_DEFAULT):
+def waveform_cache_path(path, cps=CPS_DEFAULT, *, cache_dir=None):
     """本地 `.wj` 缓存文件路径（不保证目录已建，写时 `waveform_save` 会建）。"""
-    d = _base_dir()
+    d = str(cache_dir) if cache_dir is not None else _base_dir()
     try:
         os.makedirs(d, exist_ok=True)
     except OSError:
@@ -149,13 +150,13 @@ def waveform_cache_path(path, cps=CPS_DEFAULT):
     return os.path.join(d, waveform_cache_key(path, cps) + ".wj")
 
 
-def waveform_save(path, wf):
+def waveform_save(path, wf, *, cache_dir=None):
     """把 waveform 写成本地 `.wj`（原子替换）。返回是否成功。"""
     try:
         blob = waveform_encode(wf)
         if not blob:
             return False
-        p = waveform_cache_path(path, (wf or {}).get("cps") or CPS_DEFAULT)
+        p = waveform_cache_path(path, (wf or {}).get("cps") or CPS_DEFAULT, cache_dir=cache_dir)
         d = os.path.dirname(p)
         if d and not os.path.isdir(d):
             os.makedirs(d, exist_ok=True)
@@ -168,10 +169,10 @@ def waveform_save(path, wf):
         return False
 
 
-def waveform_load(path, cps=CPS_DEFAULT):
+def waveform_load(path, cps=CPS_DEFAULT, *, cache_dir=None):
     """读本地 `.wj` 缓存 → waveform dict（没有/损坏/版本不符返回 None）。"""
     try:
-        p = waveform_cache_path(path, cps)
+        p = waveform_cache_path(path, cps, cache_dir=cache_dir)
         if not os.path.isfile(p):
             return None
         with open(p, "rb") as f:

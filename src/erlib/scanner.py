@@ -26,6 +26,8 @@ r"""erlib **扫描核心** —— 复用 ERAVJ 主程序的模块，产出**只�
 主程序实测：1/4/8 线程 = 2.94/2.53/2.45 秒·首，**加速只有 1.16~1.20×**
 （瓶颈是磁盘 IO + 内存带宽）。erlib 默认 `min(4, 核数//4)` —— 够用且不抢机器资源。
 """
+from app_paths import data_root
+from app_paths import storage_join
 
 import io
 import os
@@ -176,6 +178,30 @@ class Scanner:
     # ---------------- 单首 ----------------
     def scan_one(self, path):
         """返回 `(sid, meta_dict, fps, cover_bytes, waveform)`；失败抛异常（调用方吞）。"""
+        from pathlib import Path
+        from app_paths import runtime_root
+        from asset_metadata import companion_path
+        from analysis_library import AnalysisLibrary
+        from audio_companions import read_result, publish_result
+        library = AnalysisLibrary(runtime_root())
+        if not getattr(self, "_force_companion", False) and companion_path(Path(path)).is_file():
+            try:
+                metadata, automatic, manual, hashes = read_result(path, library, lambda: self._stop)
+                if hashes:
+                    restored = dict(automatic, **manual)
+                    if "grid_manual" in restored:
+                        restored["manual"] = restored["grid_manual"]
+                    restored.update(src_path=os.path.abspath(path), file_name=os.path.basename(path),
+                                    rel_path=os.path.relpath(path, self.root) if self.root else os.path.basename(path))
+                    with self._stats_lock:
+                        self.stats["reused"] = self.stats.get("reused", 0) + 1
+                    return (automatic["song_id"], restored, hashes, metadata.components.get("cover.jpg"),
+                            metadata.json_component("waveform.json") if "waveform.json" in metadata.components else None)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                with self._stats_lock:
+                    self.stats.setdefault("companion_errors", []).append((os.path.basename(path), str(exc)))
         self._ensure()
         from erlib.format import song_id_of
         t0 = time.perf_counter()
@@ -256,8 +282,7 @@ class Scanner:
                     if not _seg_mode:
                         try:
                             import json as _json
-                            _sp = os.path.join(os.environ.get("LOCALAPPDATA") or "",
-                                               "AutoVJ", "erlib_settings.json")
+                            _sp = storage_join(str(data_root()), "erlib_settings.json")
                             with io.open(_sp, "r", encoding="utf-8") as _sf:
                                 _seg_mode = str((_json.load(_sf) or {}).get("seg_mode")
                                                 or "").strip().lower()
@@ -399,7 +424,21 @@ class Scanner:
             "sections": secs or [],
             "sections_raw": secs_raw or [],
         }
-        return song_id_of(path), meta, fps, cover_bytes, wf
+        sid = song_id_of(path)
+        try:
+            portable = dict(meta)
+            portable.pop("src_path", None)
+            portable.pop("rel_path", None)
+            portable["song_id"] = sid
+            status = publish_result(path, library, portable, fingerprints=fps, cover=cover_bytes,
+                                    waveform=wf, cancelled=lambda: self._stop)
+            if status != "synced":
+                self.stats.setdefault("companion_errors", []).append((os.path.basename(path), status))
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            self.stats.setdefault("companion_errors", []).append((os.path.basename(path), str(exc)))
+        return sid, meta, fps, cover_bytes, wf
 
     # ---------------- 整目录 / 显式文件列表（串行） ----------------
     def scan_tree(self, root, writer, progress_every=1):
@@ -422,6 +461,7 @@ class Scanner:
           把循环抽到这里，两种入口共用同一套扫描/落库逻辑（保证结果一致）。
         """
         done_ids = set() if force else (writer.existing_ids() if writer is not None else set())
+        self._force_companion = bool(force)
         from erlib.format import song_id_of
         todo = []
         for p in paths:

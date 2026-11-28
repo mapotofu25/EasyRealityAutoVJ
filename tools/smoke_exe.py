@@ -40,8 +40,9 @@ EXE = os.path.join(ROOT, DIST_NAME, "EasyRealityAutoVJ", "EasyRealityAutoVJ.exe"
 
 
 def _default_log():
-    return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
-                        "AutoVJ", "startup_error.log")
+    root = os.environ.get("AUTO_VJ_DATA_DIR") or os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "AutoVJ")
+    return os.path.join(root, "logs", "startup_error.log")
 
 
 def _dist_pids():
@@ -130,11 +131,16 @@ def main():
             pass
         env = os.environ.copy()
         env["LOCALAPPDATA"] = data_root
+        # Override inherited roots as well: LOCALAPPDATA alone no longer isolates
+        # the versioned storage, and startup failures now live under logs/.
+        env["AUTO_VJ_DATA_DIR"] = os.path.join(data_root, "AutoVJ")
+        for name in ("AUTOVJ_AUTO_START", "AUTOVJ_APPLY_OUTPUT", "AUTOVJ_OPEN_OUT_WIN"):
+            env.pop(name, None)
         # ★★ 关键：单实例锁在 `tempfile.gettempdir()`（= TEMP/TMP）里，不在 LOCALAPPDATA。
         #   不隔离它，用户正开着的实例就会挡住冒烟 ⇒ 进程秒退、误报「结果不可信」。
         env["TEMP"] = data_root
         env["TMP"] = data_root
-        log = os.path.join(data_root, "AutoVJ", "startup_error.log")
+        log = os.path.join(env["AUTO_VJ_DATA_DIR"], "logs", "startup_error.log")
         print("隔离模式：临时数据目录 = %s" % data_root)
         print("  ★ 不结束你正在运行的实例；结束时只关本次启动的进程")
         print("  ★ 已隔离 TEMP/TMP ⇒ 单实例锁不与用户实例冲突")

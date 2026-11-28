@@ -19,19 +19,29 @@
     4. 每次 `processEvents()` 之后检查有没有异常被吞进 `ui_stall.log`
 """
 import os
+import re
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # 隔离：配置/日志都写到临时目录，绝不碰用户真实 data
-_DATA = tempfile.mkdtemp(dir=tempfile.gettempdir(), prefix="smoke_mw_")
+_stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d-%H-%M")
+_workspace = os.environ.get("AUTO_VJ_TEST_WORKSPACE") or os.path.join(
+    ROOT, ".agent", "workspace", _stamp + "-ui-smoke")
+os.makedirs(_workspace, exist_ok=True)
+_DATA = tempfile.mkdtemp(dir=_workspace, prefix="smoke_mw_")
 os.environ["LOCALAPPDATA"] = _DATA
+os.environ["AUTO_VJ_DATA_DIR"] = _DATA
+os.environ["TEMP"] = _DATA
+os.environ["TMP"] = _DATA
+from data_migration import migrate_data
+migrate_data(_DATA)
 
 import config as CFG                                             # noqa: E402
 
-CFG.CONFIG_FILE = os.path.join(_DATA, "config.json")
 
 from PySide6.QtWidgets import QApplication                        # noqa: E402
 
@@ -55,7 +65,8 @@ def pump(n=8):
 
 def stall_log_path():
     try:
-        return os.path.join(str(CFG.app_base_dir()), "ui_stall.log")
+        from app_paths import storage_join
+        return storage_join(CFG.app_base_dir(), "ui_stall.log")
     except Exception:                                             # noqa: BLE001
         return os.path.join(_DATA, "ui_stall.log")
 
@@ -66,6 +77,468 @@ def stall_log_text():
             return f.read()
     except FileNotFoundError:
         return ""
+
+
+def check_ui_copy(window):
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QMessageBox
+    from PySide6.QtCore import QTimer
+    from i18n import T
+    from cue_page import CueSheetPanel
+
+    panel = window.findChild(CueSheetPanel)
+    ck("文案：码表页存在", panel is not None)
+    if panel is None:
+        return
+    screenshots = os.path.join(_DATA, "ui-copy")
+    os.makedirs(screenshots, exist_ok=True)
+    sample = os.path.join(_DATA, "keep-original.ercue")
+    with open(sample, "wb") as stream:
+        stream.write(b"cancelled deletion fixture")
+    for language, code in ((0, "zh"), (1, "en"), (0, "zh-return")):
+        window.switch_lang(language)
+        pump(2)
+        ck("文案：素材库 " + code, window.lbl_lib2_desc.text() == T(
+            "双击素材发送到当前图层。拖放请在演出台操作。"))
+        ck("文案：音乐曲库 " + code, window.lbl_p2_desc.text() == T(
+            "导入音乐并扫描 BPM、节拍网格和能量段落。"))
+        ck("文案：码表 " + code, panel.lbl_desc.text() == T(
+            "管理已导入的 Cue 包。编辑请使用 EasyRealityCue。"))
+        section = window.settings._sections["逐拍交替（仅前景 · 仅 Drop）"]
+        section.retranslate()
+        ck("文案：Drop 标题与配置兼容 " + code,
+           section.btn.text() == T("Drop 段交替"))
+        ck("文案：Drop 规则 " + code, window.settings.chk_beat_alt.toolTip() == T(
+            "仅前景层，仅 Drop 段；无能量段落数据时不触发。每个新 Drop 段更换素材对，段内按 A/B 交替。背景层沿用原切换方式。"))
+        seen = []
+        def cancel(box):
+            seen.append((box.text(), box.informativeText()))
+            ck("文案：删除默认取消 " + code,
+               box.defaultButton() == box.button(QMessageBox.No))
+            ck("文案：删除确认截图 " + code, box.grab().save(
+                os.path.join(screenshots, code + "-delete-confirmation.png")))
+            box.button(QMessageBox.No).click()
+        with patch.object(panel, "_sel_paths", return_value=[sample]), \
+                patch.object(panel, "_entry_for", return_value={"path": sample}):
+            QTimer.singleShot(0, lambda: cancel(QApplication.activeModalWidget()))
+            panel.on_remove()
+        ck("文案：删除后果 " + code, len(seen) == 1 and seen[0][1] == T(
+            "将清理已解压的临时文件，不会删除原始 .ercue 文件。"))
+        ck("文案：取消删除保留文件 " + code, os.path.isfile(sample))
+        for page in range(4):
+            window.switch_page(page, save=False)
+            pump(2)
+            ck("文案：页面截图 %s %d" % (code, page), window.grab().save(
+                os.path.join(screenshots, "%s-page-%d.png" % (code, page))))
+    window.switch_page(0, save=False)
+
+
+def check_live_section_status(window):
+    """Exercise the real status refresh without changing capture or scheduling."""
+    import time
+    from unittest.mock import patch
+    from i18n import lang, set_lang, Tf
+    from live_section_status import LiveSectionLabel
+
+    label = window.findChild(LiveSectionLabel, "currentSectionStatus")
+    ck("状态栏已接入独立实时段落显示", label is window.lbl_section)
+    previous_lang, previous_size = lang(), window.size()
+    previous = (window.engine.running, window.engine.mode,
+                window.engine.blackout, window.engine.freeze)
+    try:
+        for language in ("zh", "en"):
+            set_lang(language)
+            for name, shown in (("build", "Build-up"), ("drop", "Drop")):
+                snapshot = window.audio.state.snapshot()
+                snapshot.update(running=True, display_section={"label": name,
+                    "updated_at": time.perf_counter()})
+                with patch.object(window.audio.state, "snapshot", return_value=snapshot):
+                    window._update_status()
+                    window.resize(1280, 720)
+                    pump()
+                    ck("实时段落中英文刷新 %s %s" % (language, name),
+                       label.text() == Tf("段落：{}", shown))
+                    ck("实时段落完整可见 %s %s" % (language, name), label.isVisible()
+                       and label.width() >= label.sizeHint().width()
+                       and window.statusBar().rect().contains(label.geometry()))
+                    if name == "drop":
+                        label.grab().save(os.path.join(_DATA, "live-section-%s.png" % language))
+                        window.grab().save(os.path.join(_DATA, "live-section-window-%s.png" % language))
+        ck("段落显示不改变演出控制状态", previous == (window.engine.running,
+           window.engine.mode, window.engine.blackout, window.engine.freeze))
+    finally:
+        set_lang(previous_lang)
+        window.resize(previous_size)
+        window._update_status()
+
+
+def check_bpm_and_switch_status(window):
+    from i18n import lang, set_lang
+
+    previous_lang = lang()
+    original_engine = window.engine
+    audio_snapshot, engine_snapshot = window.audio.state.snapshot, original_engine.ui_snapshot
+    previous = (window._bpm_lib_hold, window._bpm_last_display)
+    class StatusEngine:
+        def __getattr__(self, name):
+            return getattr(original_engine, name)
+    # Test display states without starting the real render/device pipeline.
+    window.engine = StatusEngine()
+    audio = dict(audio_snapshot(), lib_bpm=0., bpm_display=220., bpm=220., bpm_locked=True)
+    ui = dict(engine_snapshot() or {}, switch_cd=0, switch_kind="beat")
+    window.audio.state.snapshot = lambda: audio
+    window.engine.ui_snapshot = lambda: ui
+    try:
+        for language in ("zh", "en"):
+            set_lang(language)
+            window._bpm_lib_hold, window._bpm_last_display = (0., 0., -1), ""
+            audio.update(bpm_display=220., bpm=220.)
+            for running, paused, expected in (
+                (False, False, "未开始" if language == "zh" else "not started"),
+                (True, True, "自动切换已暂停" if language == "zh" else "Automatic switching paused"),
+                (True, False, "还有 0 拍切换" if language == "zh" else "0 beats to next switch"),
+            ):
+                window.engine.running, window.engine.pause_auto = running, paused
+                window._update_status()
+                hud = window.preview_panel.hud.text()
+                ck("预览实际切换状态 %s %s/%s" % (language, running, paused), expected in hud, hud)
+                if not running or paused:
+                    ck("侧栏实际切换状态 %s %s/%s" % (language, running, paused),
+                       expected in window.settings.lbl_cur_mode.text())
+                    ck("停止/暂停不显示虚假倒计时", "0 拍切换" not in hud and "beats to switch" not in hud)
+            audio.update(bpm_display=0., bpm=0., analysis_epoch=1)
+            window._update_status()
+            ck("状态栏和预览在重新分析期间保持 BPM %s" % language,
+               "BPM ≈220" in window.lbl_bpm.text() and "BPM ≈220" in window.preview_panel.hud.text())
+    finally:
+        window.audio.state.snapshot, window.engine = audio_snapshot, original_engine
+        window._bpm_lib_hold, window._bpm_last_display = previous
+        set_lang(previous_lang)
+        window._update_status()
+
+
+def check_live_hover(window):
+    """Dispatch viewport events through MainWindow, using a real isolated video."""
+    import time
+    import av
+    import numpy as np
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QListWidgetItem
+    from media_manager import MediaItem
+
+    path = os.path.join(_DATA, "hover-实时.mkv")
+    with av.open(path, "w") as container:
+        stream = container.add_stream("ffv1", rate=12)
+        stream.width, stream.height, stream.pix_fmt = 64, 40, "bgra"
+        for index in range(12):
+            pixels = np.zeros((40, 64, 4), dtype=np.uint8)
+            pixels[:, :, 0], pixels[:, :, 3] = 30 + index * 15, 100
+            for packet in stream.encode(av.VideoFrame.from_ndarray(pixels, format="rgba")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    window._setup_preview()
+    item = QListWidgetItem("live hover fixture")
+    item.setData(Qt.UserRole, MediaItem(path))
+    window.grid.addItem(item)
+    pump()
+    viewport = window.grid.viewport()
+    position = window.grid.visualItemRect(item).center()
+
+    def move():
+        app.sendEvent(viewport, QMouseEvent(QEvent.Type.MouseMove, QPointF(position),
+            QPointF(viewport.mapToGlobal(position)), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+
+    def wait(predicate, timeout=4):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pump(1)
+            if predicate():
+                return True
+            time.sleep(.01)
+        return False
+
+    move()
+    ck("悬停延迟：未立即启动视频", not window._preview_card.isVisible()
+       and window._preview_hover_timer.isActive())
+    card = window._preview_card
+    ready = wait(lambda: card.isVisible() and not card.pic.pixmap().isNull())
+    ck("悬停事件：实时视频已显示", ready)
+    if ready:
+        first = card.pic.pixmap().toImage().pixelColor(0, 0).red()
+        ck("悬停事件：画面持续推进", wait(
+            lambda: card.pic.pixmap().toImage().pixelColor(0, 0).red() != first))
+    app.sendEvent(viewport, QEvent(QEvent.Type.Leave))
+    ck("离开素材：隐藏并释放解码器", not card.isVisible() and wait(lambda: card._decoder.idle))
+    move()
+    ck("重新进入同一素材：可再次预览", window._preview_hover_timer.isActive()
+       and wait(lambda: card.isVisible()))
+    window._hide_preview()
+    ck("关闭悬停：后台已停止当前素材", wait(lambda: card._decoder.idle))
+
+
+def check_library_filters(window):
+    """Exercise actual combo popups with 625 icon-bearing MediaItems in both grids."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QIcon, QPixmap
+    from PySide6.QtTest import QSignalSpy, QTest
+    from shiboken6 import isValid
+    from media_manager import MediaItem
+
+    window.set_role_filter(0)
+    window.set_dyn_filter(0)
+    window.set_kind_filter(0)
+    window.lib_kw, window.lib_favorite_paths = "", None
+    pixmap = QPixmap(32, 18)
+    pixmap.fill(QColor("#4090c0"))
+    icon = QIcon(pixmap)
+    items = []
+    for index in range(625):
+        path = os.path.join(_DATA, "filter-%03d.mov" % index)
+        with open(path, "wb") as stream:
+            stream.write(b"isolated library fixture")
+        item = MediaItem(path)
+        item.kind = "image" if index % 5 == 0 else "video"
+        item.roles = {"fg": index % 2 == 0, "bg": index % 2 != 0}
+        item.scanned = True
+        item.tags = [ui_main.DYNAMIC_HIGH if index % 2 == 0 else ui_main.DYNAMIC_LOW]
+        item.icon_cached = lambda *args: icon
+        items.append(item)
+    window.library = {item.path: item for item in items}
+    pump()
+    for grid, label in ((window.grid, window.lbl_lib_count), (window.grid_full, window.lbl_lib_count2)):
+        window._populate_grid(grid, label)
+    original = {grid: {grid.item(index).data(Qt.UserRole).path: grid.item(index)
+                      for index in range(grid.count())} for grid in (window.grid, window.grid_full)}
+    spies = [(QSignalSpy(grid.model().modelReset), QSignalSpy(grid.model().rowsRemoved)) for grid in original]
+
+    def choose(combo, index):
+        combo.showPopup()
+        pump(1)
+        view = combo.view()
+        QTest.keyClick(view, Qt.Key_Home)
+        for _ in range(index):
+            QTest.keyClick(view, Qt.Key_Down)
+        QTest.keyClick(view, Qt.Key_Return)
+        pump(3)
+        if combo.currentIndex() != index:
+            raise AssertionError("Combo popup did not choose index %d (actual %d)" % (index, combo.currentIndex()))
+
+    def visible(grid):
+        return [grid.item(index) for index in range(grid.count()) if not grid.item(index).isHidden()]
+
+    for page in (0, 1):
+        window.switch_page(page, save=False)
+        combo = window.role_combo if page == 0 else window.role_combo2
+        grid = window.grid if page == 0 else window.grid_full
+        label = window.lbl_lib_count if page == 0 else window.lbl_lib_count2
+        for index, expected in ((1, 313), (2, 312), (0, 625)):
+            choose(combo, index)
+            ck("625 素材：页面 %d 角色 %d 可见数正确" % (page, index),
+               len(visible(grid)) == expected and label.text() == "%d/625" % expected,
+               "index=%d visible=%d label=%s" % (combo.currentIndex(), len(visible(grid)), label.text()))
+        for _ in range(10):
+            for role in (1, 2, 0):
+                combo.setCurrentIndex(role)
+                pump(2)
+        for language in (1, 0):
+            window.switch_lang(language)
+            window.set_role_filter(1)
+            window.set_dyn_filter(3)
+            window.set_kind_filter(2)
+            window.lib_kw = "filter-"
+            window.lib_favorite_paths = {item.path for item in items[:20]}
+            window.refresh_grid()
+            pump(2)
+            ck("页面 %d 语言 %d：角色/动态/类型/搜索/收藏交集正确" % (page, language),
+               {row.data(Qt.UserRole).path for row in visible(grid)} ==
+               {item.path for item in items[:20] if item.roles["fg"] and item.kind == "video"})
+            window.set_role_filter(0)
+            window.set_dyn_filter(0)
+            window.set_kind_filter(0)
+            window.lib_kw, window.lib_favorite_paths = "", None
+            pump(2)
+        ck("页面 %d：重复筛选保留所有原生条目" % page,
+           all(isValid(row) and row.data(Qt.UserRole).path == path for path, row in original[grid].items()))
+    ck("筛选未发生 Qt 模型重置或条目删除", all(reset.count() == removed.count() == 0 for reset, removed in spies))
+    window.switch_page(0, save=False)
+    preview_row = original[window.grid][items[1].path]
+    items[1].playback_path = lambda: os.path.join(_DATA, "hover-实时.mkv")
+    window._preview_card.show_for(items[1], "filter during playback", window.grid.mapToGlobal(window.grid.rect().center()))
+    window._preview_pending = window._preview_item = preview_row
+    window._preview_hover_timer.start()
+    window.set_role_filter(1)
+    pump(3)
+    ck("筛选取消正在播放和待触发的悬停请求", not window._preview_card.isVisible()
+       and window._preview_pending is None and window._preview_item is None
+       and not window._preview_hover_timer.isActive() and isValid(preview_row))
+    window.set_role_filter(0)
+    pump(2)
+    row = original[window.grid][items[0].path]
+    window.grid.setCurrentItem(row)
+    row.setSelected(True)
+    window.set_role_filter(2)
+    pump(3)
+    ck("隐藏条目不再作为操作对象", not window._selected_clip_paths())
+    window.set_role_filter(0)
+    pump(2)
+    removed_path = items[0].path
+    del window.library[removed_path]
+    window.refresh_grid()
+    pump(2)
+    ck("移除素材只隐藏条目并释放 Media 引用", isValid(row) and row.isHidden() and row.data(Qt.UserRole) is None)
+    replacement = MediaItem(removed_path)
+    replacement.icon_cached = lambda *args: icon
+    window.library[removed_path] = replacement
+    window._append_grid_items([replacement])
+    ck("同路径重新导入没有重复条目", window.grid.count() == 625 and
+       sum(window.grid.item(index).data(Qt.UserRole) is replacement for index in range(625)) == 1)
+    window._populate_grid(window.grid_full, window.lbl_lib_count2, icons_only=True)
+    ck("图标刷新不重置模型", all(reset.count() == removed.count() == 0 for reset, removed in spies))
+
+
+def check_thumbnail_repair(window):
+    """Use real workers and main-window completion callbacks, including zero repairs."""
+    import time
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QImage
+    from media_manager import MediaItem, ThumbWorker
+
+    previous = window.library
+    window.switch_page(0, save=False)
+    image = QImage(160, 90, QImage.Format_ARGB32)
+    image.fill(QColor(30, 120, 180, 100))
+
+    def wait_done(worker):
+        deadline = time.monotonic() + 5
+        while worker.isRunning() and time.monotonic() < deadline:
+            pump(1)
+            time.sleep(.005)
+        if not worker.wait(1000):
+            raise AssertionError("Thumbnail worker did not stop")
+        pump(5)
+
+    try:
+        for mode in ("missing", "already-restored", "broken", "import"):
+            path = os.path.join(_DATA, "thumb-repair-%s.png" % mode)
+            if not image.save(path, "PNG"):
+                raise AssertionError("Could not write fixture")
+            item = MediaItem(path)
+            item.icon_cached(120, 68)
+            if mode == "already-restored":
+                if not image.save(item.thumb, "PNG"):
+                    raise AssertionError("Could not write cached fixture")
+            elif mode in ("broken", "import"):
+                with open(item.thumb, "wb") as stream:
+                    stream.write(b"broken PNG")
+            window.library = {path: item}
+            window.refresh_grid()
+            if mode == "import":
+                worker = ThumbWorker([item])
+                window.thumb_worker = worker
+                worker.done.connect(window._thumbs_done)
+                worker.start()
+            else:
+                window._start_thumb_backfill([item])
+                worker = window.thumb_backfill
+            wait_done(worker)
+            row = next(window.grid.item(index) for index in range(window.grid.count())
+                       if window.grid.item(index).data(Qt.UserRole) is item)
+            ck("缩略图完成回调 %s：无需再次筛选即可显示" % mode,
+               not row.icon().isNull() and not QImage(item.thumb).isNull()
+               and (mode != "already-restored" or not worker.completed_paths))
+    finally:
+        window.library = previous
+        window.refresh_grid()
+
+
+def check_emergency_import_button(w):
+    from types import SimpleNamespace
+    from i18n import lang, set_lang, T
+    from PySide6.QtWidgets import QPushButton
+    button = w.findChild(QPushButton, "skipImportVerification")
+    ck("应急校验按钮：默认隐藏", button is not None and button.isHidden())
+    previous = lang()
+    worker = getattr(w, "_import_worker", None)
+    old_status = w.lbl_status.text()
+    skipped = []
+    try:
+        w._import_worker = SimpleNamespace(isRunning=lambda: True,
+                                          skip_verification=lambda: skipped.append(True))
+        for language in ("zh", "en"):
+            set_lang(language)
+            w._import_in_progress = True
+            w._import_verification_skipped = False
+            button.setText(T("跳过校验"))
+            button.setEnabled(True)
+            button.show()
+            w._on_import_progress(2, 279, "DJSet background.mov", 10)
+            pump()
+            x = lambda widget: widget.mapTo(w.statusBar(), widget.rect().topLeft()).x()
+            ck("应急按钮位置：状态文字与 BPM 之间 (%s)" % language,
+               button.isVisible() and x(w.lbl_status) < x(button) < x(w.lbl_bpm)
+               and x(button) + button.width() <= w.statusBar().width())
+            ck("应急按钮文案 (%s)" % language,
+               button.text() == ("跳过校验" if language == "zh" else "Skip verification"))
+            for name, widget in (("window", w), ("statusbar", w.statusBar())):
+                ck("保存应急按钮截图 %s (%s)" % (name, language),
+                   widget.grab().save(os.path.join(_workspace, "skip-verification-%s-%s.png" % (language, name))))
+            button.click()
+            ck("应急按钮触发并禁止重复点击 (%s)" % language,
+               len(skipped) == (1 if language == "zh" else 2) and not button.isEnabled()
+               and w._import_verification_skipped)
+    finally:
+        set_lang(previous)
+        w._import_worker = worker
+        w._import_in_progress = False
+        w._import_verification_skipped = False
+        button.hide()
+        w.thumb_bar.hide()
+        w.lbl_status.setText(old_status)
+
+
+def check_tap_tempo(window):
+    from i18n import lang, set_lang, Tf
+    from tap_tempo import PerformanceTempo
+
+    controls = window.tempo_controls
+    previous_lang = lang()
+    previous_mode, previous_bpm = controls.mode.currentIndex(), controls.bpm.value()
+    original_engine = window.engine
+    original_request = original_engine._tempo_request
+    audio_snapshot, engine_snapshot = window.audio.state.snapshot, original_engine.ui_snapshot
+    try:
+        for language in ("zh", "en"):
+            set_lang(language)
+            window.retranslate_ui()
+            controls.mode.setCurrentIndex(0)
+            controls.estimator.reset()
+            for i in range(4):
+                controls.tap(100+i*60/220)
+            request = original_engine._tempo_request
+            ck("主窗敲拍接入拍钟 %s" % language,
+               request.mode == "hybrid" and abs(request.tap.bpm-220) < .01
+               and controls.button.text() == Tf("敲拍 {}", 4))
+            clock = PerformanceTempo()
+            clock.update(audio_snapshot(), request, request.tap.at)
+            tempo_ui = dict(engine_snapshot(), tempo=clock.status())
+            original_engine.ui_snapshot = lambda: tempo_ui
+            window._update_status()
+            ck("手动速度显示于状态栏和预览 %s" % language,
+               "220.0" in window.lbl_bpm.text() and "220.0" in window.preview_panel.hud.text())
+            ck("保存完整敲拍工具条 %s" % language,
+               window._top_bar_frame.grab().save(os.path.join(_workspace, "tap-topbar-%s.png" % language)))
+    finally:
+        original_engine.ui_snapshot = engine_snapshot
+        controls.mode.setCurrentIndex(previous_mode)
+        controls.bpm.blockSignals(True)
+        controls.bpm.setValue(previous_bpm)
+        controls.bpm.blockSignals(False)
+        controls.estimator.reset()
+        original_engine.request_tempo(original_request)
+        set_lang(previous_lang)
+        window.retranslate_ui()
 
 
 def main():
@@ -99,6 +572,26 @@ def main():
     ck("图层栈有行（layers_panel.rows 非空）",
        len(getattr(w.layers_panel, "rows", []) or []) >= 0,
        len(getattr(w.layers_panel, "rows", []) or []))
+
+    if os.environ.get("AUTOVJ_UI_COPY_ONLY") == "1":
+        check_ui_copy(w)
+        w.close()
+        pump(4)
+        bad = len(_results) - sum(_results)
+        print("UI_COPY: passed %d, failed %d" % (sum(_results), bad), flush=True)
+        if not bad:
+            print("SMOKE_OK", flush=True)
+        return 1 if bad else 0
+    check_emergency_import_button(w)
+    check_live_section_status(w)
+    check_bpm_and_switch_status(w)
+    check_tap_tempo(w)
+
+    from PySide6.QtWidgets import QScrollArea
+    from PySide6.QtCore import Qt
+    settings_scroll = w.findChild(QScrollArea, "stageSettingsScroll")
+    ck("设置区保留滚动条宽度", settings_scroll is not None
+       and settings_scroll.verticalScrollBarPolicy() == Qt.ScrollBarAlwaysOn)
 
     # ---- 3) 多屏：开 → 关 → 再开（BUG-1 那条路径） ----
     try:
@@ -135,11 +628,38 @@ def main():
         import traceback
         traceback.print_exc()
 
+    try:
+        check_live_hover(w)
+    except Exception as e:                                        # noqa: BLE001
+        ck("主窗口实时悬停接入无异常", False, "%s: %s" % (type(e).__name__, e))
+        import traceback
+        traceback.print_exc()
+
+    try:
+        check_library_filters(w)
+    except Exception as e:                                        # noqa: BLE001
+        ck("625 素材筛选接入无异常", False, "%s: %s" % (type(e).__name__, e))
+        import traceback
+        traceback.print_exc()
+
+    try:
+        check_thumbnail_repair(w)
+    except Exception as e:                                        # noqa: BLE001
+        ck("主窗口缩略图修复接入无异常", False, "%s: %s" % (type(e).__name__, e))
+        import traceback
+        traceback.print_exc()
+
     # ---- 4) 有没有被吞进 ui_stall.log 的异常 ----
     pump(6)
     txt = stall_log_text()
-    ck("没有新写入 ui_stall.log（无被吞的 UI 异常）", txt.strip() == "",
-       txt.strip()[:400])
+    # GPU lifecycle messages now share this log; retain all errors and non-render entries.
+    unexpected = "\n".join(
+        line for line in txt.splitlines()
+        if "[RENDER]" not in line
+        or re.search(r"Traceback|Error|Exception|失败|异常|卡顿|STALL", line, re.I)
+    )
+    ck("ui_stall.log 无异常（允许 GPU 生命周期记录）", not unexpected.strip(),
+       unexpected.strip()[:400])
 
     w.close()
     pump(4)

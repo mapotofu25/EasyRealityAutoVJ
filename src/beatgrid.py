@@ -33,6 +33,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 
 import numpy as np
+from tempo import BPM_MIN, BPM_MAX, fast_feature_bpm
 
 # --------------------------------------------------------------------------
 # 常量
@@ -69,7 +70,6 @@ F_HIGH = (2000.0, 9000.0)  # hihat
 BAND_EDGES = ((40.0, 80.0), (80.0, 160.0), (160.0, 320.0), (320.0, 640.0),
               (640.0, 1280.0), (1280.0, 2560.0), (2560.0, 5120.0), (5120.0, 11025.0))
 
-BPM_MIN, BPM_MAX = 60.0, 220.0   # 上限 220：Frenchcore/Uptempo 200~220 BPM（2026-10-27 高 BPM 支持）
 # ★★ 2026-10-29：上界 190 → **210**。
 #   实测（76 首带 VDJ 参照：老曲库 59 首 + `<曲库目录>/新建文件夹` 17 首）：
 #     190 ⇒ 老曲库 51/59、新目录 8/17，合计 59/76
@@ -1090,8 +1090,9 @@ def analyze_bpm_only(mono, sr):
     try:
         f = features(mono, sr)
         env = onset_env(f, "mix")
-        peaks = scan_bpm(f, env)
+        peaks = scan_bpm(f, env, topk=8)
         bpm, _ = pick_bpm(peaks)
+        bpm = fast_feature_bpm(f, peaks) or bpm
         return float(bpm or 0.0)
     except Exception:                                            # noqa: BLE001
         return 0.0
@@ -1213,14 +1214,17 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     #   所以：BPM 以**扫描**为主；Beat This 只负责它真正擅长的「哪一拍是小节头」。
     #   ⚠ 但仍保留"扫描不可信时听 Beat This"的退路（两者折叠分数差得多时）。
     if bt_used:
-        peaks = scan_bpm(f, env)          # 额外做一次扫描（约 0.4s），用于交叉校验
+        peaks = scan_bpm(f, env, topk=8)
         bpm_auto, _ = pick_bpm(peaks)
     elif (do_scan and not bt_used) or not bpm_hint:
-        peaks = scan_bpm(f, env)
+        peaks = scan_bpm(f, env, topk=8)
         bpm_auto, _ = pick_bpm(peaks)
     else:
         peaks, bpm_auto = [], (float(bpm_hint) if bpm_hint else 0.0)
 
+    fast_bpm = fast_feature_bpm(f, peaks) if peaks else 0.0
+    if fast_bpm:
+        bpm_auto = fast_bpm
     bpm = float(bpm_hint) if bpm_hint else bpm_auto
     if bpm <= 0:
         bpm = bpm_auto
@@ -1242,7 +1246,7 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     _bt_bpm = float(bpm_hint) if (bt_used and bpm_hint) else 0.0
     if bpm_auto > 0:
         bpm = bpm_auto
-    if _bt_bpm > 0 and bpm_auto > 0:
+    if not fast_bpm and _bt_bpm > 0 and bpm_auto > 0:
         _same = abs(_bt_bpm - bpm_auto) <= 0.03 * bpm_auto
         _p2 = _octave_norm(_bt_bpm, bpm_auto)
         _same_oct = abs(_p2 - bpm_auto) <= 0.03 * bpm_auto
@@ -1264,8 +1268,10 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     #     `Addicted 2 Love (Digi-Tizio Mix)` 的伪峰 143.55 得 4.31、真值 144.40 只有 2.38，
     #     于是 `pick_bpm` 在区间内挑到 152（1.955），实测 VDJ 三首都是 144.4/144.4/144.8。
     #   只改 `bpm`、不动 anchor 的算法（下面 `phase_of` 会按新 period 重算相位）。
-    _bpm_changed_by_fit = False
-    if bpm > 0 and env is not None and len(env) > 32:
+    # A fast-kick correction across tempo families also invalidates BT's bar phase.
+    _bpm_changed_by_fit = bool(fast_bpm and _bt_bpm > 0
+                              and abs(_octave_norm(_bt_bpm, bpm) - bpm) > .03 * bpm)
+    if not fast_bpm and bpm > 0 and env is not None and len(env) > 32:
         try:
             _t_alt = (np.arange(env.shape[0]) * f["dt"]).astype(np.float64)
             _alt = disambiguate_by_fit(_t_alt, env, bpm)
@@ -1334,7 +1340,7 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     #     （实测 Extra Pain 99.95→199.73、System Overloaded 87.5→175.12）；
     #     但它给的**小节头 anchor 仍然可信**（那是一拍位置，不随倍速变）⇒
     #     减半后**沿用它的 anchor** 重算乐句相位，不要退回纯相位估计。
-    if bpm_hint is None:
+    if bpm_hint is None and not fast_bpm:
         bpm2 = octave_fix(f, env, bpm, anchor)
         if abs(float(bpm2) - float(bpm)) > 0.5:
             bpm = float(bpm2)
@@ -2209,14 +2215,14 @@ class GridClock:
                 self.bl = float(beat_len)
                 self.r = self.r * 0.6 + r * 0.4
 
-    def update_rate(self, beat_len, r):
+    def update_rate(self, beat_len, r, now):
         """低票数窗的**轻量**更新：只刷新速率（r / beat_len），**绝不触碰相位**。
 
         为什么需要（阻塞项 A）：低票数时引擎会跳过 `update`（offset 不可信，不能做相位
         校正），但 `RateEstimator` 仍在收敛新的 r；若时钟的 r / beat_len 一直冻结在旧值，
         自由跑期间时钟会按**错误速度**推进，等恢复可信窗时误差已积累到数拍 ⇒ 单帧猛跳
         （实测 60s@(1.05/1.00) 跳变 6.65 拍）。这里只让速度跟上估计值，相位
-        （pos0 / t0 / last_pos）一律不动 ⇒ 自由跑速度正确、恢复时无需大跳。
+        在 now 按旧速率积分到当前位置，再更新未来速度；不采用低票数的歌曲位置。
         """
         if beat_len is None or beat_len <= 0:
             return
@@ -2224,6 +2230,8 @@ class GridClock:
         with self._lock:
             if self.sid is None:
                 return          # 还没锁定坐标系：速率无意义，不动
+            self.pos0 = self._pos_locked(now)
+            self.t0 = now
             self.bl = float(beat_len)
             self.r = r
 

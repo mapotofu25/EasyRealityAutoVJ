@@ -17,6 +17,8 @@
 
 日志：`%LOCALAPPDATA%\\AutoVJ\\ui_stall.log`
 """
+from app_paths import data_root
+from app_paths import storage_join
 import os
 import queue
 import sys
@@ -33,7 +35,7 @@ HANG_HINT = 3.0         # 实际间隔 > 计划间隔 × 这个倍数 ⇒ 看门
 
 
 def log_path():
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ", "ui_stall.log")
+    return storage_join(str(data_root()), "ui_stall.log")
 
 
 # ★ 2026-11-11（现场：GUI 线程 150~600ms 停顿）：`log_line()` 原来在**调用线程**

@@ -1501,8 +1501,7 @@ class ScreenSettingsPanel(QWidget):
         v4 = QVBoxLayout(g4)
         self.chk_follow = QCheckBox("跟随主屏幕设置")
         self.chk_follow.setToolTip(
-            "仅多屏多路模式出现。勾选后本屏分辨率/性能跟随主屏幕；\n"
-            "若图层集合也与主屏一致，引擎会直接复用主屏合成结果，最省 CPU。")
+            '本屏分辨率与性能设置跟随主屏幕。')
         self.chk_follow.toggled.connect(self._on_any)
         v4.addWidget(self.chk_follow)
         self.perf_hint = QLabel("")
@@ -1771,7 +1770,7 @@ class OutputStudio(QWidget):
         #   文字标签也去掉了：下拉框本身就显示了当前配置名，重复）。
         self.cfg_combo = ArrowComboBox()
         self.cfg_combo.setMinimumWidth(130)
-        self.cfg_combo.setToolTip("输出配置：一整套屏幕 + mapping 设置")
+        self.cfg_combo.setToolTip('管理屏幕与 Mapping 配置')
         self.cfg_combo.currentIndexChanged.connect(self._on_config_combo)
         bar.addWidget(self.cfg_combo)
         self.btn_cfg_menu = QToolButton()
@@ -1793,7 +1792,7 @@ class OutputStudio(QWidget):
         bar.addWidget(self.btn_cfg_menu)
         bar.addSpacing(12)
         bar.addWidget(QLabel("模式"))
-        self.mode_combo = QComboBox()
+        self.mode_combo = ArrowComboBox()
         self.mode_combo.addItem("多屏多路输出", "multi")
         self.mode_combo.addItem("多屏单路输出", "single")
         self.mode_combo.currentIndexChanged.connect(self._on_mode)
@@ -1840,14 +1839,14 @@ class OutputStudio(QWidget):
         bar.addWidget(self.btn_fit)
         # ★ 用户第 11 条：「输出画布…」独立窗口（分辨率 + 拖放排布 + 导出 mapping）
         self.btn_canvas = QPushButton("输出画布…")
-        self.btn_canvas.setToolTip("打开发送用的输出画布：设分辨率、拖动摆放每块屏幕、导出 mapping")
+        self.btn_canvas.setToolTip('设置输出画布、屏幕位置与 Mapping')
         self.btn_canvas.clicked.connect(lambda: self.open_output_canvas())
         bar.addWidget(self.btn_canvas)
         # ★ 用户第 5 条：多屏模式下不再内嵌素材库 ⇒ 控制条上给一个「打开素材库」，
         #   点开的是**同一个** `library_panel` 实例（reparent 到浮动窗口，不是复制）。
         self.btn_open_lib = QPushButton("📚 打开素材库")
         self.btn_open_lib.setToolTip(
-            "打开素材库窗口（和演出台那份是同一个面板）：可以把素材拖进下面任意图层的色块里添加")
+            '打开素材库，拖放素材到图层。')
         self.btn_open_lib.clicked.connect(lambda: self.open_library.emit())
         bar.addWidget(self.btn_open_lib)
         bar.addStretch(1)
@@ -3832,9 +3831,10 @@ class OutputCanvasWindow(QDialog):
         self.btn_cancel.clicked.connect(self._cancel_changes)
         btns.addWidget(self.btn_cancel)
         lay.addLayout(btns)
-        self.hint = QLabel(
-            "这里改的是**输出排版**，点「应用」才生效；取消则全部丢弃（预览不会实时联动）。\n"
-            "拖动摆位置；右键屏幕可开关「参与输出」；画布尺寸不够时只提示，不会自动裁屏。")
+        self._base_hint = (
+            "拖动调整各屏幕的输出位置，点击「应用」生效；取消则放弃本次修改。\n"
+            "右键点击屏幕可开关「参与输出」；画布尺寸小于布局时会给出提示。")
+        self.hint = QLabel(self._base_hint)
         self.hint.setStyleSheet("color:#8a8a8a;font-size:11px;padding:1px 4px;")
         self.hint.setStyleSheet("color:#888;")
         self.hint.setWordWrap(True)
@@ -3849,10 +3849,7 @@ class OutputCanvasWindow(QDialog):
                 src = OM.layout_sources(cfg)
                 pos = [(int(x), int(y)) for x, y, _w, _h in
                        (OM.screen_rect(cfg, s) for s in src)]
-                _base_hint = ("这里改的是**输出排版**，点「应用」才生效；取消则全部丢弃"
-                              "（预览不会实时联动）。\n"
-                              "拖动摆位置；右键屏幕可开关「参与输出」；画布尺寸不够时只提示，"
-                              "不会自动裁屏。")
+                _base_hint = self._base_hint
                 if len(src) > 1 and len(set(pos)) < len(pos):
                     self.hint.setText(
                         "⚠ 检测到 %d 块屏幕位置完全重叠，Mapping 里会互相遮挡 —— "

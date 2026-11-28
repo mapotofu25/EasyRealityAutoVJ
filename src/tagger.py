@@ -13,6 +13,7 @@
 
 ⚠ 帧差阈值来自 `tags_def`（唯一来源），调阈值只改那里。
 """
+import logging
 import os
 
 import numpy as np
@@ -21,6 +22,22 @@ from tags_def import (DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH,
                       DYNAMIC_FLICKER, DIFF_MID_THRESHOLD, DIFF_HIGH_THRESHOLD,
                       DIFF_HIGH_RATIO, COVERAGE_FULL_THRESHOLD,
                       COVERAGE_FULL_THRESHOLD_DYNAMIC)
+
+
+def _open_analysis_capture(path):
+    """Bound each analysis decoder without changing OpenCV's process-wide threads."""
+    import cv2
+    if hasattr(cv2, "CAP_PROP_N_THREADS"):
+        try:
+            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+        except (cv2.error, TypeError) as exc:
+            logging.getLogger(__name__).debug("Analysis decoder thread limit unavailable for %s: %s", path, exc)
+        else:
+            if cap.isOpened():
+                return cap
+            cap.release()
+            logging.getLogger(__name__).debug("Analysis FFmpeg open failed for %s; trying default backend", path)
+    return cv2.VideoCapture(path)
 
 
 def _cv_imread(path, flags=None):
@@ -269,64 +286,71 @@ class Tagger:
             if with_metrics:
                 return "", False, -1.0, None, {}
             return ("", False, -1.0, None) if with_coverage else ("", False, -1.0)
-        cap = cv2.VideoCapture(path)
+        cap = _open_analysis_capture(path)
         if not cap.isOpened():
+            cap.release()
             if with_metrics:
                 return "", False, -1.0, None, {}
             return ("", False, -1.0, None) if with_coverage else ("", False, -1.0)
         # 顺序读全片（不 seek），一次采集：
         #   · 全帧相邻帧差均值（整体运动）
         #   · 每帧亮度（整帧频闪）
-        #   · 4× 抽样下的局部强变化占比 / 高亮区占比 / 亮区 p99
+        #   · 4× 抽样下的局部强变化占比 / 高亮区占比
         #     → 火花、光束、颗粒、闪白这类"面积小但强度高"的变化，整帧均值会被黑底稀释
         diffs = []
         brights = []
         frac30 = []
         frac45 = []
         bright_frac = []
-        p99s = []
         flow_mags = []
         prev = None
         prevs = None
         prev_small = None
+        delta = None
         read = 0
         covers = []         # (coverage, 平均亮度)，只给可选的多帧铺满度用
         MAX_FRAMES = 1500   # 顺序读上限（约 50s@30fps）；VJ 循环素材远短于此
-        while read < MAX_FRAMES:
-            ok, f = cap.read()
-            if not ok:
-                break
-            g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
-            gs = g[::4, ::4]            # 4× 抽样：4K → 约 13 万像素，percentile 很便宜
-            # ★ 2026-11-20.27：160×90 粗尺度光流测「真实位移速度」。
-            #   像素差会被细碎高光/闪烁灌水（缓慢旋转的冰屏也能有 8% 像素跳变），
-            #   但位移幅度不会：缓慢匀速 0.4~0.6 px/帧，高速素材 1.5~2.5 px/帧。
-            small = cv2.resize(gs, (160, 90), interpolation=cv2.INTER_AREA)
-            brights.append(float(g.mean()))
-            bright_frac.append(float((gs > 200).mean()))
-            p99s.append(float(np.percentile(gs, 99)))
-            if prev is not None:
-                diffs.append(float(np.abs(g - prev).mean()))
-                ad = np.abs(gs - prevs)
-                frac30.append(float((ad > 30).mean()))
-                frac45.append(float((ad > 45).mean()))
-            if prev_small is not None:
-                try:
-                    _fl = cv2.calcOpticalFlowFarneback(prev_small, small, None,
-                                                       0.5, 2, 9, 2, 5, 1.1, 0)
-                    flow_mags.append(float(np.mean(np.hypot(_fl[..., 0], _fl[..., 1]))))
-                except Exception:                          # noqa: BLE001
-                    pass
-            prev = g
-            prevs = gs
-            prev_small = small
-            read += 1
-            if with_coverage and (read - 1) % 10 == 0:
-                try:
-                    covers.append((Tagger.coverage_score(f), float(g.mean())))
-                except Exception:                          # noqa: BLE001
-                    pass
-        cap.release()
+        try:
+            while read < MAX_FRAMES:
+                ok, f = cap.read()
+                if not ok:
+                    break
+                g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
+                # Keep full frames in uint8; only the small optical-flow input needs float32.
+                gs = g[::4, ::4].astype(np.float32)
+                # ★ 2026-11-20.27：160×90 粗尺度光流测「真实位移速度」。
+                #   像素差会被细碎高光/闪烁灌水（缓慢旋转的冰屏也能有 8% 像素跳变），
+                #   但位移幅度不会：缓慢匀速 0.4~0.6 px/帧，高速素材 1.5~2.5 px/帧。
+                small = cv2.resize(gs, (160, 90), interpolation=cv2.INTER_AREA)
+                brightness = float(g.mean(dtype=np.float32))
+                brights.append(brightness)
+                bright_frac.append(float((gs > 200).mean()))
+                if prev is not None:
+                    if delta is None:
+                        delta = np.empty_like(g)
+                    cv2.absdiff(g, prev, dst=delta)  # uint8 subtraction in NumPy would wrap at 0.
+                    diffs.append(float(delta.mean(dtype=np.float32)))
+                    ad = np.abs(gs - prevs)
+                    frac30.append(float((ad > 30).mean()))
+                    frac45.append(float((ad > 45).mean()))
+                if prev_small is not None:
+                    try:
+                        _fl = cv2.calcOpticalFlowFarneback(prev_small, small, None,
+                                                           0.5, 2, 9, 2, 5, 1.1, 0)
+                        flow_mags.append(float(np.mean(np.hypot(_fl[..., 0], _fl[..., 1]))))
+                    except Exception:                          # noqa: BLE001
+                        pass
+                prev = g
+                prevs = gs
+                prev_small = small
+                read += 1
+                if with_coverage and (read - 1) % 10 == 0:
+                    try:
+                        covers.append((Tagger.coverage_score(f), brightness))
+                    except Exception:                          # noqa: BLE001
+                        pass
+        finally:
+            cap.release()
         if len(diffs) < 2:
             if with_metrics:
                 return "", False, -1.0, None, {}

@@ -256,7 +256,7 @@ def check_media(sheet: CueSheet, media_dir) -> tuple:
     return sheet.check_media(media_dir)
 
 
-def capability_report(sheet: CueSheet, app_version: str = "", media_dir=None) -> tuple:
+def capability_report(sheet: CueSheet, app_version: str = "", media_dir=None, *, missing_media=None) -> tuple:
     """返回 `(warnings: list[str], missing: list[str])`。
 
     **四条提示按顺序、文案原文**（规格书 §3.2，顺序也不能变）：
@@ -276,8 +276,10 @@ def capability_report(sheet: CueSheet, app_version: str = "", media_dir=None) ->
     unknown = [f for f in (sheet.requires_features or []) if f not in SUPPORTED_FEATURES]
     if unknown:
         warn.append("这张码表用到以下本版没有的能力，将被忽略：%s" % "、".join(sorted(unknown)))
-    miss, _present = (check_media(sheet, media_dir) if media_dir is not None
-                      else ([m.name for m in sheet.media], {}))
+    miss = missing_media
+    if miss is None:
+        miss, _present = (check_media(sheet, media_dir) if media_dir is not None
+                          else ([m.name for m in sheet.media], {}))
     if miss:
         warn.append("有 %d 个素材没找到。" % len(miss))
     return warn, miss
@@ -319,35 +321,25 @@ def load(path, media_dir=None) -> tuple:
     except Exception as e:                                    # noqa: BLE001
         raise ValueError("码表内容不是合法 JSON：%s" % e)
     sheet = sheet_from_file_dict(d)
+    embedded_media = extract_media(path, embed_dir) if embed_dir and os.path.isdir(embed_dir) else {}
     md = media_dir if media_dir is not None else (
         embed_dir if embed_dir and os.path.isdir(embed_dir) else None)
-    missing, present = check_media(sheet, md)
+    missing, present = check_media(sheet, md if md != embed_dir else None)
+    for media in sheet.media:
+        if media.name in embedded_media:
+            present[media.clip_id] = embedded_media[media.name]
+            if media.name in missing:
+                missing.remove(media.name)
     # load 阶段不知道 app_version（调用方持有），第 2 条告警由调用方再跑 capability_report。
-    warn, miss = capability_report(sheet, app_version="", media_dir=md)
+    warn, miss = capability_report(sheet, app_version="", media_dir=md, missing_media=missing)
     return sheet, {"warnings": warn, "missing_media": miss, "present_media": present,
                    "embedded": bool(embed_dir and os.path.isdir(embed_dir))}
 
 
-def extract_media(pkg_path, dest_dir) -> dict:
-    """把包内 `media/` 解到 `dest_dir`，返回 `{basename: path}`。"""
-    out = {}
-    os.makedirs(dest_dir, exist_ok=True)
-    with zipfile.ZipFile(pkg_path) as z:
-        for n in z.namelist():
-            if not n.startswith(MEDIA_DIR + "/") or n.endswith("/"):
-                continue
-            base = os.path.basename(n)
-            if not base:
-                continue
-            dst = os.path.join(dest_dir, base)
-            with z.open(n) as src, open(dst, "wb") as f:
-                while True:
-                    b = src.read(1 << 20)
-                    if not b:
-                        break
-                    f.write(b)
-            out[base] = dst
-    return out
+def extract_media(pkg_path, dest_dir):
+    """Extract current embedded members, retaining only verified cache hits."""
+    from .cue_media_cache import extract_cached
+    return extract_cached(pkg_path, dest_dir)
 
 
 def save(sheet: CueSheet, path, media_paths=None, embed=False,

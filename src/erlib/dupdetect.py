@@ -58,6 +58,7 @@ r"""导入 `.eravjlib` **之前**的重复检测 —— 「这个包里有没有
 - 三处要用同一套判据：导入前提示（ui_main）、导入时跳过（transfer）、
   曲库面板隐藏重复行（panels）—— 判据写两遍必然漂移。
 """
+from app_paths import storage_join
 
 import os
 import sqlite3
@@ -183,7 +184,7 @@ def imported_tracks(base_dir):
     """
     if not base_dir:
         return []
-    p = os.path.join(str(base_dir), "imported_meta.db")
+    p = storage_join(str(base_dir), "imported_meta.db")
     if not os.path.isfile(p):
         return []
     out = []
@@ -351,7 +352,7 @@ def local_fp_db_path():
     except Exception:                                            # noqa: BLE001
         return ""
     try:
-        return os.path.join(base, "fingerprints.db")
+        return storage_join(base, "fingerprints.db")
     except Exception:                                            # noqa: BLE001
         return ""
 

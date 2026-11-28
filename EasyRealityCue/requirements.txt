@@ -24,7 +24,7 @@ shiboken6==6.11.2
 # 视频 / 音频解码、随机 seek、alpha、取帧（media/probe.py、media/frames.py、
 # media/thumbs.py、audio/player.py、ui/window.py 都有 import av）
 # 许可 BSD-3；wheel 内含 GPL 的 libx264/libx265（项目按 GPL-3.0-or-later 分发，兼容）
-av==18.1.0
+av==18.1.1
 
 # 数值运算：合成里的 subtract 饱和减、缩略图打分（render/compositor.py 等）
 numpy==2.5.3

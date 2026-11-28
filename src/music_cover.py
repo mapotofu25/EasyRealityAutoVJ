@@ -19,6 +19,7 @@
 不必为封面多引一个第三方库。⚠ 但 PyAV 的 `to_image()` 要 PIL，本项目没有 PIL
 ⇒ 走 `to_ndarray()` + OpenCV 缩放，与其它缩略图一致。
 """
+from app_paths import storage_join
 
 import hashlib
 import os
@@ -29,7 +30,7 @@ try:
     from media_manager import THUMB_DIR
 except Exception:                                              # noqa: BLE001
     from config import app_base_dir
-    THUMB_DIR = os.path.join(app_base_dir(), "thumbs")
+    THUMB_DIR = storage_join(app_base_dir(), "thumbs")
 
 COVER_SUBDIR = "covers"
 COVER_SIZE = 144          # 缓存边长（列表 icon 用 56~72，2x 屏也够）

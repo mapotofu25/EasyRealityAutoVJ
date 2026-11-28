@@ -162,9 +162,7 @@ class PkgPanel(QWidget):
         lv.setContentsMargins(6, 6, 6, 6)
         lv.setSpacing(5)
         how = QLabel(
-            "顺序：①「新建 / 导入」一张码表 → ② 到「③ 素材」把视频加进这张码表 → "
-            "③ 到「② 曲目」绑歌 → ④ 把素材拖到时间轴某一层上排片段 → ⑤「导出…」。\n"
-            "每张码表是一个独立的 .ercue 包；切换列表里的一张 = 换一篇编排（互不影响）。")
+            '新建或导入码表，添加曲目与素材，再拖放到时间轴编排。')
         how.setWordWrap(True)
         how.setStyleSheet(_HOW)
         self.lbl_how = how          # ★ 2026-11-03：四段竖排后由主窗口把它收进标题条 tooltip
@@ -241,10 +239,7 @@ class TrackPanel(QWidget):
         lv.setContentsMargins(6, 6, 6, 6)
         lv.setSpacing(5)
         how = QLabel(
-            "一张码表按<b>曲目</b>组织（每首歌一份编排）。\n"
-            "「导入音频…」用 mutagen 读标签与时长（没有标签时曲名取文件名）；<b>BPM 可自动识别</b>（也可手填）——\n"
-            "它只影响按小节对齐，不填也能正常导出和演出。\n"
-            "选中哪一首，下面编辑的就是哪一首的编排。")
+            '选择曲目以编辑编排。BPM 用于小节对齐，可自动识别或手动填写；留空仍可导出和演出。')
         how.setTextFormat(Qt.TextFormat.RichText)   # ★ 原写 `**曲目**`（Markdown）⇒ QLabel 只认 HTML，会显示字面星号
         how.setWordWrap(True)
         how.setStyleSheet(_HOW)
@@ -437,9 +432,7 @@ class MediaPanel(QWidget):
         lv.setContentsMargins(6, 6, 6, 6)
         lv.setSpacing(5)
         how = QLabel(
-            "这里放的是**这张码表用到的素材**（时间轴上能挑的就是它们）。\n"
-            "只记路径、**不拷贝文件**；素材换过位置就用「指定素材目录…」按同名文件重挂。\n"
-            "**双击 = 在播放头位置给当前层加一个片段**；也可拖到时间轴某一层。")
+            '双击素材添加到当前层播放头位置，或拖放到时间轴。文件移位后可用「指定素材目录…」重新定位。')
         how.setWordWrap(True)
         how.setStyleSheet(_HOW)
         self.lbl_how = how          # ★ 2026-11-03：同上，收起后挂标题条 tooltip

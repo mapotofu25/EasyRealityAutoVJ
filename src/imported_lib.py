@@ -17,6 +17,7 @@ imported_covers/<sid>.jpg 封面图
 fingerprints.db           指纹**直接并进主库**（识别路径不用改，最省事）
 ```
 """
+from app_paths import storage_join
 
 import json
 import os
@@ -61,11 +62,11 @@ _SCHEMA = (
 
 
 def meta_db_path(base_dir):
-    return os.path.join(base_dir, DB_NAME)
+    return storage_join(base_dir, DB_NAME)
 
 
 def cover_dir(base_dir):
-    return os.path.join(base_dir, COVER_DIR)
+    return storage_join(base_dir, COVER_DIR)
 
 
 def _migrate(conn):
@@ -617,57 +618,54 @@ def waveform_of(base_dir, sid):
         return None
 
 
-def remove_songs(base_dir, sids):
-    """从导入库删掉这些歌（**曲风/封面/指纹一起删**）。返回删掉的歌数。
+def _protected_song_ids(base_dir, state):
+    from pathlib import Path
+    from project_catalog import ProjectCatalog
+    from song_identity import referenced_song_ids
+    from state_store import StateStore
 
-    为什么要连指纹一起删：只删元数据的话，识别仍然会 match 命中这些歌，
-    但查不到 meta ⇒ 表现成"认出来但没名字"，行为不一致。
+    # Resolve protections before deleting anything; an unreadable catalog must fail closed.
+    protected = ProjectCatalog(Path(base_dir)).protected_song_ids()
+    if state is None:
+        store = StateStore(Path(base_dir))
+        state = store.load() if store.exists else {}
+    protected.update(referenced_song_ids(state))
+    return protected
 
-    ⚠ 删的是主库 `fingerprints.db` 里这些 `song_id` 的行。正常情况导入包的
-      sid 与本机自扫的 sid 不会撞（sid = 完整路径的 md5，两台机器路径不同）；
-      万一撞了，重新扫描本机那首即可恢复。
-    """
+
+def remove_songs(base_dir, sids, *, state=None):
+    """Remove imported rows; retain fingerprints/covers still referenced by a stage."""
+    from contextlib import closing
     sids = [int(x) for x in (sids or ())]
     if not sids:
         return 0
+    protected = _protected_song_ids(base_dir, state)
+    disposable = [sid for sid in sids if sid not in protected]
     n = 0
-    # ① 元数据
-    try:
-        c = open_meta(base_dir)
-        try:
-            for sid in sids:
-                cur = c.execute("DELETE FROM songs WHERE song_id=?", (sid,))
-                n += max(0, int(cur.rowcount))
-                c.execute("DELETE FROM waveforms WHERE song_id=?", (sid,))
-            c.commit()
-        finally:
-            c.close()
-    except Exception:                                            # noqa: BLE001
-        pass
+    with closing(open_meta(base_dir)) as c, c:
+        for sid in sids:
+            cur = c.execute("DELETE FROM songs WHERE song_id=?", (sid,))
+            n += max(0, int(cur.rowcount))
+            c.execute("DELETE FROM waveforms WHERE song_id=?", (sid,))
     # ② 封面文件
-    for sid in sids:
+    for sid in disposable:
         try:
             p = os.path.join(cover_dir(base_dir), "%d.jpg" % sid)
             if os.path.isfile(p):
                 os.remove(p)
-        except Exception:                                        # noqa: BLE001
-            pass
+        except OSError:
+            import logging
+            logging.getLogger(__name__).exception("Could not remove imported cover: %s", sid)
     # ③ 指纹（主库）
-    try:
-        db = os.path.join(base_dir, "fingerprints.db")
-        c = sqlite3.connect(db, timeout=30.0)
-        try:
+    db = storage_join(base_dir, "fingerprints.db")
+    if disposable and os.path.isfile(db):
+        with closing(sqlite3.connect(db, timeout=2)) as c, c:
             c.executemany("DELETE FROM fingerprints WHERE song_id=?",
-                          [(s,) for s in sids])
-            c.commit()
-        finally:
-            c.close()
-    except Exception:                                            # noqa: BLE001
-        pass
+                          [(s,) for s in disposable])
     return n
 
 
-def purge_sids(base_dir, sids, protect_sids=()):
+def purge_sids(base_dir, sids, protect_sids=(), *, state=None):
     r"""删掉这些**导入歌**（元数据 + 波形 + 封面 + **指纹**）。返回统计 dict。
 
     ★★ 2026-10-31（用户「识别不到」的真正机理，主理人实测）：
@@ -686,13 +684,14 @@ def purge_sids(base_dir, sids, protect_sids=()):
       靠"只按 song_id 精确删 + 打印清单"保证可回溯（重新导入包即可重建）；
     · 只按 **song_id** 删指纹，**绝不**按 hash（hash 会误伤本机那首的同内容指纹）。
     """
-    import shutil
+    from contextlib import closing
     sids = [int(x) for x in (sids or ())]
     protect = set(int(x) for x in (protect_sids or ()))
     out = {"songs": 0, "waveforms": 0, "covers": 0, "fingerprints": 0,
            "backup": "", "protected": []}
     if not sids:
         return out
+    protect.update(_protected_song_ids(base_dir, state))
     mp = meta_db_path(base_dir)
     # ① 备份元数据库（小文件；指纹库不备，见 docstring）
     if os.path.isfile(mp):
@@ -707,7 +706,13 @@ def purge_sids(base_dir, sids, protect_sids=()):
             while os.path.exists(bak):
                 bak = "%s.bak-%s-%d" % (mp, _stamp, _i)
                 _i += 1
-            shutil.copy2(mp, bak)
+            # Include committed WAL pages while another connection is open.
+            with closing(sqlite3.connect(mp, timeout=2)) as source, closing(sqlite3.connect(bak, timeout=2)) as target:
+                deadline = time.monotonic() + 2
+                def check_backup(status, remaining, total):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Imported metadata backup timed out")
+                source.backup(target, pages=256, progress=check_backup, sleep=.05)
             out["backup"] = bak
             print("[imported_lib] 已备份导入元数据：%s" % os.path.basename(bak))
         except Exception as e:                                   # noqa: BLE001
@@ -737,6 +742,8 @@ def purge_sids(base_dir, sids, protect_sids=()):
         return out
     # ③ 封面文件（`imported_covers/<sid>.jpg`）
     for sid in sids:
+        if sid in protect:
+            continue
         try:
             p = os.path.join(cover_dir(base_dir), "%d.jpg" % sid)
             if os.path.isfile(p):
@@ -746,7 +753,7 @@ def purge_sids(base_dir, sids, protect_sids=()):
             pass
     # ④ 指纹（主库）：**只按 song_id**，且跳过本机自己的 sid
     try:
-        db = os.path.join(base_dir, "fingerprints.db")
+        db = storage_join(base_dir, "fingerprints.db")
         if os.path.isfile(db):
             c = sqlite3.connect(db, timeout=30.0)
             try:

@@ -899,10 +899,10 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("删除码表包")
         box.setIcon(QMessageBox.Question)
         box.setText("从列表里移除「%s」？" % nm)
-        info = "只会从列表移除，**不会删除磁盘上的 .ercue 文件**。"
+        info = "只会从列表移除，不会删除磁盘上的 .ercue 文件。"
         if sess.dirty:
             info += ("\n这张表有改动还没导出 —— 移除后自动保存也一并清掉，"
-                     "**无法**恢复；要保留请先「取消」并导出。")
+                     "无法恢复；要保留请先「取消」并导出。")
         box.setInformativeText(info)
         b_del = box.addButton("移除", QMessageBox.DestructiveRole)
         b_cancel = box.addButton("取消", QMessageBox.RejectRole)
@@ -956,43 +956,15 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _extract_embedded_media(path):
-        """★ B2：若 `.ercue` 是**内嵌素材**的 zip（顶层含 `media/`），解到 `<path>.media` 并返回该目录。
-
-        幂等：目标目录已存在且非空 → 直接返回，不重复解压。
-        非 zip / 无 `media/` → 返回 None。
-        **解压失败原样抛出**（由调用方 `import_sheet` 明确报错，绝不静默继续）。
-        """
+        """Refresh the embedded cache before resolving media paths."""
         import zipfile
         if not path or not os.path.isfile(path) or not zipfile.is_zipfile(path):
             return None
+        with zipfile.ZipFile(path) as archive:
+            if not any(n.startswith("media/") and not n.endswith("/") for n in archive.namelist()):
+                return None
         dest = str(path) + ".media"
-        _sizes = {}
-        try:
-            with zipfile.ZipFile(path) as z:
-                for zi in z.infolist():
-                    if (zi.filename.startswith(ercue_io.MEDIA_DIR + "/")
-                            and not zi.filename.endswith("/")):
-                        _sizes[zi.filename.split("/", 1)[1]] = int(zi.file_size)
-        except zipfile.BadZipFile:
-            return None
-        if not _sizes:
-            return None
-        # ★ 2026-11-18：只看"目录非空"会在重新导出同名素材后继续播旧文件。
-        #   按 member 的文件大小判断，任何一首大小变了就重解（extract 会覆盖）。
-        if os.path.isdir(dest):
-            try:
-                _ok = True
-                for _n, _sz in _sizes.items():
-                    _p = os.path.join(dest, _n)
-                    if (not os.path.isfile(_p)
-                            or os.path.getsize(_p) != _sz):
-                        _ok = False
-                        break
-                if _ok:
-                    return dest                     # 同名同大小 → 幂等跳过
-            except OSError:
-                pass
-        ercue_io.extract_media(path, dest)         # 失败会抛，交给调用方报错
+        ercue_io.extract_media(path, dest)
         return dest
 
     def import_sheet(self, path, media_dir=None) -> str:
@@ -1578,10 +1550,10 @@ class MainWindow(QMainWindow):
             _box = QMessageBox(self)
             _box.setIcon(QMessageBox.Warning)
             _box.setWindowTitle("有 %d 首曲目的指纹没算出来" % len(fp_fail))
-            _box.setText("下面这些曲目**没能带上指纹**，演出端在没有原音频的机器上"
+            _box.setText("下面这些曲目没能带上指纹，演出端在没有原音频的机器上"
                          "就认不出它们：\n\n%s" % _detail)
             _box.setInformativeText("「重试」只重算失败的（已成功的不会重算）；"
-                                    "「仍然导出」会生成一个**不带这几首指纹**的包。")
+                                    "「仍然导出」会生成一个不带这几首指纹的包。")
             _b_retry = _box.addButton("重试", QMessageBox.AcceptRole)
             _b_skip = _box.addButton("仍然导出（不带指纹）", QMessageBox.DestructiveRole)
             _b_cancel = _box.addButton("取消", QMessageBox.RejectRole)
@@ -3802,7 +3774,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("有改动还没导出")
         box.setIcon(QMessageBox.Information)
         box.setText("这些码表自上次导出后有改动：\n%s" % names)
-        box.setInformativeText(note or "改动已**自动保存**，下次打开会自动恢复，不会丢；"
+        box.setInformativeText(note or "改动已自动保存，下次打开会自动恢复，不会丢；"
                                        "若想现在就导出，点「取消」再导出。")
         b_skip = box.addButton("跳过并%s" % action_label, QMessageBox.AcceptRole)
         b_cancel = box.addButton("取消", QMessageBox.RejectRole)

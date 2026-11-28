@@ -89,15 +89,18 @@ def _by_score(group, target, jitter=0.25):
                   + random.random() * jitter)
 
 
-def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None):
+def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None,
+                is_available=None):
     """从素材库挑素材（按动态档 + 能量，不再看曲风）。
 
     :param n: 最多返回几个；``None``/``<=0`` = 返回该档全部候选。
     :param exclude_paths: 刚进过池/刚播过的素材路径；优先避开，数量不够时才回填。
+    :param is_available: 后台文件可用性快照；缺失项连兜底也不能回填。
     """
     all_cands = [m for m in library.values()
                  if getattr(m, "roles", {}).get(role)
-                 and not getattr(m, "excluded", False)]
+                 and not getattr(m, "excluded", False)
+                 and (is_available is None or is_available(m))]
     if not all_cands:
         return []
     _ex = {str(p) for p in (exclude_paths or ()) if p}

@@ -9,39 +9,65 @@ V() 变量，并通过 register() 注册刷新回调——切换主题时逐个�
 _current = "dark"
 _refreshers = []          # [(owner, callable)] 切换主题时调用重设 widget 级样式
 
-# 颜色变量（两套）
+# 颜色变量（两套：冷炭深色舞台感 + 柔和浅色日间感）
 VARS = {
     "dark": {
-        "bg":      "#1e1e1e",   # 窗口背景
-        "panel":   "#252525",   # 面板背景
-        "panel2":  "#2e2e2e",   # 列表/更深背景
-        "row":     "#141414",   # 图层行等深底
-        "head":    "#2d2d2d",   # 区块头
-        "btn":     "#242424",   # 普通按钮
-        "btn_hov": "#2f2f2f",
-        "border":  "#3a3a3a",
-        "text":    "#e8e8e8",
-        "muted":   "#9a9a9a",
-        "sel":     "#1f3f5f",   # 选中/高亮底
-        "sel_bg":  "#2e7d32",
-        "sel_text": "#ffffff",  # 选中项文字色（⚠ 亮色主题必须换深色，否则白字浅蓝底读不出来）
-        "accent":  "#4a9eff",   # 强调色：勾选框选中 / 滑杆 / 进度等
+        "bg":            "#111317",   # 主窗口底色（深炭冷灰）
+        "panel":         "#171a21",   # 面板表面
+        "panel2":        "#1c2028",   # 次级列表 / 网格容器
+        "row":           "#0e1015",   # 输入槽 / 图层行深底
+        "head":          "#202530",   # 分区头部 / 表头
+        "btn":           "#1e222b",   # 普通按钮底色
+        "btn_hov":       "#282d39",
+        "border":        "#2c3342",
+        "text":          "#e7ecf4",
+        "muted":         "#8a94a6",
+        "sel":           "#193a5e",   # 选中/高亮底
+        "sel_bg":        "#237846",
+        "sel_text":      "#f4f8ff",   # 选中项文字色（⚠ 亮色主题必须换深色，否则白字浅蓝底读不出来）
+        "accent":        "#4c9eff",   # 强调色：勾选框选中 / 滑杆 / 进度等
+        "surface_bar":   "#161920",   # 顶部主控条容器
+        "card":          "#151820",   # 主界面模块化卡片底色
+        "card_border":   "#252c3a",   # 主卡片柔和描边
+        "pill_bg":       "#181c24",   # 状态胶囊 / 计数芯片
+        "accent_soft":   "#173252",   # 激活标签 / 选中开关底色
+        "accent_text":   "#9cd2ff",   # 激活标签文字色
+        "accent_border": "#2f6ea8",   # 激活标签描边色
+        "live":          "#257a49",   # 演出进行中主绿
+        "live_top":      "#2e9458",
+        "live_bot":      "#1e633b",
+        "live_border":   "#3bb06d",
+        "warn":          "#e0b050",
+        "danger":        "#e05a5a",
     },
     "light": {
-        "bg":      "#f2f2f2",
-        "panel":   "#ffffff",
-        "panel2":  "#ececec",
-        "row":     "#fafafa",
-        "head":    "#e2e2e2",
-        "btn":     "#e8e8e8",
-        "btn_hov": "#dcdcdc",
-        "border":  "#c4c4c4",
-        "text":    "#222222",
-        "muted":   "#666666",
-        "sel":     "#cfe3f7",
-        "sel_bg":  "#2e7d32",
-        "sel_text": "#1a1a1a",
-        "accent":  "#2f7fd8",
+        "bg":            "#eef1f5",
+        "panel":         "#ffffff",
+        "panel2":        "#e6eaf0",
+        "row":           "#f9fafc",
+        "head":          "#dfe5ee",
+        "btn":           "#e9edf3",
+        "btn_hov":       "#dce2ec",
+        "border":        "#c3ccd9",
+        "text":          "#1e2430",
+        "muted":         "#5e6878",
+        "sel":           "#cfe3f7",
+        "sel_bg":        "#2e7d32",
+        "sel_text":      "#141b24",
+        "accent":        "#2b7de0",
+        "surface_bar":   "#e5e9f0",
+        "card":          "#f7f9fc",
+        "card_border":   "#cfd7e3",
+        "pill_bg":       "#e4e9f1",
+        "accent_soft":   "#d6e7fa",
+        "accent_text":   "#134d8a",
+        "accent_border": "#4b8bd1",
+        "live":          "#2e7d32",
+        "live_top":      "#38963d",
+        "live_bot":      "#236327",
+        "live_border":   "#256628",
+        "warn":          "#b07310",
+        "danger":        "#c62828",
     },
 }
 
@@ -152,12 +178,19 @@ def _qss(name):
     return f"""
 QMainWindow, QDialog {{ background: {v['bg']}; }}
 QWidget {{ color: {v['text']}; }}
+QWidget[stageCard="true"], QFrame#stageRightFrame {{
+    background: {v['card']};
+    border: 1px solid {v['card_border']};
+    border-radius: 8px;
+}}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
 
 QMenuBar {{ background: {v['panel']}; color: {v['text']}; }}
 QMenuBar::item {{ padding: 3px 10px; }}
 QMenuBar::item:selected {{ background: {v['sel']}; }}
 QMenu {{ background: {v['panel']}; color: {v['text']};
-         border: 1px solid {v['border']}; border-radius: 5px; padding: 4px; }}
+         border: 1px solid {v['border']}; border-radius: 6px; padding: 4px; }}
 QMenu::item {{ padding: 5px 26px 5px 22px; border-radius: 4px; }}
 QMenu::item:selected {{ background: {v['sel']}; color: {v['sel_text']}; }}
 QMenu::item:disabled {{ color: {v['muted']}; }}
@@ -165,25 +198,28 @@ QMenu::separator {{ height: 1px; background: {v['border']}; margin: 4px 8px; }}
 QMenu::indicator {{ width: 14px; height: 14px; }}
 
 QPushButton {{ background: {v['btn']}; color: {v['text']};
-               border: 1px solid {v['border']}; border-radius: 5px; padding: 4px 10px;
+               border: 1px solid {v['border']}; border-radius: 6px; padding: 4px 10px;
                min-height: 26px; }}
-QPushButton:hover {{ background: {v['btn_hov']}; }}
+QPushButton:hover {{ background: {v['btn_hov']}; border-color: {v['muted']}; }}
 QPushButton:pressed {{ background: {v['sel']}; }}
-QPushButton:disabled {{ color: {v['muted']}; }}
+QPushButton:disabled {{ color: {v['muted']}; border-color: {v['border']}; }}
+QPushButton#blackoutToggle:checked {{ background: #a92e40; color: #ffffff;
+    border-color: {v['danger']}; font-weight: bold; }}
+QPushButton#freezeToggle:checked {{ background: #1c5c91; color: #ffffff;
+    border-color: {v['accent']}; font-weight: bold; }}
 
 QComboBox {{ background: {v['btn']}; color: {v['text']};
-             border: 1px solid {v['border']}; border-radius: 5px;
-             padding: 2px 6px; min-height: 24px; }}
+             border: 1px solid {v['border']}; border-radius: 6px;
+             padding: 2px 22px 2px 8px; min-height: 24px; }}
 QComboBox:hover {{ border-color: {v['muted']}; }}
-QComboBox::drop-down {{ border: none; width: 18px; }}
-QComboBox::down-arrow {{ width: 8px; height: 8px; }}
+QComboBox:focus {{ border-color: {v['accent']}; }}
 QComboBox QAbstractItemView {{ background: {v['panel']}; color: {v['text']};
-             border: 1px solid {v['border']};
+             border: 1px solid {v['border']}; border-radius: 5px; padding: 2px;
              selection-background-color: {v['sel']}; selection-color: {v['sel_text']}; }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QTimeEdit {{ background: {v['row']}; color: {v['text']};
-             border: 1px solid {v['border']}; border-radius: 5px;
-             padding: 2px 6px; min-height: 24px; }}
+             border: 1px solid {v['border']}; border-radius: 6px;
+             padding: 2px 8px; min-height: 24px; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {v['accent']}; }}
 QSpinBox::up-button, QDoubleSpinBox::up-button,
 QSpinBox::down-button, QDoubleSpinBox::down-button {{ width: 15px; background: {v['btn']};
@@ -220,18 +256,22 @@ QListWidget::item {{ padding: 3px 4px; border-radius: 4px; }}
 QListWidget::item:selected {{ background: {v['sel']}; color: {v['sel_text']}; }}
 QListWidget::item:hover {{ background: {v['btn_hov']}; }}
 
-QGroupBox {{ color: {v['text']}; border: 1px solid {v['border']};
+QGroupBox {{ color: {v['text']}; background: {v['panel']}; border: 1px solid {v['border']};
              border-radius: 6px; margin-top: 8px; padding-top: 6px; }}
-QGroupBox::title {{ subcontrol-origin: margin; left: 8px; padding: 0 4px; color: {v['muted']}; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; color: {v['muted']}; font-weight: bold; }}
 
-QProgressBar {{ background: {v['panel2']}; border: none; color: {v['text']}; }}
+QProgressBar {{ background: {v['panel2']}; border: none; border-radius: 4px; color: {v['text']}; text-align: center; }}
+QProgressBar::chunk {{ background: {v['accent']}; border-radius: 4px; }}
 QToolTip {{ background: {v['head']}; color: {v['text']}; border: 1px solid {v['border']};
-            border-radius: 5px; padding: 5px 8px; }}
+            border-radius: 6px; padding: 5px 8px; }}
 
-QSplitter::handle {{ background: {v['border']}; }}
-QSplitter::handle:horizontal {{ width: 4px; }}
-QSplitter::handle:vertical {{ height: 4px; }}
-QSplitter::handle:hover {{ background: {v['accent']}; }}
+QStatusBar {{ background: {v['surface_bar']}; border-top: 1px solid {v['border']}; }}
+QStatusBar::item {{ border: none; }}
+
+QSplitter::handle {{ background: transparent; }}
+QSplitter::handle:horizontal {{ width: 5px; margin: 4px 1px; border-radius: 2px; }}
+QSplitter::handle:vertical {{ height: 5px; margin: 1px 4px; border-radius: 2px; }}
+QSplitter::handle:hover {{ background: {v['accent_border']}; }}
 
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {v['border']}; border-radius: 4px; min-height: 24px;
@@ -244,18 +284,45 @@ QScrollBar::handle:horizontal:hover {{ background: {v['muted']}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
-QTabWidget::pane {{ border: 1px solid {v['border']}; border-radius: 5px; }}
-QTabBar::tab {{ background: {v['btn']}; color: {v['text']};
-                padding: 5px 12px; border: 1px solid {v['border']};
-                border-top-left-radius: 5px; border-top-right-radius: 5px; margin-right: 2px; }}
-QTabBar::tab:hover {{ background: {v['btn_hov']}; }}
-QTabBar::tab:selected {{ background: {v['sel']}; color: {v['sel_text']}; }}
+QTabWidget::pane {{ border: 1px solid {v['border']}; border-radius: 7px;
+                    background: {v['panel']}; top: -1px; padding: 4px; }}
+QTabBar {{ background: {v['row']}; border-radius: 6px; padding: 2px; }}
+QTabBar::tab {{ background: transparent; color: {v['muted']};
+                padding: 4px 12px; border: 1px solid transparent;
+                border-radius: 5px; margin: 2px; }}
+QTabBar::tab:hover {{ background: {v['btn_hov']}; color: {v['text']}; }}
+QTabBar::tab:selected {{ background: {v['accent_soft']}; color: {v['accent_text']};
+                         border-color: {v['accent_border']}; font-weight: bold; }}
 
-QHeaderView::section {{ background: {v['head']}; color: {v['text']};
-                        border: 1px solid {v['border']}; padding: 3px 6px; }}
+QTableWidget, QTreeWidget {{ background: {v['row']}; alternate-background-color: {v['panel']};
+                             border: 1px solid {v['border']}; border-radius: 6px;
+                             gridline-color: {v['border']}; }}
+QHeaderView::section {{ background: {v['head']}; color: {v['muted']}; font-weight: bold;
+                        border: none; border-bottom: 1px solid {v['border']};
+                        border-right: 1px solid {v['border']}; padding: 5px 8px; }}
 QToolBox::tab {{ background: {v['head']}; color: {v['text']}; border: 1px solid {v['border']};
-                 border-radius: 5px; padding: 4px 8px; }}
+                 border-radius: 6px; padding: 4px 8px; }}
 """
+
+
+def apply_titlebar(widget):
+    """在 Windows 10/11 上同步原生窗口标题栏深浅模式，消除顶部亮色边框割裂感。"""
+    import os
+    if os.name != "nt" or widget is None:
+        return
+    try:
+        import ctypes
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return
+        dark = ctypes.c_int(1 if _current == "dark" else 0)
+        dwm = ctypes.windll.dwmapi
+        # Win11 / Win10 20H1+ 用 20；更早期 Win10 兼容回退 19
+        res = dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        if res != 0:
+            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+    except Exception:                                              # noqa: BLE001
+        pass
 
 
 def apply(app, name=None):

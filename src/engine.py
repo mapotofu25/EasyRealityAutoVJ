@@ -10,6 +10,9 @@
 自动模式：综合低频能量/瞬态密度/BPM 稳定性/节拍清晰度/频谱复杂度/
 段落标签/能量趋势/人声占比 每秒打分，选最高分模式；手动模式可强制固定。
 """
+from app_paths import data_root
+from app_paths import storage_join
+from song_identity import local_song_id
 import collections
 import copy
 import hashlib
@@ -29,7 +32,10 @@ from PySide6.QtGui import QImage, QPainter, QColor
 
 from media_manager import make_player, _STALL_SECS
 from match_engine import match_clips
+from auto_pool import least_recent_clips, record_auto_play
+from media_availability import MediaAvailability
 from beatgrid import GridClock
+from tap_tempo import PerformanceTempo, TempoRequest
 import sections                     # 能量段落表（曲库预设，见 src/sections.py）
 import output_model                 # 多屏输出配置（纯数据模型）
 from fp import hint_window_frames
@@ -116,6 +122,8 @@ LIB_HARM_TOL = 0.06
 def content_speed(snap, sync_on=True):
     """素材播放倍速 = 参照 BPM / 128（夹在 0.3~2.5）。
 
+    已确认的连续跟速优先采用当前实测 BPM；其他状态保留以下锚点/曲库优先级。
+
     ★★★ 2026-11-02 现场取证（OBS 22:20–23:10，Funkot 实际 **190 BPM**）：
       实时自相关在现场粒度（block=1323 ⇒ 33.3 帧/秒）下锁到 **125.5**（偶尔 95.5），
       素材倍速只有 0.75~0.98×（应为 1.48×）—— 用户说的"素材速度没跟上来"。
@@ -186,6 +194,13 @@ def content_speed(snap, sync_on=True):
     if not sync_on:
         return 1.0
 
+    if d.get("tempo_active") and 40.0 <= live <= 300.0:
+        return max(0.3, min(2.5, live / 128.0))
+
+    # Confirmed recent kicks follow a moving tempo; long windows lag DJ faders.
+    if d.get("bpm_following") is True and 60.0 <= live <= 300.0:
+        return max(0.3, min(2.5, live / 128.0))
+
     # ① 离线锚点（最可信）
     if anchor > 0.0:
         if live <= 0.0:
@@ -220,14 +235,14 @@ LIB_HARM_TOL = 0.06
 
 def _health_log_path():
     """每层健康快照日志路径：`%LOCALAPPDATA%\\AutoVJ\\layer_health.log`。"""
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ", "layer_health.log")
+    return storage_join(str(data_root()), "layer_health.log")
 
 
 _CLIP_LOG_LOCK = threading.Lock()
 
 
 def _clip_calls_path():
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ", "clip_calls.log")
+    return storage_join(str(data_root()), "clip_calls.log")
 
 
 def _log_clip_call(lay, item):
@@ -378,7 +393,7 @@ _OUTPUT_FAIL_LOG_MIN = 30.0     # 失败日志限流：退避中每这么久最�
 
 def _output_health_path():
     """输出侧失败/恢复日志路径：`%LOCALAPPDATA%\\AutoVJ\\output_health.log`。"""
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ", "output_health.log")
+    return storage_join(str(data_root()), "output_health.log")
 
 
 def _output_health_write(line):
@@ -721,6 +736,8 @@ class Layer:
         self.auto_mode = False   # 自动模式：按曲风自动挑素材
         self.auto_clips = []     # [MediaItem]（自动模式挑的素材，独立于手动 clips）
         self._pool_history = []  # 最近进过自动池的路径（跨段落避重，1.2 Beta1）
+        self._auto_played = {}   # path -> successful play order; references, never decoders
+        self._auto_play_serial = 0
         self.fixed = -1          # -1 自动；>=0 固定播放的素材索引
         self.next_est = None     # 预估的下一个素材（供预览区"下一个素材预看"）
         # 运行时
@@ -1038,10 +1055,18 @@ class AutoVJEngine(QObject):
         #   铁律：**凡"某字段恒为 -1/0/None"先验证取数对象本身存不存在**（`getattr` 默认值
         #   会把"取错了对象"和"还没数据"伪装成同一件事）。
         self.audio = audio_state
+        tempo_cfg = config["audio"].get("tempo", {})
+        self._tempo_request = TempoRequest(tempo_cfg.get("mode", "auto"),
+                                           tempo_cfg.get("manual_bpm", 120.0))
+        self._performance_tempo = PerformanceTempo()
         # 真正的音频引擎（读 `_recognizer_engine` 等内部态用）。由 MainWindow 注入，
         # 未注入时为 None ⇒ 调用方必须能退化成"只读 `self.audio` 的公开状态"。
         self._audio_engine = None
         self.library = media_library
+        self._media_availability = MediaAvailability(tuple(media_library.values()))
+        self._media_watch_at = 0.0
+        self._auto_pool_refresh = threading.Event()
+        self._auto_pool_revision = 0
         # ★ 2026-11-09：`safe_decode`（普通视频改走 PyAV）已被用户要求去掉，
         #   普通视频固定走 OpenCV；带 alpha 的素材仍然走 PyAV（见 media_manager.make_player）。
         self.layers = []
@@ -1233,6 +1258,8 @@ class AutoVJEngine(QObject):
         # 用户按「下一素材」手动重定义的相位：存**绝对拍位**（_bar_off 再按当前栅格宽度取模）。
         # 存绝对值而不是相位，是为了在「4 拍小节」与「8 拍乐句（网格模式）」之间切换宽度时不丢对齐。
         self._bar_off_user = None
+        self._beat_sync_seen = 0.0
+        self._beat_sync_pinned = False
         self._pos_ref = None    # 上次切换时的连续拍位（非逐拍模式）
         # ---- 离线节拍网格（八拍乐句）驱动 ----
         self._song_grid_lookup = {}   # song_id -> grid（ui_main 在曲库就绪后注入）
@@ -1762,6 +1789,10 @@ class AutoVJEngine(QObject):
         self._grid_last_pos = 0.0
         self._grid_last_out = None
         self._bar_off_sid = None          # 手动相位属于哪首歌（换歌即作废，见 _beat_pos_grid）
+        if getattr(self, "_beat_sync_pinned", False):
+            self._bar_off_user = None
+            self._next_due = None
+        self._beat_sync_pinned = False
         self._grid_pending = None
         self._grid_seen = None
         self._grid_segkey = None       # 当前段/锚标识（分段/多锚变化时硬重锚，见 _grid_observe）
@@ -1972,7 +2003,7 @@ class AutoVJEngine(QObject):
                     clock.update(sid, bl, anchor, off, r, ref_t, strong=strong)
                 else:
                     # 低票数窗：只刷新速率、不做相位校正（阻塞项 A）
-                    clock.update_rate(bl, r)
+                    clock.update_rate(bl, r, time.perf_counter())
         elif is_new_win and trusted:
             # 尚未锁定坐标系：只有「本窗可信 + 与上个可信窗一致」才锁定（阻塞项 B）。
             # 多窗一致性：本窗与上个暂存可信窗的 offset 增量，需与挂钟增量一致
@@ -2125,15 +2156,47 @@ class AutoVJEngine(QObject):
             pass
         return self.cfg["auto"]
 
+    def _media_available(self, clip):
+        return self._media_availability.is_available(clip)
+
+    def request_auto_pool_refresh(self):
+        """GUI only posts a bounded notification; the render thread owns pools."""
+        self._auto_pool_refresh.set()
+
+    def _sync_media_availability(self):
+        """每秒更新观察清单并关掉已知丢失项；文件系统调用由独立线程完成。"""
+        now = time.perf_counter()
+        if now < self._media_watch_at:
+            return
+        self._media_watch_at = now + 1.0
+        request = getattr(self, "_auto_pool_refresh", None)
+        if request is not None and request.is_set():
+            request.clear()
+            self._auto_pool_revision += 1
+        items = dict(self.library)
+        for lay in self.layers:
+            for clip in lay.clips:
+                items[clip.path] = clip
+            if getattr(lay, "auto_mode", False):
+                for path, player in list(lay.cache.items()):
+                    clip = items.get(path)
+                    if clip is None or self._media_availability.status(clip) is not False:
+                        continue
+                    lay.cache.pop(path, None)
+                    if player is not None:
+                        player.close()  # 只置退出标志，不等解码器/磁盘
+        self._media_availability.set_items(tuple(items.values()))
+
     def _refresh_auto_layers(self, snap, force_tier=None, force=False, instant=True,
                              presec=False):
         """用 `match_clips` 重新挑自动图层的素材池并立即切换。
 
         ★★ 2026-10-30 用户「大砍刀」：**曲风没了**，所以这里不再有"曲风变化才重算"
           的门控（`_current_genres` / `_last_genres` / `_auto_refresh_t` 一并删除）。
-          现在的重算时机只有两个：
+          重算时机：
             · `force_tier` 给定时（能量跨档 / 段落切换 / 实时档位变化）——按该档重 roll；
             · `force=True`（换库、重扫素材、手动重排角色后由 UI 调用）；
+            · 素材库通知或后台可用性快照变化：更新候选，保留当前播放/固定控制；
             · 否则（每帧 tick 调进来）**只在某层池子为空时补一次**，绝不每帧重 roll
               （那会让随机序列每帧变化 ⇒ 画面狂切）。
         force_tier: None / "low" / "mid" / "high" —— 池子按动态档过滤/前置。
@@ -2141,8 +2204,10 @@ class AutoVJEngine(QObject):
                  跨档用 False，避免用户选了淡入淡出却被 instant 硬切）。"""
         # ★ 段落接管时用目标能量（见 `_energy_for_switch`）
         self._phase = "refresh_pool"
+        self._sync_media_availability()
         energy = self._energy_for_switch(snap)   # 注意：0.0 就是 0.0，不能当成 0.5
         changed = []
+        revision = (getattr(self, "_auto_pool_revision", 0), self._media_availability.revision)
         for lay in self.layers:
             if not getattr(lay, "auto_mode", False):
                 continue
@@ -2153,15 +2218,27 @@ class AutoVJEngine(QObject):
                     continue
             except Exception:                                  # noqa: BLE001
                 pass
-            if force_tier is None and not force and lay.clips:
-                continue                      # 池子非空且非强制 ⇒ 保持现状（不 churn）
+            previous = getattr(lay, "_auto_pool_revision", None)
+            pool_changed = previous != revision and (previous is not None or revision != (0, 0))
+            lay._auto_pool_revision = revision
+            if force_tier is None and not force and not pool_changed:
+                if lay.clips and lay.player is not None:
+                    continue                  # Presence revisions already invalidate a healthy pool.
+                missing = any(self._media_availability.status(c) is False for c in lay.clips)
+                ready = any(self._media_available(c) for c in lay.clips)
+                if lay.clips and not missing and (lay.player is not None or not ready):
+                    continue                  # 健康池/尚待首次检查的池保持原状
+                if (0 <= lay.fixed < len(lay.clips)
+                        and self._media_available(lay.clips[lay.fixed])):
+                    continue                  # 其他素材掉线不能解除用户对健康素材的固定
+                if (not lay.clips and getattr(lay, "_empty_media_revision", -1)
+                        == self._media_availability.revision
+                        and time.perf_counter() < getattr(lay, "_empty_media_retry_at", 0.0)):
+                    continue                  # 同一空池最多每秒重查，保留角色编辑后的恢复
             # 记住当前正在播的素材：换池时保留画面，等切换点（小节线）再切
             cur_path = lay.clips[lay.cur].path if (0 <= lay.cur < len(lay.clips)) else None
             old_item = (lay.clips[lay.cur]
                         if (0 <= lay.cur < len(lay.clips)) else None)
-            _hist = [str(p) for p in (getattr(lay, "_pool_history", None) or []) if p]
-            _old = [str(getattr(c, "path", "") or "") for c in (lay.clips or [])]
-            _ex = {p for p in (_hist + _old) if p}
             # 换池时按**素材路径**保留用户调过的大小/位置；否则自动层每次
             # 段落/能量重 roll 都会把刚调好的 xform 重置回默认值。
             try:
@@ -2172,8 +2249,20 @@ class AutoVJEngine(QObject):
                         _xf_keep[_p] = dict(_x)
             except Exception:                                  # noqa: BLE001
                 _xf_keep = {}
-            picked = list(match_clips(energy, self.library, role=lay.role, n=4,
-                                      tier=force_tier, exclude_paths=_ex))
+            # Full eligible references; decoder creation stays lazy and LRU-bounded.
+            picked = list(match_clips(energy, self.library, role=lay.role, n=None,
+                                      tier=force_tier,
+                                      is_available=self._media_available))
+            lay._auto_played = {path: order for path, order in getattr(lay, "_auto_played", {}).items()
+                                if path in self.library}
+            if (pool_changed and force_tier is None and not force
+                    and lay.player is not None and old_item is not None
+                    and self._media_available(old_item) and not old_item.excluded
+                    and old_item.roles.get(lay.role, False)):
+                from auto_pool import update_live_pool
+                if update_live_pool(lay, picked, self._media_available):
+                    changed.append(self.layers.index(lay))
+                continue
             # ★ 2026-11-26：换池时记住刚换下来的当前素材；面板会把它作为
             #   “上一段（已换下）”的缩略图留在自动层素材池末尾。
             lay._prev_pool_clip = old_item
@@ -2197,6 +2286,8 @@ class AutoVJEngine(QObject):
             lay.order_i = 0
             lay.order_dir = 1
             if not picked:
+                lay._empty_media_revision = self._media_availability.revision
+                lay._empty_media_retry_at = time.perf_counter() + 1.0
                 # 素材库已没有该角色的素材：清空画面（不再保留已删除素材的残留）
                 if lay.player:
                     lay.player.close()
@@ -2220,7 +2311,8 @@ class AutoVJEngine(QObject):
                 lay.pre_idx = -1
                 changed.append(self.layers.index(lay))
                 continue
-            if force_tier is not None or lay.player is None or lay.cur < 0:
+            if (force_tier is not None or lay.player is None or lay.cur < 0
+                    or (old_item is not None and not self._media_available(old_item))):
                 # ★★★ 2026-11-07（用户：「The Songbird 来回放，素材固定在那几个」）：
                 #   这里原来**永远挑新池的第 0 个**（`_switch_layer_to(lay, 0)`）。
                 #   段落边界每次都走 `force_tier` ⇒ 每次都切到池里的第 0 个；
@@ -2236,8 +2328,11 @@ class AutoVJEngine(QObject):
                     lay._presec_path = None
                 try:
                     if len(picked) > 1:
-                        _cand = [i for i, _c in enumerate(picked)
-                                 if getattr(_c, "path", None) != cur_path]
+                        _cand = [i for i in self._candidate_indices(lay, snap, tier=force_tier)
+                                 if getattr(picked[i], "path", None) != cur_path]
+                        if not _cand:
+                            _cand = [i for i, _c in enumerate(picked)
+                                     if getattr(_c, "path", None) != cur_path]
                         _pre = -1
                         if _presec_path:
                             for _idx in _cand:
@@ -2352,8 +2447,7 @@ class AutoVJEngine(QObject):
         try:
             lg = getattr(self, "_cue_section_log", None)
             if lg is None:
-                path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ",
-                                    "cue_health.log")
+                path = storage_join(str(data_root()), "cue_health.log")
                 lg = _LayerHealthLog(path, max_lines=800, keep=400)
                 self._cue_section_log = lg
             lg.write("[%s] [S] %s" % (time.strftime("%H:%M:%S"), msg))
@@ -2634,7 +2728,7 @@ class AutoVJEngine(QObject):
         """段落边界前 `lead` 秒，按**下一段**的档位预热一个素材。
 
         为什么要做（2026-11-08 现场「素材掉帧」）：
-          段落切换会 `_refresh_auto_layers(force_tier=...)` 重建 4 个候选并立即
+          段落切换会 `_refresh_auto_layers(force_tier=...)` 重建候选并立即
           选一个切过去。若选中的是全新解码器，首帧要现开容器 + 等 GPU/软解
           （大 DXV、机械盘实测 1~2 秒）；这 1~2 秒里旧素材继续显示/冻结，
           看起来就是「素材掉帧」。提前 4 秒预热，边界那一下新播放器已经有首帧。
@@ -2714,8 +2808,7 @@ class AutoVJEngine(QObject):
                         lay.pre_idx = _ci
                         warmed = 1
                 else:
-                    # 预热必须和 `_refresh_auto_layers` 用**同一套排除集**
-                    # （历史 + 当前池），否则预热的是 A、边界选中的是 B。
+                    # Shortlist up to four warming options; the live pool stays complete.
                     _hist = [str(p) for p in
                              (getattr(lay, "_pool_history", None) or []) if p]
                     _old = [str(getattr(c, "path", "") or "")
@@ -2723,7 +2816,8 @@ class AutoVJEngine(QObject):
                     _ex = {p for p in (_hist + _old) if p}
                     picked = list(match_clips(energy, self.library, role=lay.role,
                                               n=4, tier=tier,
-                                              exclude_paths=_ex))
+                                              exclude_paths=_ex,
+                                              is_available=self._media_available))
                     if picked:
                         cur_path = (lay.clips[lay.cur].path
                                     if 0 <= lay.cur < len(lay.clips) else None)
@@ -2956,7 +3050,7 @@ class AutoVJEngine(QObject):
                     or (_now - AutoVJEngine._err_log_t) >= _ERR_LOG_MIN_INTERVAL):
                 AutoVJEngine._err_log_t = _now
                 try:
-                    with open(os.path.join(app_base_dir(), "engine_error.log"),
+                    with open(storage_join(app_base_dir(), "engine_error.log"),
                               "a", encoding="utf-8") as f:
                         f.write("[%s] (累计第 %d 次)\n%s\n"
                                 % (time.strftime("%H:%M:%S"),
@@ -3163,30 +3257,23 @@ class AutoVJEngine(QObject):
         """当前真正参与输出的图层 id 集合。
 
         单屏：只算主屏那份配置（其他屏的图层不合成、不解码）；
-        多屏：所有主屏/独立屏的并集（复制/切分跟随源屏）。
+        多屏：有消费者的主屏/独立屏并集（复制/切分保留其源屏）。
         """
         all_ids = [str(getattr(l, "lid", "")) for l in self.layers]
         try:
             plan = getattr(self, "_out_cfg", None)
             if plan:
                 ids = set()
+                needed = self._consumed_sources()
                 for s in (plan.get("screens") or []):
                     if not isinstance(s, dict):
                         continue
                     if s.get("type") not in ("main", "independent"):
                         continue
+                    if str(s.get("id") or "") not in needed:
+                        continue
                     ids.update(str(x) for x in output_model.effective_layers(
                         plan, s, all_ids))
-                # ★ 2026-11-25：被完全遮住且无输出路由的屏，暂停其图层解码。
-                hidden = set(getattr(self, "_hidden_sids", None) or ())
-                if hidden:
-                    for s in (plan.get("screens") or []):
-                        if not isinstance(s, dict):
-                            continue
-                        if str(s.get("id") or "") in hidden:
-                            ids.difference_update(
-                                str(x) for x in output_model.effective_layers(
-                                    plan, s, all_ids))
                 return ids
             active = output_model.active_config(self.cfg)
             if active is not None:
@@ -3194,6 +3281,13 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             pass
         return set(all_ids)
+
+    def _consumed_sources(self):
+        needed = output_model.consumed_sources(
+            self._out_cfg, getattr(self, "_display_route_ids", ()),
+            getattr(self, "_preview_route_id", ""),
+            getattr(self, "_route_thumb_consumers", False))
+        return needed - set(getattr(self, "_hidden_sids", None) or ())
 
     def _tick_locked(self):
         self._ptrace = []
@@ -3221,6 +3315,9 @@ class AutoVJEngine(QObject):
             pass
         self._phase_set("tick")
         snap = self.audio.snapshot()
+        snap = self._tempo_snapshot(snap)
+        self._apply_beat_sync(snap)
+        self._sync_media_availability()
         # ★★★ 2026-11-12（用户：没声音待机仍有 25~35% CPU）：
         #   运行中但长时间无音频时，播放器仍在按源帧率解码、5 屏整合/Spout/GUI
         #   仍按 30fps 跑。这里进入"静音待机"：解码/合成/GUI 全部降到
@@ -3279,6 +3376,7 @@ class AutoVJEngine(QObject):
         # 换歌了，用户手动对齐的相位不再代表新歌的小节线，交回给音频识别的 downbeat。
         if self._bar_off_user is not None and snap.get("silent_sec", 0.0) > 3.0:
             self._bar_off_user = None
+            self._beat_sync_pinned = False
             self._next_due = None
 
         # 静音待机：没有音频时不推进自动换素材/模式/Kv，避免不断打开新播放器
@@ -3452,7 +3550,9 @@ class AutoVJEngine(QObject):
         #   旧 PySide GL 版会长时间持 GIL；新后端不依赖 Qt，默认启用，失败自动回退 CPU。
         _gpu_done = False
         _render_done = False
-        if getattr(self, "_render_active", False):
+        _render_retry = float(getattr(self, "_render_retry_at", 0.0))
+        if (getattr(self, "_render_active", False)
+                or (_render_retry > 0 and time.perf_counter() >= _render_retry)):
             self._phase_set("gpu_render")
             try:
                 _render_done = bool(self._render_proc_tick(snap))
@@ -3651,7 +3751,8 @@ class AutoVJEngine(QObject):
                        "phrase_cd": self.phrase_countdown(snap),
                        "grid_view": self.beat_grid_view(snap),
                        # ★ T05②：当前段/多锚（有分段/多锚才有值，否则 None ⇒ HUD 一字不变）
-                       "grid_seg": self.grid_segment_info(snap)}
+                       "grid_seg": self.grid_segment_info(snap),
+                       "tempo": self._performance_tempo.status()}
                 # ★★ 2026-11-11：`next_clips` 功能已随「下一个素材」开关一起删除，
                 #   不再为 10 个图层每 0.25s 调 `next_clip_for()`（现场 ui_snap 205ms 的元凶）。
                 _ui["next_clips"] = {}
@@ -4085,6 +4186,33 @@ class AutoVJEngine(QObject):
             scores["normal"] += (1.0 - k_fast) * 0.9
         return scores
 
+    def request_tempo(self, request):
+        # Latest immutable request; GUI must never wait for the render lock.
+        self._tempo_request = request
+
+    def _tempo_snapshot(self, snap):
+        clock = self._performance_tempo
+        was_active = clock.active
+        result, rephase = clock.update(snap, self._tempo_request, time.perf_counter(),
+                                      getattr(self, "_grid_last_out", 0.0) or 0.0)
+        if rephase:
+            origin = clock.origin
+            self._bar_off_user = origin
+            self._beat_sync_pinned = True
+            self._bar_off_sid = None
+            self.switch_pos = origin
+            self._next_due = None
+            for schedule in self._scr_switch.values():
+                schedule.update(pos=origin, due=None)
+            for lay in self.layers:
+                if not getattr(lay, "is_kv", False) and not getattr(lay, "is_cuesheet", False):
+                    lay.beat_last = origin
+        elif was_active and not clock.active:
+            self._bar_off_user = None
+            self._beat_sync_pinned = False
+            self._next_due = None
+        return result
+
     def _beat_pos(self, snap):
         """连续拍位（小数）：beat_count + 拍内相位。
         鼓点/BPM 检测不可用（bpm=0 或长时间无鼓点）时，按真实时间以 120BPM 推算拍位，
@@ -4098,9 +4226,18 @@ class AutoVJEngine(QObject):
           `_grid_coord_delta`（= 上一帧返回拍位 − 本帧原生坐标），叠加后返回拍位在切换处
           **连续、不跳拍**（旧实现只在【网格→音频】记 delta，【音频→网格】重入会跳 ~2 拍
           且随切换次数线性累积）。从未开过网格时 delta 恒为 0 → 原有逻辑逐值不变（零回归）。"""
+        if snap.get("tempo_active"):
+            if getattr(self, "_beat_sync_source", None) != ("tempo", None):
+                _publish_grid_hint(self, -1.0)
+            self._grid_last_out = snap["tempo_pos"]
+            self._beat_sync_source = ("tempo", None)
+            return snap["tempo_pos"]
         gs = self._grid_state(snap)
         in_grid = gs is not None
-        was_grid = getattr(self, "_grid_active_sid", None) is not None
+        previous_sid = getattr(self, "_grid_active_sid", None)
+        was_grid = previous_sid is not None
+        source = ("grid", gs[5]) if in_grid else (
+            "audio" if snap.get("bpm", 0) > 0 and snap.get("beat_active") else "fallback", None)
         if in_grid:
             raw = self._beat_pos_grid(snap, gs)
             self._grid_active_sid = gs[5]     # 记录本帧处于网格模式（song_id）
@@ -4125,18 +4262,22 @@ class AutoVJEngine(QObject):
             # 退出网格模式 ⇒ 清除匹配 hint（识别退回全局众数，与旧行为一致）
             _publish_grid_hint(self, -1.0)
         # 坐标续接：仅在**切换边沿**（网格↔音频）重算平移量，使返回拍位连续（不跳拍）。
-        if in_grid != was_grid:
+        sync_handoff = (getattr(self, "_beat_sync_pinned", False)
+                        and getattr(self, "_beat_sync_source", source) != source)
+        tempo_handoff = getattr(self, "_beat_sync_source", None) == ("tempo", None)
+        if in_grid != was_grid or sync_handoff or tempo_handoff:
             prev_out = getattr(self, "_grid_last_out", None)
             if prev_out is not None:
                 self._grid_coord_delta = prev_out - raw
-            # ★ 2026-10-30：手动相位绑在**旧坐标系**上，坐标系一换它就是错值
-            #   （切换点会整体偏 delta 那么多拍 —— 用户听到的"差 4 拍"就是这么来的）。
-            if getattr(self, "_bar_off_user", None) is not None:
+            # Legacy next-scene phase clears here; explicit sync follows the continuous output.
+            if (getattr(self, "_bar_off_user", None) is not None
+                    and not getattr(self, "_beat_sync_pinned", False)):
                 self._bar_off_user = None
                 self._next_due = None
         delta = getattr(self, "_grid_coord_delta", 0.0)
         out = raw + delta if delta else raw
         self._grid_last_out = out
+        self._beat_sync_source = source
         return out
 
     def _beat_pos_grid(self, snap, gs):
@@ -4168,9 +4309,14 @@ class AutoVJEngine(QObject):
         #   继续生效，后面的歌就整体偏掉（偏多少取决于当时按在第几拍，常听到的就是差 4 拍）。
         #   用户按它的语义本来就是"这一首从现在开始按我的拍走"，换歌必须回到网格给的八拍头。
         if getattr(self, "_bar_off_sid", None) != sid:
-            self._bar_off_sid = sid
-            if getattr(self, "_bar_off_user", None) is not None:
+            keep_sync = (getattr(self, "_bar_off_sid", None) is None
+                         and getattr(self, "_beat_sync_pinned", False))
+            # After silence, adopt only a recognition captured after this playback start.
+            if not keep_sync or float(snap.get("recognized_t", 0.0)) > self._beat_sync_seen:
+                self._bar_off_sid = sid
+            if getattr(self, "_bar_off_user", None) is not None and not keep_sync:
                 self._bar_off_user = None
+                self._beat_sync_pinned = False
                 self._next_due = None
                 self._section_log("换歌 ⇒ 作废手动相位（回到八拍头）sid=%s" % sid)
         now = time.perf_counter()
@@ -4186,16 +4332,49 @@ class AutoVJEngine(QObject):
                                hint_window_frames(bl))
         return pos
 
+    def _apply_beat_sync(self, snap):
+        at, manual = snap.get("beat_sync", (0.0, False))
+        if at <= 0 or at == getattr(self, "_beat_sync_seen", 0.0):
+            return
+        self._beat_sync_seen = at
+        if snap.get("tempo_active") and not manual:
+            return
+        pos = self._beat_pos(snap)
+        gs = None if snap.get("tempo_active") else self._grid_state(snap)
+        rate = (gs[4] / gs[1] if gs else float(snap["bpm"]) / 60
+                if snap.get("bpm", 0) > 0 and snap.get("beat_active") else 2.0)
+        # Backdate to the audio block, including when standby rendering was slow.
+        origin = pos - max(0.0, time.perf_counter() - at) * rate
+        self._bar_off_user = origin
+        if snap.get("tempo_active"):
+            self._performance_tempo.origin = origin
+        self._beat_sync_pinned = True
+        self._bar_off_sid = gs[5] if manual and gs else None
+        self.switch_pos = origin
+        self._next_due = None
+        self._due_off = self._bar_off(snap)
+        for schedule in self._scr_switch.values():
+            schedule.update(pos=origin, due=None)
+        for lay in self.layers:
+            if not getattr(lay, "is_kv", False) and not getattr(lay, "is_cuesheet", False):
+                lay.beat_last = origin
+
     @_locked
     def phrase_countdown(self, snap):
         """网格模式下「距下一个八拍头还有几拍 / 几秒」；非网格模式返回 None。
 
         秒的换算必须用 r：原曲 1 拍 = beat_len 秒，播放快 r 倍 ⇒ 1 拍 = beat_len/r 秒。"""
+        if snap.get("tempo_active"):
+            return None
         gs = self._grid_state(snap)
         if gs is None:
             return None
         _grid, bl, _anchor, _off, r, _sid = gs
-        self._beat_pos(snap)      # 先推进网格时钟（保证本帧已吸收最新识别参考）
+        pos = self._beat_pos(snap)
+        if getattr(self, "_beat_sync_pinned", False):
+            beats = (self._bar_off(snap) - pos) % 8.0
+            beats = beats if beats > 1e-6 else 8.0
+            return beats, beats * bl / max(1e-6, r)
         beats = max(0.0, self._grid_clock.beats_to_phrase(time.perf_counter()))
         # 手动相位翻转：时钟坐标里的八拍头在 `≡0 (mod 8)`，翻转后真正的乐句头在 `≡4 (mod 8)`，
         # 所以"还有几拍到八拍头"要跟着挪半句。flip=0 时与旧行为逐值一致（零回归）。
@@ -4220,6 +4399,8 @@ class AutoVJEngine(QObject):
         ⚠ 本方法**不加 `@_locked`**：只被 `_tick_locked`（已持 `_tick_lock`，RLock 可重入）
           调用，结果随 `ui_snapshot` 一起发布给 GUI；GUI 侧绝不直接调它（那会抢渲染锁）。
         """
+        if snap.get("tempo_active"):
+            return None
         try:
             gs = self._grid_state(snap)
         except Exception:                                        # noqa: BLE001
@@ -4294,7 +4475,7 @@ class AutoVJEngine(QObject):
             off = float(self._bar_off(snap))
         except Exception:
             off = 0.0
-        idx = int(round(int(math.floor(float(p))) - off)) % w
+        idx = int(math.floor(float(p) - off + 1e-7)) % w
         return idx, w
 
     def _beat_recent(self, snap):
@@ -4546,6 +4727,8 @@ class AutoVJEngine(QObject):
 
     def _align_width(self, snap):
         """切换点对齐的栅格宽度（拍）：网格模式=8（八拍乐句头），否则=4（4/4 小节线，现状）。"""
+        if snap.get("tempo_active"):
+            return 4.0
         return 8.0 if self._grid_state(snap) is not None else 4.0
 
     def _bar_off(self, snap):
@@ -4579,7 +4762,7 @@ class AutoVJEngine(QObject):
         """拍位所在小节的起始拍位（按小节头相位对齐，floor 到当前小节）
         注：始终按 4 拍一小节 floor —— 网格坐标里的"拍"就是真实拍，bar=4 拍在任何模式下都对。"""
         off = self._bar_off(snap)
-        return off + math.floor((pos - off) / 4.0) * 4.0
+        return off + math.floor((pos - off) / 4.0 + 1e-7) * 4.0
 
     # 自动贴小节线的介入门槛（拍）：目标点离最近的小节线**不足这么多拍**时不动它。
     # 用户 2026-09-24 要求「只有明显偏移才介入」：以前任何偏移都会把切换点拉正，
@@ -4888,18 +5071,19 @@ class AutoVJEngine(QObject):
         except Exception:                                          # noqa: BLE001
             pass
 
-    def _candidate_indices(self, lay, snap):
+    def _candidate_indices(self, lay, snap, *, tier=None):
         """当前可切换的候选素材索引（不改动任何状态，供切换与"下一个素材"预估共用）"""
         _a = self._auto_for(lay)          # ★ U7：按该层所属屏的 auto 参数
         cooldown = float(_a.get("cooldown_sec", 20))
         now = time.perf_counter()
-        idxs = list(range(len(lay.clips)))
+        idxs = [i for i, c in enumerate(lay.clips) if self._media_available(c)]
         prefer = []
         fallback = None   # 缓和段二级兜底：避开高动态/频闪（用中动态/未标动态兜底）
         if _a.get("energy_map", True):
             hi, lo, mid = [], [], []
             flash = set()
-            for i, c in enumerate(lay.clips):
+            for i in idxs:
+                c = lay.clips[i]
                 tags = set(c.all_tags())
                 if DYNAMIC_FLICKER in tags:
                     flash.add(i)
@@ -4912,9 +5096,12 @@ class AutoVJEngine(QObject):
                 # 未标动态：不分类（低能量不选）
             # ★ 用目标能量判偏好：否则段落选了 drop、候选却还按实测低能量挑低动态素材
             _E_sel = self._energy_for_switch(snap)
-            if _E_sel >= 0.80 and hi:
+            # Automatic selection uses the same thresholds as full-pool matching.
+            hi_cut = sections.TIER_HI if lay.auto_mode else 0.80
+            lo_cut = sections.TIER_LO if lay.auto_mode else 0.40
+            if (tier == "high" or (tier is None and _E_sel >= hi_cut)) and hi:
                 prefer = hi                    # 高潮段：优先高动态/频闪
-            elif _E_sel < 0.40:
+            elif tier == "low" or (tier is None and _E_sel < lo_cut):
                 # 缓和段：只低动态；低动态被 cooldown/recent 过滤完→中动态兜底（少选）；
                 # 无低/中动态→避开高动态/频闪（未标动态做最后手段）。绝不选未标/高动态/频闪优先。
                 if lo:
@@ -4941,7 +5128,8 @@ class AutoVJEngine(QObject):
                      and (lay.clips[i].path not in lay.recent or now - lay.last_switch_t > cooldown)]
         if not cands:
             cands = [i for i in idxs if i != lay.cur]
-        return cands
+        fresh = {clip.path for clip in least_recent_clips(lay, [lay.clips[i] for i in cands])}
+        return [i for i in cands if lay.clips[i].path in fresh]
 
     @_locked
     def next_clip_for(self, lay):
@@ -4949,10 +5137,11 @@ class AutoVJEngine(QObject):
         if not lay or not lay.clips:
             return None
         if lay.fixed >= 0 and 0 <= lay.fixed < len(lay.clips):
-            return lay.clips[lay.fixed]
+            clip = lay.clips[lay.fixed]
+            return clip if self._media_available(clip) else None
         if self.beat_owns(lay) and lay.pair and len(lay.clips) >= 2:
             nxt = lay.pair[lay.pair_turn ^ 1]
-            if 0 <= nxt < len(lay.clips):
+            if 0 <= nxt < len(lay.clips) and self._media_available(lay.clips[nxt]):
                 return lay.clips[nxt]
         cands = self._candidate_indices(lay, self.audio.snapshot())
         if not cands:
@@ -5084,6 +5273,8 @@ class AutoVJEngine(QObject):
         if not (0 <= lay.cur < len(lay.clips)):
             return
         clip = lay.clips[lay.cur]
+        if getattr(lay, "auto_mode", False) and not self._media_available(clip):
+            return
         path = getattr(clip, "path", "")
         # 换素材 ⇒ 重置该图层的冷却与计数（计数语义是"同一素材累计"）。
         # ⚠ 不重置 `_heal_next_t`：它只限检查频率、不是冷却，重置只会让换素材瞬间多放行一次。
@@ -5179,6 +5370,9 @@ class AutoVJEngine(QObject):
         if not getattr(lay, "visible", True):
             return
         if not (0 <= lay.cur < len(lay.clips)):
+            return
+        if (getattr(lay, "auto_mode", False)
+                and not self._media_available(lay.clips[lay.cur])):
             return
         # ★★ 2026-11-17（用户：切歌时视频输出卡顿掉帧十几秒）：
         #   `hide_silent` 图层在静音时、`opacity=0` 的图层，合成端**故意**不画，
@@ -5370,7 +5564,8 @@ class AutoVJEngine(QObject):
             cands = []
         cands = [i for i in cands if i != lay.cur]
         if not cands:                        # 兜底：候选被 recent/cooldown 过滤空时，任取一个非当前
-            cands = [i for i in range(len(lay.clips)) if i != lay.cur]
+            cands = [i for i in range(len(lay.clips)) if i != lay.cur
+                     and self._media_available(lay.clips[i])]
         if not cands:
             return False
         bad_path = getattr(lay.clips[lay.cur], "path", "")
@@ -5383,7 +5578,8 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             pass
         try:
-            self._switch_layer_to(lay, nxt)      # 正常过渡切换（`_tick_lock` 可重入）
+            if not self._switch_layer_to(lay, nxt):  # 切换前状态变化时保留原画面
+                return False
         except Exception:                                      # noqa: BLE001
             return False
         self._silent_log(lay, "无帧跳过",
@@ -5583,6 +5779,8 @@ class AutoVJEngine(QObject):
         #      2026-09-30「12 核 / 磁盘 750MB/s」事故的根因之一。
         if getattr(lay, "is_cuesheet", False):
             return self._cue_get_player(lay, clip)
+        if getattr(lay, "auto_mode", False) and not self._media_available(clip):
+            return None                       # 包括旧池、预热和看门狗的直达调用
         # 解码缩放上限：默认画布 1.0x（720p 输出不再把 1080p 源整帧搬来搬去）；
         # 有放大/旋转/码表时仍用 1.5x 留余量。见 `_decode_limit`。
         mw, mh = self._decode_limit(lay)
@@ -5927,17 +6125,11 @@ class AutoVJEngine(QObject):
             self._cue_pos_tracker.reset()
         return self._cue_manual_clock
 
-    @staticmethod
-    def _cue_song_id_of(path):
-        """路径 → 指纹库 id。**与 `ui_main` 建库处同一算法**：
-        `int(hashlib.md5(path.encode("utf-8")).hexdigest()[:8], 16)`。
-
-        ⚠ 这条曾差点写错：我最初按"整数索引查 `music_library`"实现，而现场是**路径哈希**
-          ⇒ 真机上会"永远查不到歌"。已按建库处对齐（`ui_main.py:1791`）。
-          如果哪天建库算法变了，这里必须同步改（否则认歌链路静默失效）。
-        """
+    def _cue_song_id_of(self, path):
+        """Use the stored recognition ID after relocation, or the legacy path ID."""
         try:
-            return int(hashlib.md5(str(path).encode("utf-8")).hexdigest()[:8], 16)
+            value = local_song_id(str(path), (self.cfg["music_meta"] or {}).get(str(path)))
+            return value if value is not None else -1
         except Exception:                                        # noqa: BLE001
             return -1
 
@@ -6371,8 +6563,7 @@ class AutoVJEngine(QObject):
                        float(getattr(self, "_cue_dark_max", 0.0) or 0.0),
                        int(getattr(self, "_cue_dark_n", 0) or 0),
                        _ev, _tier))
-            path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ",
-                                "cue_health.log")
+            path = storage_join(str(data_root()), "cue_health.log")
             _d = os.path.dirname(path)
             if _d and not os.path.isdir(_d):
                 os.makedirs(_d, exist_ok=True)      # 兜底：目录不在也能写（不在热路径，每 2s 一次）
@@ -7297,7 +7488,7 @@ class AutoVJEngine(QObject):
             pass
         return it
 
-    def _cue_frame(self, lay, ps):
+    def _cue_frame(self, lay, ps, gpu=False):
         """取该子层当前应显示的帧。
 
         ★★ 三段式（团队裁定，**别改**）：
@@ -7410,10 +7601,11 @@ class AutoVJEngine(QObject):
             except Exception:                                     # noqa: BLE001
                 pass
 
-        cache = getattr(lay, "_cue_last_frame", None)
+        cache_attr = "_cue_last_gpu_frame" if gpu else "_cue_last_frame"
+        cache = getattr(lay, cache_attr, None)
         if not isinstance(cache, dict):
             cache = {}
-            lay._cue_last_frame = cache
+            setattr(lay, cache_attr, cache)
 
         # ★ 到出点：**持最后一帧**（不 seek、不越过、不黑）—— 与 Cue 端 timeline A2 一致
         # ⚠⚠ 2026-10-22：**GIF 例外**。GIF 播放器（`GifPlayer`）是"自走时钟 + 内部循环"，
@@ -7426,7 +7618,11 @@ class AutoVJEngine(QObject):
             if last is not None and not last.isNull():
                 return last
         try:
-            img = player.current()
+            if gpu:
+                from gpu_frames import current_for_gpu
+                img = current_for_gpu(player)
+            else:
+                img = player.current()
         except Exception:                                         # noqa: BLE001
             img = None
         if img is None or img.isNull():
@@ -7527,7 +7723,11 @@ class AutoVJEngine(QObject):
     @_locked
     def _switch_layer_to(self, lay, idx, instant=False):
         if idx < 0 or idx >= len(lay.clips):
-            return
+            return False
+        _item = lay.clips[idx]
+        player = self._get_player(lay, _item)
+        if player is None:
+            return False                      # 被跳过时保留原播放器、索引和过渡
         old = lay.player
         old_idx = lay.cur
         old_item = (lay.clips[old_idx]
@@ -7536,15 +7736,16 @@ class AutoVJEngine(QObject):
         lay.prev_idx = old_idx if not instant else -1
         lay._trans_prev_item = None if instant else old_item
         lay.cur = idx
-        _item = lay.clips[idx]
-        lay.player = self._get_player(lay, _item)
+        lay.player = player
         lay.trans_start = time.perf_counter()
         lay.trans_active = not instant
         lay.last_switch_t = time.perf_counter()
         _log_clip_call(lay, _item)
         lay.recent.append(_item.path)
+        record_auto_play(lay, _item)
         if len(lay.recent) > max(3, len(lay.clips) // 2):
             lay.recent.pop(0)
+        return True
 
     @_locked
     def next_scene(self):
@@ -7567,6 +7768,7 @@ class AutoVJEngine(QObject):
         # ★ 按下即栅格头：存**绝对拍位**（_bar_off 再按当前宽度取模）
         #   —— 非网格（w=4）等价于旧的 `beat % 4`；网格模式（w=8）即"按下即八拍头"。
         self._bar_off_user = float(beat)
+        self._beat_sync_pinned = False
         self._next_due = None                # 强制重排下一次切换
         self._due_off = self._bar_off(snap)
         for lay in self.layers:
@@ -7676,7 +7878,7 @@ class AutoVJEngine(QObject):
                 return False
         except Exception:                                          # noqa: BLE001
             return False
-        return len(getattr(lay, "clips", None) or []) >= 2
+        return sum(self._media_available(c) for c in lay.clips) >= 2
 
     def _beat_tick(self, snap):
         """逐拍交替：只在 drop 段、只接管前景层；对子跟着段落换。"""
@@ -7693,7 +7895,9 @@ class AutoVJEngine(QObject):
             interval = max(0.25, float(bc.get("interval_beats", 1) or 1))
             # ★ 2026-11-21（用户）：一对素材跟着段落走 —— 进新段落才换下一对，
             #   段内一直 A↔B 交替（不再按「每对小节数」换）。
-            if lay.pair is None or getattr(lay, "beat_sec", None) != epoch:
+            if (lay.pair is None or getattr(lay, "beat_sec", None) != epoch
+                    or any(i >= len(lay.clips) or not self._media_available(lay.clips[i])
+                           for i in lay.pair)):
                 lay.beat_sec = epoch
                 lay.pair = self._new_pair(lay, bc, prev_second=None)
                 lay.pair_turn = 0
@@ -7706,48 +7910,55 @@ class AutoVJEngine(QObject):
                 self._beat_show(lay, lay.pair_turn, bc)
 
     def _new_pair(self, lay, bc, prev_second):
-        n = len(lay.clips)
+        idxs = [i for i, c in enumerate(lay.clips) if self._media_available(c)]
+        n = len(idxs)
+        if n < 2:
+            return None
+        if prev_second not in idxs:
+            prev_second = None
         mode = bc.get("pick_mode", "seq")
         end = bc.get("end_action", "loop")
 
         if mode == "seq":
             if prev_second is None:
-                a = lay.order_i % n
+                a = next((j for j, i in enumerate(idxs) if i >= lay.order_i), 0)
                 b = (a + 1) % n
-                lay.order_i = (b + 1) % n
-                return (a, b)
-            a = prev_second
-            ni = (prev_second + lay.order_dir) % n
-            if ni == prev_second:
-                ni = (prev_second + 1) % n
+                lay.order_i = idxs[(b + 1) % n]
+                return (idxs[a], idxs[b])
+            a = idxs.index(prev_second)
+            ni = (a + lay.order_dir) % n
+            if ni == a:
+                ni = (a + 1) % n
             if ni == 0 and end == "reverse":
                 lay.order_dir = -1
-                ni = (prev_second - 1) % n
+                ni = (a - 1) % n
             if end == "stop" and ni == 0:
-                return lay.pair or (a, (a + 1) % n)
-            b = ni
-            lay.order_i = (ni + 1) % n
-            return (a, b)
+                pair = lay.pair
+                return (pair if pair and all(i in idxs for i in pair)
+                        else (idxs[a], idxs[(a + 1) % n]))
+            lay.order_i = idxs[(ni + 1) % n]
+            return (idxs[a], idxs[ni])
 
         # 随机模式：维护未使用素材池
         seed = int(self.cfg["auto"].get("seed") or 0)
         rng = random.Random(seed) if seed else self.rng
         if prev_second is None:
-            lay.rand_pool = list(range(n))
+            lay.rand_pool = list(idxs)
             rng.shuffle(lay.rand_pool)
             a = lay.rand_pool.pop()
             b = lay.rand_pool.pop()
             pair = (a, b)
         else:
             a = prev_second
-            pool = lay.rand_pool
+            pool = [i for i in (lay.rand_pool or []) if i in idxs]
+            lay.rand_pool = pool
             if not pool:  # 池空：重置，排除当前保留素材
-                pool = [i for i in range(n) if i != a]
+                pool = [i for i in idxs if i != a]
                 rng.shuffle(pool)
                 lay.rand_pool = pool
             cands = [i for i in pool if i != a]
             if not cands:
-                cands = [i for i in range(n) if i != a]
+                cands = [i for i in idxs if i != a]
             b = rng.choice(cands)
             if b in lay.rand_pool:
                 lay.rand_pool.remove(b)
@@ -7761,14 +7972,18 @@ class AutoVJEngine(QObject):
         clip = lay.clips[idx] if 0 <= idx < len(lay.clips) else None
         if clip is None:
             return
+        player = self._get_player(lay, clip)
+        if player is None:
+            return
         lay.prev_player = lay.player
         lay.prev_idx = lay.cur
         lay.cur = idx
-        lay.player = self._get_player(lay, clip)
+        lay.player = player
         lay.trans_start = time.perf_counter()
         lay.trans_active = True
         lay.trans_ms = MODE_META["beat"]["trans_ms"]
         lay.last_switch_t = time.perf_counter()
+        record_auto_play(lay, clip)
         # 逐拍交替间隔可能只有 1 拍（≈0.5s），所以立刻预热对子里的另一个素材，
         # 否则每次交替都要等 70~690ms 才有首帧（用户说的"卡几帧"）。
         other = lay.pair[1 - turn] if lay.pair else -1
@@ -8401,6 +8616,26 @@ class AutoVJEngine(QObject):
         return ""
 
     def _apply_postfx(self, snap, bgr=None, write=True, canvas=None, state_key=None):
+        tgt = canvas if canvas is not None else self.canvas
+        plan = self._prepare_postfx(snap, canvas=tgt, state_key=state_key)
+        if plan is None:
+            return bgr
+        try:
+            from postprocess import postfx_effects_bgr, write_back_bgr
+            out, changed = postfx_effects_bgr(tgt, bgr, **plan)
+            if changed and out is not None:
+                bgr = out
+                if write:
+                    write_back_bgr(tgt, bgr)
+        except Exception as exc:
+            # Preserve the already-composed frame; report without per-frame spam.
+            now = time.perf_counter()
+            if now - getattr(self, "_postfx_error_t", 0.0) >= 5.0:
+                self._postfx_error_t = now
+                self._render_note("CPU 后处理失败：%s" % exc)
+        return bgr
+
+    def _prepare_postfx(self, snap, canvas=None, state_key=None):
         """对合成后的画布应用后处理特效链。
 
         触发模式（每个特效独立）：
@@ -8427,7 +8662,7 @@ class AutoVJEngine(QObject):
             self._postfx_reset_trails(pf_key)
             _pf_info({"mode": "", "g": 0.0, "E": 0.0, "fx": {},
                       "state": "码表接管中，已跳过"})
-            return bgr
+            return None
         cfg = (self._cp_cfg or self.cfg)["postfx"]
         # Kv 待机层显示中：画面以 Kv 为主，跳过整条后处理链
         # （Kv 图层要求完全独立，不受「后处理」等任何设置影响）
@@ -8436,12 +8671,12 @@ class AutoVJEngine(QObject):
             self._postfx_reset_trails(pf_key)
             _pf_info({"mode": "", "g": 0.0, "E": 0.0, "fx": {},
                       "state": "Kv 待机层接管，已跳过"})
-            return bgr
+            return None
         if not cfg or not cfg.get("enabled", True):
             self._postfx_reset_trails(pf_key)
             _pf_info({"mode": "", "g": 0.0, "E": 0.0, "fx": {},
                       "state": "总开关已关闭"})
-            return bgr
+            return None
         self._frame_i = getattr(self, "_frame_i", 0) + 1
         now = time.perf_counter()
         auto_link = bool(cfg.get("auto", True))
@@ -8550,24 +8785,15 @@ class AutoVJEngine(QObject):
         # 拖影：**只在「刚刚停止」那一帧清一次**。
         # ⚠ 旧写法 `reset_trails=not self.running` 在**预览**（从未点开始）时每帧都清 ⇒
         #   拖影在预览里永远为空，用户会认定「拖影这个效果没有用」。
-        _was_run = getattr(self, "_postfx_run_prev", None)
+        _run_states = getattr(self, "_postfx_run_states", None)
+        if _run_states is None:
+            _run_states = self._postfx_run_states = {}
+        _was_run = _run_states.get(pf_key)
         _reset = (_was_run is True) and (not self.running)
-        self._postfx_run_prev = bool(self.running)
-        try:
-            from postprocess import postfx_effects_bgr, write_back_bgr
-            _out, _changed = postfx_effects_bgr(
-                tgt, bgr, cfg, seed=self._frame_i, mods=mods,
-                spectrum=snap.get("spectrum"),
-                reset_trails=_reset,
-                effects_override=effects_override,
-                trail_key=pf_key)
-            if _changed and _out is not None:
-                bgr = _out
-                if write:
-                    write_back_bgr(tgt, bgr)
-        except Exception:
-            pass  # 后处理失败不影响渲染
-        return bgr
+        _run_states[pf_key] = bool(self.running)
+        return {"postfx_cfg": cfg, "seed": self._frame_i, "mods": mods,
+                "spectrum": snap.get("spectrum"), "reset_trails": _reset,
+                "effects_override": effects_override, "trail_key": pf_key}
 
     def _postfx_reset_trails(self, key=None):
         """清空拖影缓冲（步进被跳过时用，避免下次开启闪现旧残影）。
@@ -8816,7 +9042,7 @@ class AutoVJEngine(QObject):
     def _gpu_log(self, msg):
         try:
             from config import app_base_dir
-            p = os.path.join(app_base_dir(), "gpu_compose.log")
+            p = storage_join(app_base_dir(), "gpu_compose.log")
             with open(p, "a", encoding="utf-8") as f:
                 f.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
         except Exception:
@@ -8887,6 +9113,8 @@ class AutoVJEngine(QObject):
             self._render_note("初始化异常，保持 CPU：%s" % e)
 
     def _close_render_client(self, why=""):
+        self._render_retry_at = 0.0
+        self._render_cpu_handoff = None
         clis = list((getattr(self, "_render_clients", None) or {}).values())
         if getattr(self, "_render_client", None) is not None:
             clis.append(self._render_client)
@@ -8915,9 +9143,38 @@ class AutoVJEngine(QObject):
             except Exception:                                  # noqa: BLE001
                 pass
 
+    def _defer_render_scene(self, reason):
+        """A scene limitation can disappear; release native output, then probe
+        collection at most once a second without repeatedly spawning processes.
+        """
+        handoff = getattr(self, '_render_cpu_handoff', None)
+        if handoff is None and getattr(self, '_render_active', False):
+            from gpu_frames import CpuHandoff
+            handoff = CpuHandoff(getattr(self, '_render_scene_layers', []), reason)
+            if handoff.waiting():
+                self._render_cpu_handoff = handoff
+                return True
+        self._render_cpu_handoff = None
+        if getattr(self, "_render_active", False):
+            self._close_render_client("场景暂回 CPU：%s" % reason)
+        now = time.perf_counter()
+        if (reason != getattr(self, "_render_scene_reason", "")
+                or now - getattr(self, "_render_scene_log_t", 0.0) >= 5.0):
+            self._render_scene_reason = reason
+            self._render_scene_log_t = now
+            self._render_note("场景暂回 CPU，稍后重试：%s" % reason)
+        self._render_retry_at = now + 1.0
+        return False
+
     def _render_proc_tick(self, snap):
         """把当前场景写进共享内存并投给一屏一进程渲染器。成功返回 True。"""
-        if not getattr(self, "_render_active", False):
+        handoff = getattr(self, '_render_cpu_handoff', None)
+        if handoff is not None:
+            if handoff.waiting():
+                return True
+            return self._defer_render_scene(handoff.reason)
+        if not (getattr(self, "_render_active", False)
+                or getattr(self, "_render_retry_at", 0.0)):
             return False
         for c in list((getattr(self, "_render_clients", None) or {}).values()):
             if c is not None and not c.alive():
@@ -8933,14 +9190,6 @@ class AutoVJEngine(QObject):
             _specs = self._route_specs()
         except Exception:                                      # noqa: BLE001
             _specs = []
-        # 非 LUT 调色/后处理依赖 CPU 画布；先保持 CPU 路径，避免"颜色没了"。
-        try:
-            _col = (self.cfg["color"] or {})
-        except Exception:                                      # noqa: BLE001
-            _col = {}
-        if bool(_col.get("on", False)) and str(_col.get("mode", "lut")) != "lut":
-            self._close_render_client("非 LUT 调色暂未接入")
-            return False
         t0 = time.perf_counter()
         all_ids = [str(getattr(l, "lid", "")) for l in self.layers]
         jobs = []
@@ -8959,20 +9208,14 @@ class AutoVJEngine(QObject):
                              "capture": bool(getattr(self, "_single_out_full", False)),
                              "alpha": bool(getattr(self, "_alpha_out", False))})
             _hidden = set(getattr(self, "_hidden_sids", None) or ())
-            _shown = set(getattr(self, "_display_route_ids", None) or ())
-            _sel = str(getattr(self, "_preview_route_id", "") or "")
-            _thumbs = bool(getattr(self, "_route_thumb_consumers", False))
-            if _sel:
-                _shown.add(_sel)
-            _net_all = bool(plan.get("ndi_enabled") or plan.get("spout_enabled"))
+            needed_sources = self._consumed_sources()
             for s in plan.get("screens") or []:
                 if str(s.get("type") or "") != "independent":
                     continue
                 sid = str(s.get("id") or "")
                 if not sid or sid in _hidden:
                     continue
-                if (not _thumbs and sid not in _shown and not _net_all
-                        and not (s.get("ndi") or s.get("spout"))):
+                if sid not in needed_sources:
                     continue
                 cv = self._screen_canvases.get(sid)
                 if cv is None:
@@ -9009,6 +9252,7 @@ class AutoVJEngine(QObject):
             except Exception as e:                            # noqa: BLE001
                 self._close_render_client("收集器导入失败：%s" % e)
                 return False
+            self._render_scene_layers = [lay for job in jobs for lay in job['layers']]
             screens = []
             for job in jobs:
                 s = job["screen"]
@@ -9017,6 +9261,9 @@ class AutoVJEngine(QObject):
                                     if (s or {}).get("params") else None)
                 except Exception:                             # noqa: BLE001
                     self._cp_cfg = None
+                _col = (self._cp_cfg or self.cfg)["color"] or {}
+                if bool(_col.get("on", False)) and str(_col.get("mode", "lut")) != "lut":
+                    return self._defer_render_scene("screen=%s 非 LUT 调色暂未接入" % job["sid"])
                 cv = job["canvas"]
                 # 图层坐标/脉冲仍按 CPU 画布（默认 720p）收集，再整体放大到输出
                 # 1080p。这样用户保存的 img_x/img_scale 不会因为内部倍率变化而缩水。
@@ -9035,23 +9282,16 @@ class AutoVJEngine(QObject):
                     cue_view = self._cue_sheet_view(W, H)
                 except Exception:                             # noqa: BLE001
                     cue_view = None
+                reasons = []
                 desc = _collect(self, job["layers"], snap, W, H,
-                                cue_view=cue_view)
+                                cue_view=cue_view, diagnostics=reasons)
                 if desc is None:
                     self._cp_cfg = None
-                    self._close_render_client("当前场景无法 GPU 收集")
-                    return False
+                    return self._defer_render_scene("screen=%s %s" % (
+                        job["sid"], "; ".join(reasons) or "场景收集失败"))
                 # ★ 2026-11-26：Build Up 闪白交给 GPU 的**最终输出阶段**叠加，
                 #   不再塞进 layers（主屏/独立屏的 scene 都统一生效）。
                 _fa = int(getattr(self, "_bu_flash_alpha", 0) or 0)
-                lut = None
-                if bool(_col.get("on", False)) and str(_col.get("mode", "lut")) == "lut":
-                    try:
-                        self._apply_color(snap, lut_only=True, canvas=cv,
-                                          advance=bool(job["main"]))
-                        lut = getattr(self, "_gpu_lut_img", None)
-                    except Exception:                         # noqa: BLE001
-                        lut = None
                 self._cp_cfg = None
                 sid = job["sid"]
                 screens.append({
@@ -9062,17 +9302,39 @@ class AutoVJEngine(QObject):
                     # 主屏显示关闭时仍要合成并回传预览，只是不开原生窗。
                     "display": bool(job.get("display")),
                     "preview": bool(job["main"]),
+                    "thumbnail": (bool(getattr(self, "_route_thumb_consumers", False))
+                                  and not bool(getattr(self, "_gui_covered", False))),
                     "display_monitor": int(job.get("display_monitor") or 0),
                     "title": (("Easy Reality Output - "
                                + str((s or {}).get("name") or "输出"))
                               if job.get("display")
                               else (str((main or {}).get("name") or "Easy Reality Output")
                                     if job["main"] else "")),
-                    "spout": str(sp_names.get(sid) or "") if sid in sp_sids else "",
-                    "ndi": bool(sid in nd_sids),
+                    "spout": (str(sp_names.get(sid) or "")
+                              if sid in sp_sids and self.running else ""),
+                    "ndi": bool(sid in nd_sids and self.running),
                     "capture": bool(job.get("capture")),
-                    "layers": desc, "lut": lut,
+                    "layers": desc, "lut": None,
                     "blackout": bool(getattr(self, "blackout", False))})
+            # Prepare controls only after every scene passed collection. A later
+            # unsupported screen must not advance effects twice via CPU fallback.
+            from postprocess import effect_strengths
+            for sc, job in zip(screens, jobs):
+                screen = job["screen"]
+                self._cp_cfg = (output_model.effective_params(self.cfg, screen)
+                                if (screen or {}).get("params") else None)
+                if sc["flash"] < 160:
+                    self._apply_color(snap, lut_only=True, canvas=job["canvas"],
+                                      advance=bool(job["main"]))
+                    sc["lut"] = getattr(self, "_gpu_lut_img", None)
+                controls = (self._prepare_postfx(snap, canvas=job["canvas"],
+                                               state_key="main" if job["main"] else job["sid"])
+                            if sc["flash"] < 160 else None)
+                sc["postfx"] = ({"effects": effect_strengths(
+                    controls["postfx_cfg"], controls["mods"], controls["effects_override"]),
+                    "seed": controls["seed"], "spectrum": controls["spectrum"],
+                    "reset_trails": controls["reset_trails"]} if controls is not None
+                    else {"effects": [], "reset_trails": sc["flash"] < 160})
             # 一屏一进程：每屏独立队列/GL 上下文/读回，主屏不被 dj 读回拖慢。
             try:
                 from gpu_render_client import GpuRenderClient
@@ -9114,7 +9376,7 @@ class AutoVJEngine(QObject):
                 if not cli.submit([sc]):
                     self._close_render_client("提交失败 %s" % sid)
                     return False
-                if sc.get("display") or sc.get("preview"):
+                if sc.get("preview"):
                     main_cli = cli
             # 清掉已经不存在的屏
             for sid in list((getattr(self, "_render_clients", None) or {}).keys()):
@@ -9128,6 +9390,12 @@ class AutoVJEngine(QObject):
                 self._render_client = main_cli
             elif self._render_clients:
                 self._render_client = next(iter(self._render_clients.values()))
+            if not getattr(self, "_render_active", False):
+                self._render_active = True
+                self._gpu_native = any(sc.get("display") for sc in screens)
+                self.native_display_changed.emit(self._gpu_native)
+                self._render_note("场景已恢复 GPU 合成")
+            self._render_retry_at = 0.0
             self._gpu_stage_frames = int(getattr(self, "_gpu_stage_frames", 0)) + 1
             self._gpu_stage_ms = (time.perf_counter() - t0) * 1000.0
             _now = time.perf_counter()
@@ -9353,12 +9621,7 @@ class AutoVJEngine(QObject):
                                  "spout": _msid in (getattr(self, "_stage_spout_sids", None) or set()),
                                  "alpha": bool(getattr(self, "_alpha_out", False))})
                 _hidden = set(getattr(self, "_hidden_sids", None) or ())
-                _shown = set(getattr(self, "_display_route_ids", None) or ())
-                _sel = str(getattr(self, "_preview_route_id", "") or "")
-                _thumbs = bool(getattr(self, "_route_thumb_consumers", False))
-                if _sel:
-                    _shown.add(_sel)
-                _net_all = bool(plan.get("ndi_enabled") or plan.get("spout_enabled"))
+                needed_sources = self._consumed_sources()
                 for s in plan.get("screens") or []:
                     if str(s.get("type") or "") != "independent":
                         continue
@@ -9367,8 +9630,7 @@ class AutoVJEngine(QObject):
                         continue
                     # 没人看的独立屏不合成：没有输出窗、不是当前预览路由、
                     # 输出页也没开、且没有 NDI/Spout 接收端。
-                    if (not _thumbs and sid not in _shown and not _net_all
-                            and not (s.get("ndi") or s.get("spout"))):
+                    if sid not in needed_sources:
                         continue
                     cv = self._screen_canvases.get(sid)
                     if cv is None:
@@ -10329,12 +10591,7 @@ class AutoVJEngine(QObject):
         _hidden = set(getattr(self, "_hidden_sids", None) or ())
         _gpu_color = bool(getattr(self, "_gpu_color_offload", False)
                           and getattr(self, "_gui_covered", False))
-        _shown = set(getattr(self, "_display_route_ids", None) or ())
-        _sel = str(getattr(self, "_preview_route_id", "") or "")
-        if _sel:
-            _shown.add(_sel)
-        _thumbs = bool(getattr(self, "_route_thumb_consumers", False))
-        _net_all = bool(plan.get("ndi_enabled") or plan.get("spout_enabled"))
+        needed_sources = self._consumed_sources()
         for s in plan.get("screens") or []:
             if s.get("type") != "independent":
                 continue
@@ -10344,8 +10601,7 @@ class AutoVJEngine(QObject):
                 continue
             # ★ 2026-11-26：没人看的独立屏不合成（没有输出窗 / 不是当前预览路由 /
             #   输出页没开 / 没有 NDI-Spout 接收端）。和 GPU 路径同一口径。
-            if (not _thumbs and sid not in _shown and not _net_all
-                    and not (s.get("ndi") or s.get("spout"))):
+            if sid not in needed_sources:
                 continue
             cv = self._screen_canvases.get(sid)
             if cv is None:
@@ -11229,7 +11485,7 @@ class AutoVJEngine(QObject):
                 from config import app_base_dir
                 def _log(msg):
                     try:
-                        with open(os.path.join(app_base_dir(), "gpu_render.log"),
+                        with open(storage_join(app_base_dir(), "gpu_render.log"),
                                   "a", encoding="utf-8") as f:
                             f.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), msg))
                     except Exception:                          # noqa: BLE001
@@ -11262,7 +11518,7 @@ class AutoVJEngine(QObject):
                 self._gpu_render_logged = True
                 try:
                     from config import app_base_dir
-                    with open(os.path.join(app_base_dir(), "gpu_render.log"),
+                    with open(storage_join(app_base_dir(), "gpu_render.log"),
                               "a", encoding="utf-8") as f:
                         f.write("[%s] GPU 纹理合成已启用 %dx%d（CPU 路径保留）\n"
                                 % (time.strftime("%H:%M:%S"), canvas.width(), canvas.height()))
@@ -11859,6 +12115,9 @@ class AutoVJEngine(QObject):
 
     def resume_after_vj_start(self):
         """停止再开始后复位待机/帧率状态；音频采集由 UI 侧重新拉起。"""
+        import media_manager
+        media_manager.set_decode_fps_cap(0.0)
+        self._dec_cap_pub = 0.0
         try:
             self._silent_standby = False
             self._silent_standby_prev = False
@@ -11887,6 +12146,7 @@ class AutoVJEngine(QObject):
         except Exception:                                         # noqa: BLE001
             pass
         self.timer.stop()
+        self._media_availability.close()
         try:
             self._close_render_client("engine close")
         except Exception:                                      # noqa: BLE001

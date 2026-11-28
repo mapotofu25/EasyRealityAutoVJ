@@ -55,8 +55,8 @@ CUE_PAGE_INDEX = 3          # 第 4 个页签（0=演出台 1=素材库 2=曲库
 # ★ 提成模块级常量：它是 i18n 的 key，中文原文必须与 `i18n_map.ZH2EN` **逐字一致**
 #   （内联多行字符串很容易改文案时忘了同步）。测试 `_test_cue_same_song.py` 直接查它。
 SAME_SONG_DETAIL = (
-    "判定方式：指纹内容比对（不是文件名、也不是 fp_id 签名）。\n"
-    "同一首歌换专辑 / 换容器 / 重新压制后，fp_id 会完全不同，但指纹内容大面积重合。\n"
+    "判定方式：按音频指纹内容比对（不依赖文件名或封装格式）。\n"
+    "同一首歌换专辑、换容器或重新压制后，仍可通过指纹内容大面积重合自动认出。\n"
     "\n"
     "这些歌不会在曲库里重复出现：本机那一条会标上「码表：表名」并用颜色区分\n"
     "（青绿 = 这张表正在演出中，灰 = 未装载）。\n"
@@ -419,8 +419,7 @@ def pick_sheet(owner, parent=None, prompt=""):
         QMessageBox.information(
             parent or (owner if isinstance(owner, QWidget) else None),
             T("码表"),
-            T("还没有码表。\n\n请先到「码表」页签（第 4 个）点「添加…」导入 .ercue 码表包，"
-              "再回来选择。"))
+            T('尚无码表。请在「码表」页导入 .ercue 包。'))
         return None
     dlg = QDialog(parent or (owner if isinstance(owner, QWidget) else None))
     dlg.setWindowTitle(T("选择码表"))
@@ -740,12 +739,12 @@ class CueSheetPanel(QWidget):
         head.addWidget(self.btn_del)
         self.btn_locate = QPushButton(T("定位文件"), self)
         self.btn_locate.setMinimumHeight(28)
-        self.btn_locate.setToolTip(T("在资源管理器里选中这个码表文件"))
+        self.btn_locate.setToolTip(T('在资源管理器中定位 .ercue 文件'))
         self.btn_locate.clicked.connect(self.on_locate)
         head.addWidget(self.btn_locate)
         self.btn_refresh = QPushButton(T("刷新"), self)
         self.btn_refresh.setMinimumHeight(28)
-        self.btn_refresh.setToolTip(T("重新读取码表包的表头（文件改过才重读）"))
+        self.btn_refresh.setToolTip(T('刷新码表包信息'))
         self.btn_refresh.clicked.connect(self.on_refresh)
         head.addWidget(self.btn_refresh)
         # ★ 这里保留通往「码表（演出端）」轻量对话框的入口：
@@ -753,17 +752,13 @@ class CueSheetPanel(QWidget):
         #   删掉入口就等于把 Step5/6 的手动起拍弄丢了（用户报过要用）。
         self.btn_ops = QPushButton(T("更多操作…"), self)
         self.btn_ops.setMinimumHeight(28)
-        self.btn_ops.setToolTip(T("打开码表对话框：最近文件 / 手动绑歌 / 手动起拍 / 定位档位"))
+        self.btn_ops.setToolTip(T('最近文件、绑定曲目、手动起拍与定位设置'))
         self.btn_ops.clicked.connect(self.on_open_dialog)
         head.addWidget(self.btn_ops)
         root.addLayout(head)
 
         self.lbl_desc = QLabel(T(
-            "这里管理演出端可用的码表文件：查看 / 添加 / 移除 / 定位。"
-            "双击一行查看详情（只读）。\n"
-            "「删除」会清理解压出来的 .media/.thumbs 临时目录，"
-            "但不会删除磁盘上的 .ercue 原文件。"
-            "编排请在 EasyRealityCue 里做，演出端只负责执行。"))
+            '管理已导入的 Cue 包。编辑请使用 EasyRealityCue。'))
         self.lbl_desc.setWordWrap(True)
         self.lbl_desc.setStyleSheet("color:" + _muted_color() + ";")
         root.addWidget(self.lbl_desc)
@@ -809,14 +804,8 @@ class CueSheetPanel(QWidget):
         self.lbl_empty.setOpenExternalLinks(True)
         self.lbl_empty.setStyleSheet(
             "color:#9a9a9a;font-size:13px;background:transparent;")
-        self.lbl_empty.setText(
-            "<div style='text-align:center;'>"
-            "还没有码表。<br><br>"
-            "下载 <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>"
-            "EasyRealityCue</a>，制作一张码表并导入吧。<br><br>"
-            "<a href='https://github.com/mapotofu25/EasyRealityAutoVJ'>"
-            "项目地址：github.com/mapotofu25/EasyRealityAutoVJ</a>"
-            "</div>")
+        self.lbl_empty.setText(T("尚无码表。导入 .ercue 包，或使用 "
+                                 "<a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>EasyRealityCue</a> 制作。"))
         self.lbl_empty.hide()
 
         self.lbl_stat = QLabel("")
@@ -947,7 +936,7 @@ class CueSheetPanel(QWidget):
     def _sync_stat(self, n, missing):
         parts = [Tf("共 {} 张码表", n)]
         if missing:
-            parts.append(Tf("{} 张文件已丢失（请「删除」后重新「添加」，或用「定位文件」检查）",
+            parts.append(Tf('{} 个包文件缺失，请定位文件或移除后重新导入。',
                             missing))
         lay = bound_layer_names_all(self.owner)
         if lay:
@@ -1167,8 +1156,7 @@ class CueSheetPanel(QWidget):
         box.setIcon(QMessageBox.Question)
         box.setText(Tf("从列表移除以下 {} 张码表？", len(paths))
                     + "\n\n" + "\n".join("· " + n for n in names))
-        box.setInformativeText(T("会清理解压出来的 .media/.thumbs 临时目录；\n"
-                                 "磁盘上的 .ercue 原文件不会删除。"))
+        box.setInformativeText(T('将清理已解压的临时文件，不会删除原始 .ercue 文件。'))
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         box.button(QMessageBox.Yes).setText(T("移除"))
         box.button(QMessageBox.No).setText(T("取消"))
@@ -1299,7 +1287,7 @@ class CueSheetPanel(QWidget):
         m = QMenu(self)
         act_bind = m.addAction(T("绑到图层…"))
         m.addSeparator()
-        act_del = m.addAction(T("删除（清理临时文件，保留 .ercue）"))
+        act_del = m.addAction(T('删除'))
         act_locate = m.addAction(T("定位文件"))
         chosen = m.exec(self.tbl.viewport().mapToGlobal(pos))
         if chosen is act_bind:
@@ -1402,11 +1390,7 @@ class CueSheetPanel(QWidget):
         self.btn_refresh.setText(T("刷新"))
         self.btn_ops.setText(T("更多操作…"))
         self.lbl_desc.setText(T(
-            "这里管理演出端可用的码表文件：查看 / 添加 / 移除 / 定位。"
-            "双击一行查看详情（只读）。\n"
-            "「删除」会清理解压出来的 .media/.thumbs 临时目录，"
-            "但不会删除磁盘上的 .ercue 原文件。"
-            "编排请在 EasyRealityCue 里做，演出端只负责执行。"))
+            '管理已导入的 Cue 包。编辑请使用 EasyRealityCue。'))
         self.tbl.setHorizontalHeaderLabels([T(c) for c in self.COLS])
         self.refresh()
 

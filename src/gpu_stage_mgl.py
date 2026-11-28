@@ -30,6 +30,7 @@ except Exception:                                          # noqa: BLE001
     glfw = None
 
 from PySide6.QtGui import QImage
+from gpu_frames import BcFrame
 
 _LAYER_VERT = """
 #version 330 core
@@ -70,12 +71,12 @@ out vec4 o_color;
 void main() {
     vec4 c = texture(u_tex, v_uv);
     if (u_use_lut > 0.5) {
-        float a = max(c.a, 0.0001);
-        vec3 s = c.rgb / a;
-        s.r = texture(u_lut, vec2(clamp(s.r, 0.0, 1.0), 0.5)).r;
-        s.g = texture(u_lut, vec2(clamp(s.g, 0.0, 1.0), 0.5)).g;
-        s.b = texture(u_lut, vec2(clamp(s.b, 0.0, 1.0), 0.5)).b;
-        c = vec4(s * a, c.a);
+        // Match ColorRenderer.apply_bgra_inplace: LUT the stored channels,
+        // preserve alpha, and address integer LUT entries without interpolation.
+        ivec3 index = ivec3(round(clamp(c.rgb,0.0,1.0)*255.0));
+        c.r = texelFetch(u_lut,ivec2(index.r,0),0).r;
+        c.g = texelFetch(u_lut,ivec2(index.g,0),0).g;
+        c.b = texelFetch(u_lut,ivec2(index.b,0),0).b;
     }
     // FBO/readback 是 RGBA；QImage 的 RGB32/ARGB32 在内存里是 BGRA。
     o_color = vec4(c.b, c.g, c.r, c.a);
@@ -153,6 +154,7 @@ class SceneStage:
         self._fbo_out = None
         self._fbo_out_key = None
         self._tex_slots = {}
+        self._bc_textures = None
         self._lut_tex = None
         self._lut_key = None
         self._tid = None
@@ -168,6 +170,11 @@ class SceneStage:
         self._up_bytes = 0
         self._max_tex = (0, 0)
         self._last_img = None
+        self._destination_blend = None
+        self._postprocess = None
+        self._preview_fbos = {}
+        self._total_ms = 0.0
+        self._readback_bytes = 0
         self._w = 1920
         self._h = 1080
 
@@ -332,6 +339,14 @@ class SceneStage:
 
     def _upload(self, slot, img, version=None):
         """QImage → GPU 纹理；同 slot 同 version/cacheKey 直接复用。"""
+        if isinstance(img, BcFrame):
+            if self._bc_textures is None:
+                from gpu_bc_texture import BcTextures
+                self._bc_textures = BcTextures(self._ctx)
+            # A normalization pass preserves the legacy decoder resize and
+            # 8-bit premultiplication before any layer transform/filtering.
+            tex = self._bc_textures.upload(slot, img)
+            return tex, 0, 0
         try:
             ck = int(version) if version is not None else int(img.cacheKey())
         except Exception:                                      # noqa: BLE001
@@ -383,7 +398,7 @@ class SceneStage:
         if int(w) * int(h) > int(self._max_tex[0]) * int(self._max_tex[1]):
             self._max_tex = (int(w), int(h))
         self._tex_slots[slot] = {"tex": tex, "key": ck, "w": w, "h": h,
-                                 "bgra": bgra, "premul": premul, "img": img}
+                                 "bgra": bgra, "premul": premul}
         self._uploads += 1
         # 静态图/缓存上限：视频帧对象不断换，超过 64 个槽位就回收最老的非当前
         if len(self._tex_slots) > 64:
@@ -525,7 +540,8 @@ class SceneStage:
         self._prog['u_bgra'].value = int(bgra)
         tex.use(0)
         self._set_blend(lay.get("blend"))
-        self._vao.render(moderngl.TRIANGLE_STRIP)
+        # The shared VBO also contains other layers; only this quad is valid here.
+        self._vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
         self._ctx.blend_equation = moderngl.FUNC_ADD
 
     def _draw_glitch(self, lay):
@@ -568,7 +584,7 @@ class SceneStage:
                 ny = 1.0 - dy / H * 2.0
                 data.extend((nx, ny, u, v))
             self._vbo.write(struct.pack("<16f", *data))
-            self._vao.render(moderngl.TRIANGLE_STRIP)
+            self._vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
             yy += step
         self._ctx.blend_equation = moderngl.FUNC_ADD
 
@@ -666,6 +682,7 @@ class SceneStage:
                 return None
             t0 = time.perf_counter()
             self._up_ms = 0.0
+            self._readback_ms = 0.0
             alpha = bool(scene.get("alpha"))
             fbo_a.use()
             self._ctx.viewport = (0, 0, w, h)
@@ -681,6 +698,16 @@ class SceneStage:
             draws = []
             for lay in reversed(layers):
                 draws.extend(self._layer_quads(lay))
+            if self._bc_textures is not None:
+                active_slots = {str(lay.get('slot') or ('L:%d' % id(lay.get('img')))) for lay in layers
+                                if isinstance(lay.get('img'), BcFrame)}
+                for slot in list(self._bc_textures.slots):
+                    if slot not in active_slots:
+                        self._bc_textures.release_slot(slot)
+            # BC normalization uses its own FBO/viewport and disables blending.
+            fbo_a.use()
+            self._ctx.viewport = (0, 0, w, h)
+            self._ctx.enable(moderngl.BLEND)
             if draws:
                 blobs = [d[5] for d in draws]
                 try:
@@ -692,6 +719,15 @@ class SceneStage:
                         chunk = b''.join(blobs[i:i + 128])
                         self._vbo.write(chunk, offset=i * 64)
                 for i, (tex, bgra, premul, op, blend, _blob) in enumerate(draws):
+                    if blend in ("lighten", "darken", "multiply"):
+                        if self._destination_blend is None:
+                            from gpu_blend import DestinationBlend
+                            self._destination_blend = DestinationBlend(
+                                self._ctx, _LAYER_VERT, self._vbo)
+                        self._destination_blend.draw(
+                            fbo_a, fbo_b, tex, bgra, premul, op, blend, i * 4)
+                        fbo_a, fbo_b = fbo_b, fbo_a
+                        continue
                     self._prog['u_tex'].value = 0
                     self._prog['u_opacity'].value = op
                     self._prog['u_bgra'].value = int(bgra)
@@ -710,8 +746,21 @@ class SceneStage:
             out_fbo = self._out_targets(ow, oh)
             if out_fbo is None:
                 return None
-            out_fbo.use()
-            self._ctx.viewport = (0, 0, ow, oh)
+            fx_plan = scene.get("postfx")
+            has_effects = bool(fx_plan and fx_plan.get("effects"))
+            if fx_plan and fx_plan.get("reset_trails") and self._postprocess is not None:
+                self._postprocess.trail_valid = False
+            intermediate = has_effects or lut_tex is not None
+            if intermediate:
+                # CPU effects operate at the internal canvas resolution, after
+                # LUT and before output scaling. Keep displacement sizes identical.
+                final_target = fbo_b
+                final_size = (w, h)
+            else:
+                final_target = out_fbo
+                final_size = (ow, oh)
+            final_target.use()
+            self._ctx.viewport = (0, 0, *final_size)
             self._ctx.disable(moderngl.BLEND)
             self._ctx.clear(0.0, 0.0, 0.0, 0.0)
             fbo_a.color_attachments[0].use(0)
@@ -723,6 +772,10 @@ class SceneStage:
             else:
                 self._final['u_use_lut'].value = 0.0
             self._vao_final.render(moderngl.TRIANGLE_STRIP)
+            if intermediate:
+                passes = self._pixel_passes()
+                processed = passes.apply(final_target, fx_plan) if has_effects else final_target
+                passes.draw(processed, out_fbo)
             # ★ 2026-11-26：Build Up 闪白在**最终输出 FBO**上叠（LUT 之后），
             #   主屏和独立屏都通过这里出图；不再依赖各屏的 layers 列表。
             _fa = int(scene.get("flash") or 0)
@@ -762,6 +815,7 @@ class SceneStage:
             if not readback:
                 self._frames += 1
                 self._last_ms = (time.perf_counter() - t0) * 1000.0
+                self._total_ms += self._last_ms
                 self._parts = {"make": 0.0, "draw": 0.0,
                                "upload": self._up_ms, "final": 0.0,
                                "read": 0.0, "present": _t_present,
@@ -770,6 +824,7 @@ class SceneStage:
                 return None
             tr = time.perf_counter()
             data = out_fbo.read(components=4, alignment=1)
+            self._readback_bytes += ow * oh * 4
             self._readback_ms = (time.perf_counter() - tr) * 1000.0
             fmt = (QImage.Format_ARGB32_Premultiplied if alpha
                    else QImage.Format_RGB32)
@@ -781,21 +836,68 @@ class SceneStage:
                            "total": (time.perf_counter() - t0) * 1000.0}
             self._frames += 1
             self._last_ms = (time.perf_counter() - t0) * 1000.0
+            self._total_ms += self._last_ms
             return img
         except Exception as e:                                 # noqa: BLE001
             self._fail("%s: %s" % (type(e).__name__, e))
             return None
 
+    def _pixel_passes(self):
+        if self._postprocess is None:
+            from gpu_postprocess import GpuPostprocess
+            self._postprocess = GpuPostprocess(self._ctx)
+        return self._postprocess
+
+    def read_image(self, width, height):
+        """Read only a GPU-scaled preview; the full output FBO stays intact."""
+        if not self.available or self._fbo_out is None:
+            return None
+        width, height = max(1, int(width)), max(1, int(height))
+        key = (width, height)
+        target = self._preview_fbos.get(key)
+        if target is None:
+            # The two normal preview sizes coexist; arbitrary requests stay bounded.
+            if len(self._preview_fbos) >= 2:
+                old = self._preview_fbos.pop(next(iter(self._preview_fbos)))
+                old.color_attachments[0].release()
+                old.release()
+            texture = self._ctx.texture((width, height), 4)
+            target = self._ctx.framebuffer(color_attachments=[texture])
+            self._preview_fbos[key] = target
+        self._pixel_passes().draw(self._fbo_out, target)
+        started = time.perf_counter()
+        data = target.read(components=4, alignment=1)
+        self._readback_ms = (time.perf_counter() - started) * 1000.0
+        self._readback_bytes += width * height * 4
+        return QImage(data, width, height, width * 4,
+                      QImage.Format_ARGB32_Premultiplied).copy()
+
     def stats(self):
         return {"frames": self._frames, "last_ms": self._last_ms,
-                "avg_ms": self._last_ms, "readback_ms": self._readback_ms,
+                "avg_ms": self._total_ms / max(1, self._frames), "readback_ms": self._readback_ms,
                 "uploads": self._uploads,
                 "up_bytes": self._up_bytes,
+                "readback_bytes": self._readback_bytes,
+                "bc_uploads": self._bc_textures.uploads if self._bc_textures else 0,
+                "bc_bytes": self._bc_textures.bytes_uploaded if self._bc_textures else 0,
                 "max_tex": self._max_tex,
                 "parts": dict(getattr(self, "_parts", {}) or {})}
 
     def close(self):
+        if self._bc_textures is not None:
+            self._bc_textures.close()
+            self._bc_textures = None
         try:
+            if self._destination_blend is not None:
+                self._destination_blend.close()
+                self._destination_blend = None
+            if self._postprocess is not None:
+                self._postprocess.close()
+                self._postprocess = None
+            for target in self._preview_fbos.values():
+                target.color_attachments[0].release()
+                target.release()
+            self._preview_fbos.clear()
             for s in list(self._spout_senders.values()):
                 try:
                     s.releaseSender()

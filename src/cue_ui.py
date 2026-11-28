@@ -102,7 +102,7 @@ def pick_track(sheet, parent=None, current_title=""):
     dlg = QDialog(parent)
     dlg.setWindowTitle( T("选择要绑定的曲目"))
     lay = QVBoxLayout(dlg)
-    lay.addWidget(QLabel("这张码表包含以下曲目。选一首绑定到当前演出（已接入指纹认歌，之后会自动选表）："))
+    lay.addWidget(QLabel('选择要绑定的曲目；认歌后自动匹配。'))
     box = QComboBox(dlg)
     for t in tracks:
         idn = getattr(t, "identity", None)
@@ -257,8 +257,7 @@ class CueSheetDialog(QDialog):
         row4 = QHBoxLayout()
         self.btn_clock = QPushButton(T("手动起拍（临时位置源）"), self)
         self.btn_clock.setCheckable(True)
-        self.btn_clock.setToolTip("指纹认歌认不出时的手动兜底：按下即认为"
-                                  "「这首歌从 0:00 开始」，按挂钟喂拍位。")
+        self.btn_clock.setToolTip('从 0:00 手动起拍，按经过时间推进码表。')
         self.btn_clock.toggled.connect(self.on_toggle_clock)
         row4.addWidget(self.btn_clock)
         # ★ 手动指定曲目：**只在用户点它时**才弹选择框。导入本身绝不弹窗
@@ -392,7 +391,7 @@ class CueSheetDialog(QDialog):
                 % (_nm, int(st.get("res", (1920, 1080))[0]),
                    int(st.get("res", (1920, 1080))[1]),
                    ("%s — %s" % (getattr(idn, "artist", ""), getattr(idn, "title", "")))
-                   if idn is not None else "**未绑定**（不接管）",
+                   if idn is not None else "未绑定（不接管）",
                    ("%g" % bpm) if bpm > 0 else "无（退化 1 拍=1 秒）",
                    int(st.get("rt_items", 0) or 0),
                    "、".join(st.get("bound_layers") or []) or "无")
@@ -477,7 +476,8 @@ class CueSheetDialog(QDialog):
         """导入一个包；返回 True = 成功装表。所有错误都在 `lbl_error` 里可见。"""
         self.warnings, self.missing = [], []
         try:
-            sheet, info = cuesheet.load(path)
+            overrides = (cue_cfg(self.cfg) or {}).get("media_overrides", {}).get(str(path), {})
+            sheet, info = cuesheet.load(path, media_overrides=overrides)
         except Exception as e:                                   # noqa: BLE001
             self._error("导入失败：%s\n%s" % (os.path.basename(str(path)), e))
             return False
@@ -610,87 +610,21 @@ class CueSheetDialog(QDialog):
             if track is None and n_tr > 1:
                 pass                    # 提示已在 `_auto_match()` 里 append 过
             else:
-                self._error(T("已装载码表，但**没有绑定曲目** ⇒ 图层不接管（请选一首曲目）。"))
+                self._error(T("已装载码表，但没有绑定曲目 ⇒ 图层不接管（请选一首曲目）。"))
         return ok
 
     def _extract_embedded(self, pkg, sheet):
-        """把包内 `media/` 解到 `<包路径>.media/`，并把解出来的路径并进 `media_paths`。
-
-        **幂等（按 `cuesheet.extract_media` 的约定：由调用方保证）**：
-          · 目标目录已存在且**该有的文件都在** ⇒ **直接复用、不重复解压**（169MB 包重解要好几秒）；
-          · 只补"缺的那几个"（不整目录重解）。
-        **不做任何路径规范化**：包路径可能带中文/空格（用户的就是 `测试.ercue`）。
-        """
         if sheet is None:
             return
-        dest = str(pkg) + ".media"
-        names = [str(m.name) for m in (sheet.media or []) if m.name]
-        if not names:
-            return
-        have = set()
-        if os.path.isdir(dest):
-            try:
-                have = set(os.listdir(dest))
-            except OSError:
-                have = set()
-        need = [n for n in names if n not in have]
-        # ★ 2026-11-18：同名素材可能已经被上一次导入解过（用户重新导出了同一
-        #   文件名的新版本）。只看"文件名存在"会永远播旧素材 ⇒ 用包内 member
-        #   的 file_size 做一次廉价指纹；大小不同就重解。
         try:
-            import zipfile
-            _sizes = {}
-            with zipfile.ZipFile(pkg) as _z:
-                for _zi in _z.infolist():
-                    _nm = _zi.filename
-                    if _nm.startswith(cuesheet.MEDIA_DIR + "/"):
-                        _base = _nm.split("/", 1)[1]
-                        if _base and "/" not in _base:
-                            _sizes[_base] = int(_zi.file_size)
-            if _sizes:
-                need = [n for n in names
-                        if n not in have
-                        or (n in _sizes
-                            and os.path.isfile(os.path.join(dest, n))
-                            and os.path.getsize(os.path.join(dest, n)) != _sizes[n])]
-        except Exception:                                        # noqa: BLE001
-            pass
-
-        if not need:
-            # 已经解过：只把现成文件补进 media_paths（不再碰磁盘）
-            for m in (sheet.media or []):
-                if not m.name:
-                    continue
-                pth = os.path.join(dest, m.name)
-                if os.path.isfile(pth) and not self.media_paths.get(m.clip_id):
-                    self.media_paths[m.clip_id] = pth
-            self.missing = [n for n in self.missing if n not in have]
+            found = _extract_embedded_media(pkg, sheet)
+        except Exception as exc:
+            self._error(Tf("解压包内素材失败：{}", exc))
             return
-
-        # 首次（或补缺）：给一句提示，避免 169MB 解压时界面像死了
-        self.lbl_error.setText(T("正在准备素材…（首次导入需要解压包内素材，请稍候）"))
-        try:
-            app = QApplication.instance()
-            if app is not None:
-                app.processEvents()
-        except Exception:                                        # noqa: BLE001
-            pass
-        try:
-            found = cuesheet.extract_media(pkg, dest) or {}
-        except Exception as e:                                   # noqa: BLE001
-            self._error("解压包内素材失败（包可能损坏，或目标目录没写权限）：%s" % e)
-            return
-        for m in (sheet.media or []):
-            if not m.name:
-                continue
-            pth = found.get(m.name) or os.path.join(dest, m.name)
-            if os.path.isfile(pth) and not self.media_paths.get(m.clip_id):
-                self.media_paths[m.clip_id] = pth
-        got = set()
-        for m in (sheet.media or []):
-            if m.name and os.path.isfile(os.path.join(dest, m.name)):
-                got.add(m.name)
-        self.missing = [n for n in self.missing if n not in got]
+        for cid, path in found.items():
+            self.media_paths.setdefault(cid, path)
+        available = {m.name for m in sheet.media if self.media_paths.get(m.clip_id)}
+        self.missing = [name for name in self.missing if name not in available]
         self.lbl_error.setText("")
 
     def _now_playing_query(self):
@@ -765,7 +699,7 @@ class CueSheetDialog(QDialog):
         """（保留给显式"选曲目"入口）弹一次选择框；取消 ⇒ None。"""
         tr = pick_track(sheet, self)
         if tr is None:
-            self.warnings.append(T("未选择曲目 ⇒ 已装表但**不接管**（画面仍走普通自动调度）。"))
+            self.warnings.append(T("未选择曲目 ⇒ 已装表但不接管（画面仍走普通自动调度）。"))
         return tr
 
     # ---------------- 绑定 / 启停 / 卸下 ----------------
@@ -949,34 +883,13 @@ def open_cuesheet_dialog(owner):
 # 导入 / 换表 / 卸下 —— **唯一实现**（第 4 页签 + 图层头下拉共用）
 # ==========================================================================
 def _extract_embedded_media(pkg, sheet):
-    """包内 `media/` → `<包路径>.media/`（幂等：该有的都在就不重解）。返回 {clip_id: path}。
-
-    与 `CueSheetDialog._extract_embedded` **同一约定**（那边是对话框自己用的方法，不动它）；
-    这里给"从页签/下拉导入"这条路径用，避免为了复用去改对话框（改它有回归风险）。
-    """
-    out = {}
-    names = [str(m.name) for m in (getattr(sheet, "media", None) or []) if m.name]
-    if not names:
-        return out
-    dest = str(pkg) + ".media"
-    have = set()
-    if os.path.isdir(dest):
-        try:
-            have = set(os.listdir(dest))
-        except OSError:
-            have = set()
-    if [n for n in names if n not in have]:
-        try:
-            cuesheet.extract_media(pkg, dest) or {}
-        except Exception:                                        # noqa: BLE001
-            pass
-    for m in (getattr(sheet, "media", None) or []):
-        if not m.name:
-            continue
-        pth = os.path.join(dest, m.name)
-        if os.path.isfile(pth):
-            out[m.clip_id] = pth
-    return out
+    """Resolve embedded media after validating the package member cache."""
+    import zipfile
+    if not zipfile.is_zipfile(pkg):
+        return {}
+    found = cuesheet.extract_media(pkg, str(pkg) + ".media")
+    return {m.clip_id: found[m.name] for m in (getattr(sheet, "media", None) or [])
+            if m.name in found}
 
 
 def sheet_display_name(status, pkg=""):
@@ -1050,14 +963,19 @@ def load_and_bind(owner, path, layer, parent=None, ask_media_dir=True, ask_track
     except Exception:                                            # noqa: BLE001
         md = ""
     try:
-        sheet, info = cuesheet.load(path, media_dir=(md or None))
+        overrides = (cue_cfg(cfg) or {}).get("media_overrides", {}).get(str(path), {}) if cfg is not None else {}
+        sheet, info = cuesheet.load(path, media_dir=(md or None), media_overrides=overrides)
     except Exception as e:                                       # noqa: BLE001
         return False, "导入失败：%s\n%s" % (os.path.basename(str(path)), e)
 
     media_paths = dict(info.get("present_media") or {})
     # 内嵌素材：先解压（否则内嵌包会报"全部缺素材"）
     if info.get("missing_media"):
-        for cid, pth in _extract_embedded_media(path, sheet).items():
+        try:
+            embedded = _extract_embedded_media(path, sheet)
+        except Exception as exc:
+            return False, Tf("解压包内素材失败：{}", exc)
+        for cid, pth in embedded.items():
             media_paths.setdefault(cid, pth)
     # 还缺：按上次素材目录找，找不到就让用户指定一次（与对话框一致）
     missing = [str(m.name) for m in (getattr(sheet, "media", None) or [])
