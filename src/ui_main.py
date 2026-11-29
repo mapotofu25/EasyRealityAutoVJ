@@ -87,6 +87,7 @@ from media_workflows import MediaWorkflowController
 from music_workflows import MusicWorkflowController
 from multistage_controller import MultiStageController
 from settings_output_controller import SettingsOutputController
+from tempo_octave_controls import OctaveControls
 
 
 class MainWindow(QMainWindow):
@@ -857,6 +858,11 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.btn_audio)
         self.mini_level = MiniLevel()
         tb.addWidget(self.mini_level)
+
+        # ★ 倍频修正（朋友 c58e6fe 的功能）：本分支已移除敲拍/MIDI/手动混合的整套
+        #   tempo 面板，只保留这一项 —— 开关 + 「设置 BPM 范围…」+ 状态标签。
+        self.octave_controls = OctaveControls(self)
+        tb.addWidget(self.octave_controls)
 
         tb.addStretch(1)
         # ---- 右端：工具入口 ----
@@ -3385,7 +3391,7 @@ class MainWindow(QMainWindow):
         changed = False
         try:
             o = self.cfg.data.setdefault("output", {})
-            if int(o.get("screen", -2) or -2) != -2:
+            if int(o.get("screen", -2) if o.get("screen") is not None else -2) != -2:
                 o["screen"] = -2
                 changed = True
         except Exception:                                      # noqa: BLE001
@@ -4761,6 +4767,11 @@ class MainWindow(QMainWindow):
             self.settings.retranslate_palette()
         except Exception:
             pass
+        # 倍频状态标签（「÷2 → 140.0 / 等待 BPM / 确认中」是动态文本）
+        try:
+            self.octave_controls.update_status(self.octave_controls.status)
+        except Exception:
+            pass
         for panel in (getattr(self, "output_panel", None),
                       getattr(self, "cue_panel", None)):
             try:
@@ -5221,6 +5232,10 @@ class MainWindow(QMainWindow):
         if self._covered_by_output():
             return
         snap = self.audio.state.snapshot()
+        # ★ 倍频修正（朋友提交）：本分支已移除整套敲拍/MIDI/手动混合 BPM 控件，
+        #   只保留倍频开关与范围；状态由引擎每 tick 算好，这里无锁读。
+        octave = (self.engine.ui_snapshot() or {}).get("octave", {})
+        self.octave_controls.update_status(octave)
         self.lbl_section.update_audio(snap)
         self.lbl_bpm.setText(self._bpm_text(snap) + self._rate_text(snap))
         self.lbl_energy.setText(f"{tr('energy')} {snap['energy']:.2f}")
@@ -5397,6 +5412,26 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_warn.setText("")
 
+    def _close_output_windows(self):
+        timer = getattr(self, "_display_timer", None)
+        if timer is not None:
+            timer.stop()
+        windows = list((getattr(self, "out_wins", None) or {}).values())
+        primary = getattr(self, "out_win", None)
+        if primary is not None:
+            windows.append(primary)
+        self.out_wins, self._out_win_state, self.out_win = {}, {}, None
+        seen = set()
+        for window in windows:
+            if id(window) in seen:
+                continue
+            seen.add(id(window))
+            try:
+                window.close()
+                window.deleteLater()
+            except RuntimeError as exc:
+                self._log_ui_error("Close output window", exc)
+
     def closeEvent(self, ev):
         self._closing = True
         try:
@@ -5407,14 +5442,7 @@ class MainWindow(QMainWindow):
         #   输出窗口是**独立顶层窗口** —— `OutputWindow(self.cfg)` 创建时没传 parent，
         #   主窗口关闭不会带走它，退出后任务栏还留着一个「Easy Reality Output」黑窗口。
         #   这里显式关掉（它自己的 closeEvent 会保存几何，正常走）。
-        try:
-            _ow = getattr(self, "out_win", None)
-            if _ow is not None:
-                _ow.close()
-                _ow.deleteLater()
-                self.out_win = None
-        except Exception:                                        # noqa: BLE001
-            pass
+        self._close_output_windows()
         # ★ 浮动素材库也是独立顶层窗口：先保存几何再隐藏/销毁
         try:
             _lf = getattr(self, "_lib_float", None)
@@ -5500,15 +5528,15 @@ class MainWindow(QMainWindow):
             pass
         # 4) 线程都停了，再落盘（此时后台线程已不会再并发写 config）
         self.save_layers()
-        # 5) 先停引擎线程，再关音频，避免退出时 worker 仍在合成
-        from PySide6.QtCore import QMetaObject, Qt as _Qt, QThread as _QThread
-        QMetaObject.invokeMethod(self.engine, "stop", _Qt.QueuedConnection)
-        if hasattr(self, "engine_thread"):
-            self.engine_thread.quit()
+        # GL resources must be released on their owning thread before it exits.
+        from PySide6.QtCore import QMetaObject, Qt as _Qt
+        if hasattr(self, "engine_thread") and self.engine_thread.isRunning():
+            QMetaObject.invokeMethod(self.engine, "shutdown", _Qt.QueuedConnection)
             self.engine_thread.wait(2000)
             if self.engine_thread.isRunning():
                 _orphan_thread(self.engine_thread)
-        self.engine.close()
+        else:
+            self.engine.close()
         self.audio.shutdown()
         try:
             self.cfg.quiesce()

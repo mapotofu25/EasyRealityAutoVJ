@@ -32,9 +32,10 @@ from PySide6.QtGui import QImage, QPainter, QColor
 
 from media_manager import make_player, _STALL_SECS
 from match_engine import match_clips
-from auto_pool import least_recent_clips, record_auto_play
+from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
+from tempo_octave import OctaveCorrection, bpm_range
 import sections                     # 能量段落表（曲库预设，见 src/sections.py）
 import output_model                 # 多屏输出配置（纯数据模型）
 from fp import hint_window_frames
@@ -1057,6 +1058,18 @@ class AutoVJEngine(QObject):
         #   铁律：**凡"某字段恒为 -1/0/None"先验证取数对象本身存不存在**（`getattr` 默认值
         #   会把"取错了对象"和"还没数据"伪装成同一件事）。
         self.audio = audio_state
+        # ★ 倍频修正（朋友 c58e6fe 的功能，本分支精简版）：
+        #   本分支已移除敲拍/MIDI/手动混合的整套拍钟（`PerformanceTempo`），只保留
+        #   "把识别到的原始 BPM 自动折算到常用范围（÷2 / ×2）"这一层，且完全在引擎
+        #   线程内做（`_octave_snapshot`），GUI 只读 `ui_snapshot()["octave"]`。
+        #   这样既保留了朋友的功能，又不用把整套拍钟接线接回来。
+        _tempo_cfg = (config["audio"] or {}).get("tempo", {}) or {}
+        _low, _high = bpm_range(_tempo_cfg.get("octave_low"), _tempo_cfg.get("octave_high"))
+        self._octave = OctaveCorrection()
+        self._octave_cfg = {"enabled": bool(_tempo_cfg.get("octave_enabled", False)),
+                            "low": _low, "high": _high}
+        self._octave_status = {"enabled": self._octave_cfg["enabled"],
+                               "state": "waiting" if self._octave_cfg["enabled"] else "off"}
         # 真正的音频引擎（读 `_recognizer_engine` 等内部态用）。由 MainWindow 注入，
         # 未注入时为 None ⇒ 调用方必须能退化成"只读 `self.audio` 的公开状态"。
         self._audio_engine = None
@@ -2247,23 +2260,29 @@ class AutoVJEngine(QObject):
                         _xf_keep[_p] = dict(_x)
             except Exception:                                  # noqa: BLE001
                 _xf_keep = {}
-            # Full eligible references; decoder creation stays lazy and LRU-bounded.
-            picked = list(match_clips(energy, self.library, role=lay.role, n=None,
+            # Match energy first, then prefer videos outside the recent four-clip batches.
+            excluded = set(getattr(lay, "_pool_history", ()) or ())
+            excluded.update(c.path for c in lay.clips)
+            picked = list(match_clips(energy, self.library, role=lay.role, n=AUTO_POOL_SIZE,
                                       tier=force_tier,
+                                      exclude_paths=excluded,
                                       is_available=self._media_available))
             lay._auto_played = {path: order for path, order in getattr(lay, "_auto_played", {}).items()
                                 if path in self.library}
-            if (pool_changed and force_tier is None and not force
-                    and lay.player is not None and old_item is not None
-                    and self._media_available(old_item) and not old_item.excluded
-                    and old_item.roles.get(lay.role, False)):
+            healthy_fixed = (0 <= lay.fixed < len(lay.clips)
+                             and is_auto_candidate(lay.clips[lay.fixed], lay.role,
+                                                   self._media_available))
+            if (lay.player is not None and old_item is not None
+                    and is_auto_candidate(old_item, lay.role, self._media_available)
+                    and (healthy_fixed or (pool_changed and force_tier is None and not force))):
                 from auto_pool import update_live_pool
                 if update_live_pool(lay, picked, self._media_available):
                     changed.append(self.layers.index(lay))
                 continue
             # ★ 2026-11-26：换池时记住刚换下来的当前素材；面板会把它作为
             #   “上一段（已换下）”的缩略图留在自动层素材池末尾。
-            lay._prev_pool_clip = old_item
+            lay._prev_pool_clip = (old_item if old_item is not None
+                                   and old_item.kind == "video" else None)
             lay.clips = list(picked)
             lay.clip_xforms = [
                 dict(_xf_keep[_p]) if (_p := str(getattr(_m, "path", "") or ""))
@@ -2310,7 +2329,8 @@ class AutoVJEngine(QObject):
                 changed.append(self.layers.index(lay))
                 continue
             if (force_tier is not None or lay.player is None or lay.cur < 0
-                    or (old_item is not None and not self._media_available(old_item))):
+                    or (old_item is not None and not is_auto_candidate(
+                        old_item, lay.role, self._media_available))):
                 # ★★★ 2026-11-07（用户：「The Songbird 来回放，素材固定在那几个」）：
                 #   这里原来**永远挑新池的第 0 个**（`_switch_layer_to(lay, 0)`）。
                 #   段落边界每次都走 `force_tier` ⇒ 每次都切到池里的第 0 个；
@@ -2806,14 +2826,14 @@ class AutoVJEngine(QObject):
                         lay.pre_idx = _ci
                         warmed = 1
                 else:
-                    # Shortlist up to four warming options; the live pool stays complete.
+                    # Use the same four-video matching policy as the next section's pool.
                     _hist = [str(p) for p in
                              (getattr(lay, "_pool_history", None) or []) if p]
                     _old = [str(getattr(c, "path", "") or "")
                             for c in (lay.clips or [])]
                     _ex = {p for p in (_hist + _old) if p}
                     picked = list(match_clips(energy, self.library, role=lay.role,
-                                              n=4, tier=tier,
+                                              n=AUTO_POOL_SIZE, tier=tier,
                                               exclude_paths=_ex,
                                               is_available=self._media_available))
                     if picked:
@@ -3313,6 +3333,8 @@ class AutoVJEngine(QObject):
             pass
         self._phase_set("tick")
         snap = self.audio.snapshot()
+        # ★ 倍频修正：把原始 BPM 折算到常用范围（÷2 / ×2），只改数值不接管拍位。
+        snap = self._octave_snapshot(snap)
         self._apply_beat_sync(snap)
         self._sync_media_availability()
         # ★★★ 2026-11-12（用户：没声音待机仍有 25~35% CPU）：
@@ -3752,10 +3774,11 @@ class AutoVJEngine(QObject):
                 # ★★ 2026-11-11：`next_clips` 功能已随「下一个素材」开关一起删除，
                 #   不再为 10 个图层每 0.25s 调 `next_clip_for()`（现场 ui_snap 205ms 的元凶）。
                 _ui["next_clips"] = {}
+                # ★ 倍频修正状态（GUI 读它显示「÷2 → 140.0 / 等待 BPM / 确认中」）。
+                _oct = getattr(self, "_octave_status", None)
+                _ui["octave"] = dict(_oct) if isinstance(_oct, dict) else {}
                 self._ui_calc_t = _now_ui
                 self._ui_snap = _ui          # 整体赋值（GIL 下原子）
-        except Exception:
-            pass
         except Exception:
             pass
 
@@ -4188,6 +4211,53 @@ class AutoVJEngine(QObject):
             scores["slow32"] += (1.0 - k_short) * 0.9
         return scores
 
+    def request_octave(self, cfg):
+        """GUI 线程设置倍频修正（开关 + BPM 常用范围）。
+
+        只更新两个不可变的小对象，**不碰渲染锁**；音频热路径下一 tick 自然读到新值。
+        """
+        low, high = bpm_range((cfg or {}).get("octave_low"), (cfg or {}).get("octave_high"))
+        enabled = bool((cfg or {}).get("octave_enabled", False))
+        self._octave_cfg = {"enabled": enabled, "low": low, "high": high}
+        if not enabled:
+            self._octave.reset()
+        self._octave_status = {"enabled": enabled, "state": "off" if not enabled else "waiting"}
+
+    def _octave_snapshot(self, snap):
+        """把识别到的原始 BPM 折算到常用范围（÷2 / ×2），并写回本 tick 的 `snap`。
+
+        ★ 为什么不做完整拍钟：本分支已移除敲拍/MIDI/手动混合，拍位仍然完全由
+          `beat_count` / 网格决定（`_beat_pos`），倍频只影响"BPM 这个数值"，
+          因此这里不需要像朋友原版那样重建 origin/相位。
+
+        折算判定（`OctaveCorrection`）：原速 / ÷2 / ×2 三选一；等价拍（差 ≤8%，如
+        70/140/280）即时续接；换倍要求 0.75s + 3 个样本，边缘留 2% 缓冲，否则保持
+        上一次生效的 BPM，避免现场来回跳。
+        """
+        cfg = getattr(self, "_octave_cfg", None) or {}
+        enabled = bool(cfg.get("enabled", False))
+        try:
+            raw = float(snap.get("bpm", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            raw = 0.0
+        silent = float(snap.get("silent_sec", 0.0) or 0.0)
+        if not enabled or raw <= 0 or silent >= 2.0 or not snap.get("beat_active"):
+            # 静音 / 停歌 / 无鼓点：复位，别让下一次播放停在旧倍频上。
+            self._octave.reset()
+            self._octave_status = {"enabled": enabled, "state": "waiting" if enabled else "off"}
+            return snap
+        bpm = self._octave.update(raw, cfg["low"], cfg["high"], time.perf_counter())
+        factor, pending = self._octave.factor, self._octave.pending
+        out = dict(snap)
+        out["bpm_raw"] = raw
+        out["bpm"] = bpm
+        out["tempo_source"] = "octave" if factor != 1.0 else "auto"
+        out["tempo_octave"] = factor
+        self._octave_status = {"enabled": True, "state": "pending" if pending else "active",
+                               "raw_bpm": raw, "effective_bpm": float(bpm),
+                               "factor": factor,
+                               "low": cfg["low"], "high": cfg["high"]}
+        return out
     def _beat_pos(self, snap):
         """连续拍位（小数）：beat_count + 拍内相位。
         鼓点/BPM 检测不可用（bpm=0 或长时间无鼓点）时，按真实时间以 120BPM 推算拍位，
@@ -4687,6 +4757,7 @@ class AutoVJEngine(QObject):
 
     def _align_width(self, snap):
         """切换点对齐的栅格宽度（拍）：网格模式=8（八拍乐句头），否则=4（4/4 小节线，现状）。"""
+        # ★ 倍频修正只改 BPM 数值，不改拍位/栅格宽度（本分支没有拍钟接管）。
         return 8.0 if self._grid_state(snap) is not None else 4.0
 
     def _bar_off(self, snap):
@@ -5034,7 +5105,9 @@ class AutoVJEngine(QObject):
         _a = self._auto_for(lay)          # ★ U7：按该层所属屏的 auto 参数
         cooldown = float(_a.get("cooldown_sec", 20))
         now = time.perf_counter()
-        idxs = [i for i, c in enumerate(lay.clips) if self._media_available(c)]
+        idxs = [i for i, c in enumerate(lay.clips)
+                if (is_auto_candidate(c, lay.role, self._media_available)
+                    if lay.auto_mode else self._media_available(c))]
         prefer = []
         fallback = None   # 缓和段二级兜底：避开高动态/频闪（用中动态/未标动态兜底）
         if _a.get("energy_map", True):
@@ -5054,7 +5127,7 @@ class AutoVJEngine(QObject):
                 # 未标动态：不分类（低能量不选）
             # ★ 用目标能量判偏好：否则段落选了 drop、候选却还按实测低能量挑低动态素材
             _E_sel = self._energy_for_switch(snap)
-            # Automatic selection uses the same thresholds as full-pool matching.
+            # Automatic selection uses the same thresholds as pool matching.
             hi_cut = sections.TIER_HI if lay.auto_mode else 0.80
             lo_cut = sections.TIER_LO if lay.auto_mode else 0.40
             if (tier == "high" or (tier is None and _E_sel >= hi_cut)) and hi:
@@ -5737,7 +5810,8 @@ class AutoVJEngine(QObject):
         #      2026-09-30「12 核 / 磁盘 750MB/s」事故的根因之一。
         if getattr(lay, "is_cuesheet", False):
             return self._cue_get_player(lay, clip)
-        if getattr(lay, "auto_mode", False) and not self._media_available(clip):
+        if (getattr(lay, "auto_mode", False)
+                and not is_auto_candidate(clip, lay.role, self._media_available)):
             return None                       # 包括旧池、预热和看门狗的直达调用
         # 解码缩放上限：默认画布 1.0x（720p 输出不再把 1080p 源整帧搬来搬去）；
         # 有放大/旋转/码表时仍用 1.5x 留余量。见 `_decode_limit`。
@@ -7868,7 +7942,9 @@ class AutoVJEngine(QObject):
                 self._beat_show(lay, lay.pair_turn, bc)
 
     def _new_pair(self, lay, bc, prev_second):
-        idxs = [i for i, c in enumerate(lay.clips) if self._media_available(c)]
+        idxs = [i for i, c in enumerate(lay.clips)
+                if (is_auto_candidate(c, lay.role, self._media_available)
+                    if lay.auto_mode else self._media_available(c))]
         n = len(idxs)
         if n < 2:
             return None
@@ -10150,7 +10226,13 @@ class AutoVJEngine(QObject):
         for s in screens:
             if s.get("include", True) is False:
                 continue
-            if s.get("spout") or s.get("ndi"):
+            try:
+                physical = int(s.get("display", -2)) >= 0
+            except (TypeError, ValueError):
+                physical = False
+            # Native GLFW outputs are not registered as Qt display routes.
+            # A covered GUI must still keep their composition/decoding alive.
+            if physical or s.get("spout") or s.get("ndi"):
                 sid = str(s.get("id") or "")
                 if sid:
                     shown.add(sid)
@@ -12112,6 +12194,15 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             pass
 
+    @Slot()
+    def shutdown(self):
+        """Release native render resources on the engine's owning thread."""
+        from PySide6.QtCore import QThread
+        try:
+            self.close()
+        finally:
+            QThread.currentThread().quit()
+
     @_locked
     def close(self):
         # ★ 必须在关图层/停 timer **之前**卸表：否则码表解码器线程/句柄会留到进程退出
@@ -12126,6 +12217,13 @@ class AutoVJEngine(QObject):
             self._close_render_client("engine close")
         except Exception:                                      # noqa: BLE001
             pass
+        stage = getattr(self, "_gpu_stage", None)
+        self._gpu_stage = None
+        if stage is not None:
+            try:
+                stage.close()
+            except Exception as exc:
+                self._gpu_log("关闭 GPU 输出失败：%s" % exc)
         # ★ 多屏输出：先关各路由发送端（NDI/Spout 发送线程）
         try:
             self._close_all_route_senders()

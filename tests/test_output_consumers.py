@@ -36,3 +36,13 @@ def test_start_restores_decoder_cap_before_next_render_tick(monkeypatch):
     AutoVJEngine.resume_after_vj_start(host)
     assert media_manager.DECODE_FPS_CAP == 0
     assert host._dec_cap_pub == 0
+
+
+def test_physical_outputs_remain_consumed_when_native_windows_cover_gui():
+    cfg = plan()
+    cfg['screens'][0]['display'] = 0
+    cfg['screens'][1]['display'] = 1
+    cfg['screens'].append(dict(id='off', type='independent', display=-2))
+    host = SimpleNamespace(_gui_covered=True, _single_out_full=False,
+                           _out_cfg=cfg, _display_route_ids=set())
+    assert AutoVJEngine._hidden_screen_ids(host) == {'off'}
