@@ -4,11 +4,14 @@ import time
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QComboBox,
                                QPushButton, QDoubleSpinBox, QLabel, QDialog,
-                               QCheckBox, QDialogButtonBox)
+                               QCheckBox, QDialogButtonBox, QToolButton, QMenu,
+                               QFormLayout)
 
 from i18n import T, Tf, retranslate
+import theme
 from midi_tap import MidiTapInput
 from tap_tempo import MODES, MIN_BPM, MAX_BPM, TapEstimator, TempoRequest, valid_bpm
+from tempo_octave import bpm_range
 
 
 class TempoControls(QWidget):
@@ -19,6 +22,8 @@ class TempoControls(QWidget):
         self.estimator = TapEstimator()
         self.midi = MidiTapInput()
         self.dialog = None
+        self.range_dialog = None
+        self.tempo_status = {}
         self.devices = []
         self.connected = False
         self.status_message = ("MIDI 未启用", ())
@@ -56,6 +61,24 @@ class TempoControls(QWidget):
         self.midi_button.setMaximumWidth(60)
         self.midi_button.clicked.connect(self.show_midi)
         layout.addWidget(self.midi_button)
+        self.octave_button = QToolButton()
+        self.octave_button.setObjectName("tempoOctaveCorrection")
+        self.octave_button.setText("倍频修正")
+        self.octave_button.setCheckable(True)
+        self.octave_button.setChecked(bool(self.settings.get("octave_enabled", False)))
+        self.octave_button.setPopupMode(QToolButton.MenuButtonPopup)
+        self.octave_button.setToolTip("只对自动 BPM 尝试 ÷2 或 ×2；手动输入与敲拍优先。箭头可设置常用范围。")
+        menu = QMenu(self.octave_button)
+        menu.addAction("设置 BPM 范围…", self.show_range)
+        self.octave_button.setMenu(menu)
+        self.octave_button.toggled.connect(self._octave_changed)
+        layout.addWidget(self.octave_button)
+        self.octave_label = QLabel()
+        self.octave_label.setObjectName("tempoOctaveStatus")
+        self.octave_label.setProperty("_i18nDynamic", True)
+        layout.addWidget(self.octave_label)
+        self._style_octave()
+        theme.register(self, self._style_octave)
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.bpm.valueChanged.connect(self._number_changed)
         self._send()
@@ -67,12 +90,105 @@ class TempoControls(QWidget):
             self._select_midi()
         retranslate(self)
 
+    def _style_octave(self):
+        v = theme.V
+        self.octave_button.setStyleSheet(
+            f"QToolButton{{background:{v('btn')};color:{v('text')};border:1px solid {v('border')};"
+            "border-radius:6px;padding:4px 8px;min-height:26px;}"
+            f"QToolButton:checked{{background:{v('accent_soft')};color:{v('accent_text')};"
+            f"border-color:{v('accent_border')};}}")
+        self.octave_label.setStyleSheet(f"color:{v('muted')};")
+
     def _save(self):
-        self.settings.update(mode=self.mode.currentData(), manual_bpm=self.bpm.value())
+        self.settings.update(mode=self.mode.currentData(), manual_bpm=self.bpm.value(),
+                             octave_enabled=self.octave_button.isChecked())
         self.window.cfg.request_save()
 
     def _send(self, tap=None, sync_at=0.0):
-        self.window.engine.request_tempo(TempoRequest(self.mode.currentData(), self.bpm.value(), tap, sync_at))
+        low, high = bpm_range(self.settings.get("octave_low", 100), self.settings.get("octave_high", 180))
+        self.window.engine.request_tempo(TempoRequest(self.mode.currentData(), self.bpm.value(), tap, sync_at,
+                                                     self.octave_button.isChecked(), low, high))
+
+    def _octave_changed(self):
+        self._send()
+        self._save()
+        self.update_status({})
+
+    def show_range(self):
+        if self.range_dialog is not None:
+            self.range_dialog.raise_()
+            self.range_dialog.activateWindow()
+            return
+        dialog = QDialog(self.window)
+        self.range_dialog = dialog
+        dialog.setObjectName("tempoOctaveRange")
+        dialog.setWindowTitle("BPM 倍频修正范围")
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        low, high = bpm_range(self.settings.get("octave_low", 100), self.settings.get("octave_high", 180))
+        self.range_low, self.range_high = QDoubleSpinBox(), QDoubleSpinBox()
+        for name, spin, value in (("tempoOctaveLow", self.range_low, low),
+                                  ("tempoOctaveHigh", self.range_high, high)):
+            spin.setObjectName(name)
+            spin.setRange(MIN_BPM, MAX_BPM)
+            spin.setDecimals(1)
+            spin.setValue(value)
+            spin.setSuffix(" BPM")
+        form.addRow("下限", self.range_low)
+        form.addRow("上限", self.range_high)
+        layout.addLayout(form)
+        hint = QLabel("仅选择原速、÷2、×2；都不在范围内时保留原速。真实高速曲目也可能被折半。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.range_error = QLabel()
+        self.range_error.setProperty("_i18nDynamic", True)
+        layout.addWidget(self.range_error)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.setObjectName("tempoOctaveRangeButtons")
+        buttons.accepted.connect(self._apply_range)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.finished.connect(self._range_closed)
+        dialog.resize(380, 180)
+        retranslate(dialog)
+        dialog.show()
+
+    def _apply_range(self):
+        low, high = self.range_low.value(), self.range_high.value()
+        if low >= high:
+            self.range_error.setText(T("下限必须小于上限"))
+            return
+        self.settings.update(octave_low=low, octave_high=high)
+        self._send()
+        self._save()
+        self.update_status({})
+        self.range_dialog.accept()
+
+    def _range_closed(self):
+        self.range_dialog = None
+
+    def update_status(self, status):
+        self.tempo_status = status
+        enabled = self.octave_button.isChecked()
+        self.octave_label.setVisible(enabled)
+        if not enabled:
+            return
+        low, high = bpm_range(self.settings.get("octave_low", 100), self.settings.get("octave_high", 180))
+        raw, bpm = status.get("raw_bpm", 0), status.get("bpm", 0)
+        if self.mode.currentData() == "manual" or status.get("source") == "manual":
+            text = T("人工优先")
+        elif status.get("source") != "octave":
+            text = T("等待 BPM")
+        else:
+            factor = {0.5: "÷2", 1.0: "×1", 2.0: "×2"}[status.get("octave_factor", 1.0)]
+            text = f"{factor} → {bpm:.1f}"
+            if status.get("octave_pending"):
+                text += " · " + T("确认中")
+            elif not low <= bpm <= high:
+                text += " · " + T("范围外")
+        self.octave_label.setText(text)
+        self.octave_label.setToolTip(Tf("原始 BPM：{:.1f}；常用范围：{:g}–{:g} BPM", raw, low, high))
 
     def _mode_changed(self):
         self.estimator.reset()
@@ -260,10 +376,17 @@ class TempoControls(QWidget):
         if self.dialog is not None:
             retranslate(self.dialog)
             self._binding_text()
+        if self.range_dialog is not None:
+            retranslate(self.range_dialog)
+            if self.range_error.text():
+                self.range_error.setText(T("下限必须小于上限"))
+        self.update_status(self.tempo_status)
         self._status(self.status_message[0], *self.status_message[1])
 
     def stop(self):
         self.poll.stop()
+        if self.range_dialog is not None:
+            self.range_dialog.close()
         if self.dialog is not None:
             self.dialog.close()
         return self.midi.stop()

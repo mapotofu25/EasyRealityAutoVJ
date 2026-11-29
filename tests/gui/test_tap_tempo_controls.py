@@ -3,8 +3,9 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
-from PySide6.QtCore import QAbstractEventDispatcher, Qt
-from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QLineEdit, QPushButton, QKeySequenceEdit
+from PySide6.QtCore import QAbstractEventDispatcher, Qt, QPoint
+from PySide6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QLineEdit, QPushButton,
+                               QKeySequenceEdit, QDialogButtonBox)
 
 from config import DEFAULTS, DEFAULT_HOTKEYS
 from hotkeys import HotkeyManager
@@ -171,3 +172,77 @@ def test_disabled_midi_does_not_replay_a_queued_press(window):
     window.controls.settings["midi_enabled"] = False
     window.controls._poll_midi()
     assert window.controls.estimator.count == 0
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("appearance", ["dark", "light"])
+def test_octave_toggle_range_validation_status_and_manual_priority(window, language, appearance, qtbot, qapp, tmp_path):
+    import theme
+    old = lang()
+    old_theme = theme.current()
+    try:
+        theme.apply(qapp, appearance)
+        set_lang(language)
+        retranslate(window)
+        controls = window.controls
+        controls.retranslate()
+        assert controls.octave_button.text() == T("倍频修正")
+        assert not controls.octave_button.isChecked() and not controls.octave_label.isVisible()
+        assert not window.requests[-1].octave_enabled
+        qtbot.mouseClick(controls.octave_button, Qt.LeftButton,
+                         pos=QPoint(5, controls.octave_button.height()//2))
+        assert controls.octave_button.isChecked()
+        assert window.requests[-1].octave_enabled and window.cfg.pending
+        assert controls.octave_label.text() == T("等待 BPM")
+        controls.octave_button.menu().actions()[0].trigger()
+        qtbot.waitUntil(lambda: controls.range_dialog is not None and controls.range_dialog.isVisible())
+        assert controls.range_dialog.windowTitle() == T("BPM 倍频修正范围")
+        assert controls.range_low.value() == 100 and controls.range_high.value() == 180
+        buttons = controls.range_dialog.findChild(QDialogButtonBox, "tempoOctaveRangeButtons")
+        controls.range_low.setValue(200)
+        qtbot.mouseClick(buttons.button(QDialogButtonBox.Ok), Qt.LeftButton)
+        assert controls.range_dialog is not None
+        assert controls.range_error.text() == T("下限必须小于上限")
+        controls.range_dialog.grab().save(str(tmp_path / f"octave-range-{language}.png"))
+        assert window.requests[-1].octave_low == 100
+        controls.range_high.setValue(240)
+        qtbot.mouseClick(buttons.button(QDialogButtonBox.Ok), Qt.LeftButton)
+        assert controls.range_dialog is None
+        assert (window.requests[-1].octave_low, window.requests[-1].octave_high) == (200, 240)
+        # Reopen reads saved settings; Cancel must not apply pending edits.
+        controls.show_range()
+        assert (controls.range_low.value(), controls.range_high.value()) == (200, 240)
+        controls.range_low.setValue(100)
+        controls.range_dialog.reject()
+        assert controls.settings["octave_low"] == 200
+        controls.settings.update(octave_low=100, octave_high=180)
+        controls.update_status(dict(source="octave", raw_bpm=280, bpm=140, octave_factor=.5))
+        assert controls.octave_label.text() == "÷2 → 140.0"
+        assert "280.0" in controls.octave_label.toolTip()
+        controls.update_status(dict(source="octave", raw_bpm=190, bpm=190, octave_factor=1))
+        assert T("范围外") in controls.octave_label.text()
+        controls.mode.setCurrentIndex(1)
+        controls.update_status(dict(source="manual", raw_bpm=280, bpm=220))
+        assert controls.octave_label.text() == T("人工优先")
+        qtbot.waitUntil(lambda: controls.octave_label.width() >= controls.octave_label.sizeHint().width())
+        window.grab().save(str(tmp_path / f"octave-toolbar-{language}.png"))
+        controls.octave_button.click()
+        assert not window.requests[-1].octave_enabled and not controls.octave_label.isVisible()
+    finally:
+        set_lang(old)
+        theme.apply(qapp, old_theme)
+
+
+def test_octave_preferences_reach_the_engine_on_reload(window, qtbot):
+    controls = window.controls
+    controls.octave_button.setChecked(True)
+    controls.settings.update(octave_low=110, octave_high=170, unknown_extension=42)
+    replacement = TempoControls(window)
+    qtbot.addWidget(replacement)
+    assert replacement.octave_button.isChecked()
+    request = window.requests[-1]
+    assert request.octave_enabled and (request.octave_low, request.octave_high) == (110, 170)
+    assert replacement.settings["unknown_extension"] == 42
+    replacement.show_range()
+    replacement.stop()
+    assert replacement.range_dialog is None

@@ -1063,7 +1063,10 @@ class AutoVJEngine(QObject):
         self.audio = audio_state
         tempo_cfg = config["audio"].get("tempo", {})
         self._tempo_request = TempoRequest(tempo_cfg.get("mode", "auto"),
-                                           tempo_cfg.get("manual_bpm", 120.0))
+                                           tempo_cfg.get("manual_bpm", 120.0),
+                                           octave_enabled=bool(tempo_cfg.get("octave_enabled", False)),
+                                           octave_low=tempo_cfg.get("octave_low", 100.0),
+                                           octave_high=tempo_cfg.get("octave_high", 180.0))
         self._performance_tempo = PerformanceTempo()
         # 真正的音频引擎（读 `_recognizer_engine` 等内部态用）。由 MainWindow 注入，
         # 未注入时为 None ⇒ 调用方必须能退化成"只读 `self.audio` 的公开状态"。
@@ -4212,8 +4215,15 @@ class AutoVJEngine(QObject):
     def _tempo_snapshot(self, snap):
         clock = self._performance_tempo
         was_active = clock.active
-        result, rephase = clock.update(snap, self._tempo_request, time.perf_counter(),
-                                      getattr(self, "_grid_last_out", 0.0) or 0.0)
+        old_source = clock.source
+        request = self._tempo_request
+        origin, width = 0.0, 4.0
+        if (request.octave_enabled and old_source != "octave" and request.mode != "manual"
+                and clock.automatic_bpm(snap)):
+            origin, width = self._bar_off(snap), self._align_width(snap)
+        result, rephase = clock.update(snap, request, time.perf_counter(),
+                                      getattr(self, "_grid_last_out", 0.0) or 0.0,
+                                      origin, width)
         if rephase:
             origin = clock.origin
             self._bar_off_user = origin
@@ -4226,6 +4236,13 @@ class AutoVJEngine(QObject):
             for lay in self.layers:
                 if not getattr(lay, "is_kv", False) and not getattr(lay, "is_cuesheet", False):
                     lay.beat_last = origin
+        elif clock.source == "octave" and old_source != "octave":
+            self._bar_off_user = clock.origin
+            self._beat_sync_pinned = True
+        elif old_source == "octave" and not clock.active:
+            # Retain the alignment and scheduled cuts across the clock handoff.
+            if self._bar_off_user is None:
+                self._bar_off_user = clock.origin
         elif was_active and not clock.active:
             self._bar_off_user = None
             self._beat_sync_pinned = False
@@ -4356,7 +4373,7 @@ class AutoVJEngine(QObject):
         if at <= 0 or at == getattr(self, "_beat_sync_seen", 0.0):
             return
         self._beat_sync_seen = at
-        if snap.get("tempo_active") and not manual:
+        if snap.get("tempo_active") and snap.get("tempo_source") != "octave" and not manual:
             return
         pos = self._beat_pos(snap)
         gs = None if snap.get("tempo_active") else self._grid_state(snap)
@@ -4747,7 +4764,7 @@ class AutoVJEngine(QObject):
     def _align_width(self, snap):
         """切换点对齐的栅格宽度（拍）：网格模式=8（八拍乐句头），否则=4（4/4 小节线，现状）。"""
         if snap.get("tempo_active"):
-            return 4.0
+            return snap.get("tempo_align_width", 4.0) if snap.get("tempo_source") == "octave" else 4.0
         return 8.0 if self._grid_state(snap) is not None else 4.0
 
     def _bar_off(self, snap):

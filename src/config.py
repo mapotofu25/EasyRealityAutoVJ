@@ -149,6 +149,7 @@ DEFAULTS = {
     },
     "audio": {
         "tempo": {"mode": "auto", "manual_bpm": 120.0,
+                  "octave_enabled": False, "octave_low": 100.0, "octave_high": 180.0,
                   "midi_enabled": False, "midi_device": None, "midi_binding": None},
         "source_type": "system",      # system / mic / linein
         "device_name": "",            # 与 source_type 配对的设备名（仅当前音源类型）

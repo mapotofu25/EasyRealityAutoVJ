@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import math
 from statistics import median
 
+from tempo_octave import OctaveCorrection, bpm_range
+
 
 MIN_BPM, MAX_BPM = 40.0, 300.0
 MODES = ("auto", "manual", "hybrid")
@@ -74,6 +76,9 @@ class TempoRequest:
     bpm: float = 120.0
     tap: TapResult | None = None
     sync_at: float = 0.0
+    octave_enabled: bool = False
+    octave_low: float = 100.0
+    octave_high: float = 180.0
 
 
 class PerformanceTempo:
@@ -97,6 +102,10 @@ class PerformanceTempo:
         self.last_observation = -math.inf
         self.song = None
         self.epoch = None
+        self.octave = OctaveCorrection()
+        self.source = None
+        self.raw_bpm = 0.0
+        self.align_width = 4.0
 
     @staticmethod
     def automatic_bpm(snap):
@@ -111,7 +120,8 @@ class PerformanceTempo:
             return valid_bpm(lib * rate)
         return 0.0
 
-    def update(self, snap, request, now, previous_pos=0.0):
+    def update(self, snap, request, now, previous_pos=0.0, previous_origin=0.0,
+               align_width=4.0):
         dt = max(0.0, now-self.at) if self.at is not None else 0.0
         if self.active:
             self.pos += dt * self.bpm / 60
@@ -149,8 +159,8 @@ class PerformanceTempo:
                 rephase = True
         sid = snap.get("recognized_song_id", -1)
         epoch = snap.get("analysis_epoch")
+        new_song = self.song not in (None, -1) and sid not in (None, -1, self.song)
         if self.mode == "hybrid" and self.correction:
-            new_song = self.song not in (None, -1) and sid not in (None, -1, self.song)
             new_tap = changed and request.tap is not None and request.tap.bpm > 0
             if not new_tap and (new_song or (self.epoch is not None and epoch is not None and epoch != self.epoch)):
                 self.correction = False
@@ -158,6 +168,7 @@ class PerformanceTempo:
                 self.observations.clear()
         if sid not in (None, -1):
             self.song = sid
+        new_epoch = self.epoch is not None and epoch is not None and epoch != self.epoch
         self.epoch = epoch
         active = self.mode == "manual" or (self.mode == "hybrid" and self.correction)
         if active and self.mode == "hybrid":
@@ -176,17 +187,40 @@ class PerformanceTempo:
                         self.auto_reference = measured
                 else:
                     self.observations.clear()
-        if active and not self.active:
+        manual = active
+        self.raw_bpm = self.automatic_bpm(snap)
+        if not manual and request.octave_enabled:
+            if new_song or new_epoch or snap.get("silent_sec", 0) >= 2:
+                self.octave.reset()
+            if self.raw_bpm:
+                low, high = bpm_range(request.octave_low, request.octave_high)
+                self.bpm = self.octave.update(self.raw_bpm, low, high, now)
+                active = True
+            elif self.source == "octave" and snap.get("silent_sec", 0) < 2:
+                active = True  # Preserve the clock through short estimate gaps.
+        else:
+            self.octave.reset()
+        source = "manual" if manual else "octave" if active else None
+        if source == "octave" and self.source != "octave":
+            if not self.active:
+                self.pos = previous_pos
+            self.origin = previous_origin
+            self.align_width = align_width
+        if manual and not self.active:
             self.origin = self.origin if rephase else self.pos
             rephase = True
         self.active = active
+        self.source = source
         if not active:
             return snap, False
         result = dict(snap, tempo_active=True, tempo_bpm=self.bpm,
+                      tempo_source=source, tempo_align_width=self.align_width,
                       tempo_pos=self.pos, tempo_origin=self.origin,
                       bpm=self.bpm, bpm_display=self.bpm, beat_active=True,
                       beat_count=math.floor(self.pos), beat_phase=self.pos % 1)
         return result, rephase
 
     def status(self):
-        return {"mode": self.mode, "active": self.active, "bpm": self.bpm if self.active else 0.0}
+        return {"mode": self.mode, "active": self.active, "bpm": self.bpm if self.active else 0.0,
+                "source": self.source, "raw_bpm": self.raw_bpm,
+                "octave_factor": self.octave.factor, "octave_pending": self.octave.pending is not None}

@@ -505,6 +505,7 @@ def check_tap_tempo(window):
     controls = window.tempo_controls
     previous_lang = lang()
     previous_mode, previous_bpm = controls.mode.currentIndex(), controls.bpm.value()
+    previous_octave = controls.octave_button.isChecked()
     original_engine = window.engine
     original_request = original_engine._tempo_request
     audio_snapshot, engine_snapshot = window.audio.state.snapshot, original_engine.ui_snapshot
@@ -513,6 +514,22 @@ def check_tap_tempo(window):
             set_lang(language)
             window.retranslate_ui()
             controls.mode.setCurrentIndex(0)
+            controls.octave_button.setChecked(True)
+            clock = PerformanceTempo()
+            clock.update(dict(audio_snapshot(), bpm=280, beat_active=True, silent_sec=0),
+                         original_engine._tempo_request, 100)
+            tempo_ui = dict(engine_snapshot(), tempo=clock.status())
+            original_engine.ui_snapshot = lambda: tempo_ui
+            window._update_status()
+            QApplication.processEvents()
+            ck("倍频修正同步状态栏和预览 %s" % language,
+               "140.0" in window.lbl_bpm.text() and "140.0" in window.preview_panel.hud.text()
+               and controls.octave_label.text() == "÷2 → 140.0")
+            ck("倍频状态完整可见 %s" % language,
+               controls.octave_label.width() >= controls.octave_label.sizeHint().width())
+            ck("保存倍频修正工具条 %s" % language,
+               window._top_bar_frame.grab().save(os.path.join(_workspace, "octave-topbar-%s.png" % language)))
+            controls.octave_button.setChecked(False)
             controls.estimator.reset()
             for i in range(4):
                 controls.tap(100+i*60/220)
@@ -532,6 +549,7 @@ def check_tap_tempo(window):
     finally:
         original_engine.ui_snapshot = engine_snapshot
         controls.mode.setCurrentIndex(previous_mode)
+        controls.octave_button.setChecked(previous_octave)
         controls.bpm.blockSignals(True)
         controls.bpm.setValue(previous_bpm)
         controls.bpm.blockSignals(False)

@@ -5239,6 +5239,7 @@ class MainWindow(QMainWindow):
             return
         snap = self.audio.state.snapshot()
         tempo = (self.engine.ui_snapshot() or {}).get("tempo", {})
+        self.tempo_controls.update_status(tempo)
         if tempo.get("active"):
             snap = dict(snap, tempo_active=True, tempo_bpm=tempo["bpm"])
         self.lbl_section.update_audio(snap)

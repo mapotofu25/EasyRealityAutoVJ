@@ -18,6 +18,19 @@
 
 # 长文案统一用 Q 前缀（引用时清晰），短词直接用
 ZH2EN = {
+    '倍频修正': 'BPM ×½ / ×2',
+    '只对自动 BPM 尝试 ÷2 或 ×2；手动输入与敲拍优先。箭头可设置常用范围。': 'Try half or double automatic BPM. Manual entry and taps take priority. Use the arrow to set the preferred range.',
+    '设置 BPM 范围…': 'Set BPM range…',
+    'BPM 倍频修正范围': 'BPM octave correction range',
+    '下限': 'Minimum',
+    '上限': 'Maximum',
+    '仅选择原速、÷2、×2；都不在范围内时保留原速。真实高速曲目也可能被折半。': 'Choose only the original tempo, half or double. Keep the original if none fits. Actual fast tracks may also be halved.',
+    '下限必须小于上限': 'Minimum must be less than maximum',
+    '人工优先': 'Manual override',
+    '等待 BPM': 'Waiting for BPM',
+    '确认中': 'Confirming',
+    '范围外': 'Outside range',
+    '原始 BPM：{:.1f}；常用范围：{:g}–{:g} BPM': 'Raw BPM: {:.1f}; preferred range: {:g}–{:g} BPM',
     '曲库：{} 首 · 已有节拍网格 {} 首': 'Library: {} tracks · {} with beat grids',
 
     "尚无码表。请在「码表」页导入 .ercue 包。": "No Cue packages. Import an .ercue package on the Cue page.",
