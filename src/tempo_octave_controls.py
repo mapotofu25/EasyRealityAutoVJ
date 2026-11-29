@@ -107,6 +107,17 @@ class OctaveControls(QWidget):
             return
         low, high = bpm_range(self.settings.get("octave_low", 100),
                               self.settings.get("octave_high", 180))
+        # ★ 2026-11-29（用户）：倍频只对曲库识别不到的曲目生效；识别到曲库曲目
+        #   时用曲库预分析的 BPM，界面明说「不折算」，免得以为开关坏了。
+        if self.status.get("state") == "library":
+            self.label.setText(T("曲库曲目 · 不折算"))
+            try:
+                _sid = int(self.status.get("song_id", -1) or -1)
+            except (TypeError, ValueError):
+                _sid = -1
+            self.label.setToolTip(
+                Tf("曲库已识别（ID {}）：使用曲库预分析的 BPM，倍频修正只对识别不到的曲目生效。", _sid))
+            return
         raw = self.status.get("raw_bpm")
         bpm = self.status.get("effective_bpm")
         factor = self.status.get("factor", 1.0)

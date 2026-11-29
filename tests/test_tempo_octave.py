@@ -107,6 +107,22 @@ def test_engine_octave_snapshot_passthrough_when_disabled_or_in_range():
     assert out["tempo_octave"] == 1 and out["tempo_source"] == "auto"
 
 
+def test_engine_octave_snapshot_only_applies_to_unknown_tracks():
+    """用户要求：曲库识别到的曲目用预分析 BPM，不做倍频折算。"""
+    host = _OctaveHost()
+    known = _snap(bpm=280.0, recognized_song_id=2795204168)
+    out = host._octave_snapshot(known)
+    assert out["bpm"] == pytest.approx(280)          # 原样透传，不折半
+    assert host._octave.factor == 1
+    assert host._octave_status["state"] == "library"
+    assert host._octave_status["song_id"] == 2795204168
+    # 曲库曲目结束后换回未知曲目：重新开始折算
+    unknown = _snap(bpm=280.0, recognized_song_id=-1)
+    out = host._octave_snapshot(unknown)
+    assert out["bpm"] == pytest.approx(140)
+    assert host._octave_status["state"] == "active"
+
+
 def test_engine_octave_snapshot_resets_on_silence_and_lost_beats():
     host = _OctaveHost()
     assert host._octave_snapshot(_snap())["bpm"] == pytest.approx(140)

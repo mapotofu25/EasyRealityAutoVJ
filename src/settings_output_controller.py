@@ -242,8 +242,10 @@ class SettingsOutputController:
                 st.sync_beat_section()
             except Exception:                                  # noqa: BLE001
                 pass
-            # ★ BUG-D：素材切换节奏（mode 段）——auto→0 / normal→1 / fast→2 /
-            #   slow32→3 / slow64→4 / manual→5
+            # ★ BUG-D：素材切换节奏（mode 段）——auto→0 / 8 拍(fast)→1 / 16 拍(normal)→2 /
+            #   32 拍→3 / 64 拍→4 / manual→5
+            #   ★ 2026-11-30：索引必须**跟着 engine.SWITCH_MODES 的顺序**走，
+            #   不能写死映射（改标签顺序时写死的表会把回填错一格）。
             md_ = eff.get("mode") or {}
             try:
                 from config import SWITCH_MANUAL as _SM
@@ -254,7 +256,7 @@ class SettingsOutputController:
             elif str(md_.get("manual") or "") == str(_SM):
                 _mi = 5
             else:
-                _mi = {"normal": 1, "fast": 2, "slow32": 3, "slow64": 4}.get(
+                _mi = {m: i + 1 for i, m in enumerate(SWITCH_MODES)}.get(
                     str(md_.get("manual") or "normal"), 1)
             _blocked(getattr(st, "mode_combo", None),
                      lambda w: w.setCurrentIndex(max(0, min(5, _mi))))

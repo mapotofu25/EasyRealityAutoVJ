@@ -219,14 +219,14 @@ class SettingsPanel(QWidget):
         # ★ 2026-10-25：加回「手动」——选它之后**完全不做自动切换**，
         #   只有你按「下一素材」快捷键/按钮或「播放此素材」才换画面。
         #   Kv 待机层、码表、自愈看门狗都不受影响（它们本来就不走"自动换素材"）。
-        self.mode_combo.addItems(['自动', "常规切", "快切",
+        self.mode_combo.addItems(['自动', "8 拍", "16 拍",
                                   "32 拍", "64 拍",
                                   '手动'])
         # ★★★ 2026-11-06（用户：「演出行为这边的自动的悬浮的说明要改」）：
         #   旧文案还写着"自动：按能量/瞬态自己挑常规切/快切"——那已经是**没有段落表时**的
         #   兜底逻辑了。现在有段落表就跟着段落切，说明必须讲清"到底谁在决定什么时候换"。
         self.mode_combo.setToolTip(
-            '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择常规切（16 拍）或快切（8 拍）。\n常规切 / 快切：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。')
+            '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择 16 拍或 8 拍。\n16 拍 / 8 拍：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。')
         gm.addWidget(self.mode_combo, 0, 1)
         self.lbl_cur_mode = QLabel("当前节奏: -")
         self.lbl_cur_mode.setStyleSheet(f"color:{theme.V('accent_text')};")
@@ -1603,6 +1603,24 @@ class AboutDialog(I18nDialog):
         proj = _entries(version.PROJECTS)
         model_items = _entries(getattr(version, "MODELS", []))
         cred = _entries(getattr(version, "CREDITS", []))
+
+        # 贡献者：与上面第三方来源区分（只有名字/贡献/主页，没有许可证字段）
+        def _people(items):
+            out = []
+            for it in items:
+                n, dz, de, url = (list(it) + ["", "", "", ""])[:4]
+                link = (f"<br/><span style='color:#888;font-size:12px;'>"
+                        f"<a href='{url}' style='color:#5aa9e6;'>"
+                        f"{url.replace('https://', '')}</a></span>") if url else ""
+                out.append(f"<li style='margin-bottom:3px;'><b>{n}</b> — {pick(dz, de)}{link}</li>")
+            return "".join(out)
+
+        people = _people(getattr(version, "CONTRIBUTORS", []) or [])
+        _contrib_html = ""
+        if people:
+            _contrib_html = (
+                f'<h3 style="margin:14px 0 4px 0;">{pick("贡献者", "Contributors")}</h3>'
+                f'<ul style="margin:0 0 0 18px;padding:0;">{people}</ul>')
         # 中英标点差异：中文用全角，英文用半角（否则英文界面里全是「：（）」很怪）
         _sp = pick("：", ": ")
         _op, _cp = pick("（", "("), pick("）", ")")
@@ -1660,6 +1678,7 @@ class AboutDialog(I18nDialog):
             {pick('作者', 'Author')}{_sp}{author}<br/>
             {pick('反馈', 'Feedback')}{_sp}{contact}{group_line}
           </div>
+          {_contrib_html}
 
           <h3 style="margin:14px 0 4px 0;">{pick('开源项目与第三方组件', 'Open-source projects & third-party components')}</h3>
           <ul style="margin:0 0 0 18px;padding:0;">{proj}</ul>

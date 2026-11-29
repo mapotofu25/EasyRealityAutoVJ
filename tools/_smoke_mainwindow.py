@@ -610,11 +610,11 @@ def main():
 
     items = [w.settings.mode_combo.itemText(i) for i in range(w.settings.mode_combo.count())]
     ck("切换节奏下拉含 32/64 拍（6 档）",
-       items == ["自动", "常规切", "快切", "32 拍", "64 拍", "手动"], items)
+       items == ["自动", "8 拍", "16 拍", "32 拍", "64 拍", "手动"], items)
     for idx, exp_auto, exp_manual in (
         (0, True, "auto"),
-        (1, False, "normal"),
-        (2, False, "fast"),
+        (1, False, "fast"),
+        (2, False, "normal"),
         (3, False, "slow32"),
         (4, False, "slow64"),
         (5, False, "manual"),

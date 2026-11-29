@@ -2,9 +2,8 @@
 """自动 VJ 决策引擎 + 多图层合成渲染
 
 视觉行为模式（四种）：
-- slow    慢切：每 8~14 拍切一次，长过渡。
-- normal  常规切：每 8~16 拍切一次，中等过渡。
-- fast    快切：每 4~8 拍切一次，短过渡。
+- normal  16 拍：每 16 拍切一次，中等过渡。
+- fast    8 拍：每 8 拍切一次，短过渡。
 - beat    逐拍交替：每拍 ABAB 交替（保留一个换一个、随机池防重复）。
 
 自动模式：综合低频能量/瞬态密度/BPM 稳定性/节拍清晰度/频谱复杂度/
@@ -558,11 +557,11 @@ BLEND_QT = {
     "darken": QPainter.CompositionMode_Darken,
 }
 
-SWITCH_MODES = ("normal", "fast", "slow32", "slow64")
+SWITCH_MODES = ("fast", "normal", "slow32", "slow64")
 MODES = SWITCH_MODES + ("beat",)
 MODE_LABELS = {
-    "normal": "常规切",
-    "fast": "快切",
+    "normal": "16 拍",
+    "fast": "8 拍",
     "slow32": "32 拍",
     "slow64": "64 拍",
     "beat": "逐拍交替",
@@ -626,7 +625,7 @@ BLEND_LABELS = {
 }
 # 每模式：切换间隔（拍，固定值）、过渡时长。
 # 拍数为固定值（不再随能量在区间内插值）：素材切换时机对齐 4 拍小节线，
-# 常规切 16 拍 = 4 个 4/4 小节，快切 8 拍 = 2 个 4/4 小节；
+# 16 拍 = 4 个 4/4 小节，8 拍 = 2 个 4/4 小节；
 # 32 / 64 拍是用户手动选的更慢档位（8 / 16 个 4/4 小节）。
 MODE_META = {
     "normal":  {"beats": (16, 16), "trans_ms": 600},
@@ -3310,6 +3309,14 @@ class AutoVJEngine(QObject):
     def _tick_locked(self):
         self._ptrace = []
         self._seg_reset()
+        # ★ 2026-11-29（用户：「每次自动图层切素材都掉一下帧」）：
+        #   段落边界/小节线时往往 2~3 个自动层在**同一帧**一起切，一帧里连开
+        #   三个解码器 + 三组过渡，尖峰能到 200ms 以上，GUI 跟着卡掉 3~6 帧。
+        #   这里每个 tick 只放行 1 次真正的图层切换，其余排队到后续 tick（约
+        #   1~2 帧后），把一次尖峰摊平成两三次小抖动，画面基本看不出。
+        self._sw_budget = 1
+        self._sw_budget_on = True
+        self._drain_deferred_switches()
         # ★ 2026-11-25：本 tick 的「输出快照」令牌 —— NDI/Spout 共用同一张
         #   QImage 快照（见 `_get_output_snapshot`），每 tick 失效一次。
         self._out_snap_token = object()
@@ -3736,6 +3743,18 @@ class AutoVJEngine(QObject):
                     frame = self.canvas.copy()
                 # ★ 只保留最新帧 + 投递一个轻量序号：队列里再也不会堆 8MB 的图
                 self._latest_frame = frame
+                # ★ 2026-11-29（单屏模式收敛后的回归）：legacy 单路下画布本身就是
+                #   “满尺寸输出帧”，必须同步给 `_latest_output_frame`。以前只有
+                #   渲染子进程分支（`_publish_gui_frame`）会写它，单屏模式下输出窗
+                #   `latest_output_frame()` 恒为 None ⇒ 窗口一直是黑的（v1.3 老逻辑
+                #   里没有 `_single_out_full`/`_latest_output_frame` 这套）。 
+                if self._single_out_full:
+                    # 直接引用即可：`frame` 是本 tick 新建的独立副本（不再是共享内存
+                    # 缓冲），引擎下一 tick 会新建另一张，绝不会原地改写它 ⇒ 少一次
+                    # 1080p 全帧拷贝（约 8MB/帧）。
+                    self._latest_output_frame = frame
+                else:
+                    self._latest_output_frame = None
                 self._frame_seq += 1
                 self.frame_ready.emit(self._frame_seq)
             # ★ 2026-11-08（用户：显示器输出码表演出仍掉帧）：把 "copy" 拆开记录。
@@ -4241,6 +4260,20 @@ class AutoVJEngine(QObject):
         except (TypeError, ValueError):
             raw = 0.0
         silent = float(snap.get("silent_sec", 0.0) or 0.0)
+        # ★ 2026-11-29（用户）：倍频**只对曲库识别不到的曲目生效**。
+        #   曲库里的歌已有预分析好的 BPM/节拍网格，事后折算只会把准值改坏；
+        #   只有现场放了曲库里没有的歌、BPM 只能靠实时检测估出来时，才需要
+        #   ÷2 / ×2 兜底。识别到曲目（`recognized_song_id >= 0`）就原样透传。
+        try:
+            _sid = int(snap.get("recognized_song_id", -1) or -1)
+        except (TypeError, ValueError):
+            _sid = -1
+        if enabled and _sid >= 0:
+            self._octave.reset()
+            self._octave_status = {"enabled": True, "state": "library",
+                                   "song_id": _sid,
+                                   "low": cfg["low"], "high": cfg["high"]}
+            return snap
         if not enabled or raw <= 0 or silent >= 2.0 or not snap.get("beat_active"):
             # 静音 / 停歌 / 无鼓点：复位，别让下一次播放停在旧倍频上。
             self._octave.reset()
@@ -7752,10 +7785,51 @@ class AutoVJEngine(QObject):
         所以无需预加载。保留空实现供可能的旧引用调用。"""
         return
 
+    # ---- 切素材错峰（见 `_tick_locked` 开头注释）-----------------------------
+    def _defer_switch(self, lay, idx, instant):
+        """把一个图层切换排到后续 tick（同一图层只保留最后一次请求）。"""
+        pend = getattr(self, "_deferred_sw", None)
+        if pend is None:
+            pend = self._deferred_sw = {}
+        try:
+            path = str(lay.clips[idx].path)
+        except Exception:                                  # noqa: BLE001
+            return
+        pend[id(lay)] = (lay, path, bool(instant))
+
+    def _drain_deferred_switches(self):
+        """每 tick 开头放行一个排队的图层切换（素材已不在池里就直接丢掉）。"""
+        pend = getattr(self, "_deferred_sw", None)
+        if not pend:
+            return
+        lay, path, instant = next(iter(pend.values()))
+        pend.pop(id(lay), None)
+        try:
+            clips = getattr(lay, "clips", None) or []
+            idx = -1
+            for i, c in enumerate(clips):
+                if str(getattr(c, "path", None)) == path:
+                    idx = i
+                    break
+            if idx < 0:
+                return
+            self._switch_layer_to(lay, idx, instant=instant)
+        except Exception:                                  # noqa: BLE001
+            pass
+
     @_locked
     def _switch_layer_to(self, lay, idx, instant=False):
         if idx < 0 or idx >= len(lay.clips):
             return False
+        # ★ 切素材错峰（见 `_tick_locked` 开头）：同一 tick 只真正切 1 层，
+        #   多余的本 tick 排队、下一 tick 起各切一个。排队时先不碰解码器，
+        #   避免"排队了却已经把容器打开"白花时间。
+        if getattr(self, "_sw_budget_on", False):
+            if int(getattr(self, "_sw_budget", 1)) > 0:
+                self._sw_budget = int(self._sw_budget) - 1
+            else:
+                self._defer_switch(lay, idx, instant)
+                return True
         _item = lay.clips[idx]
         player = self._get_player(lay, _item)
         if player is None:
@@ -9957,7 +10031,29 @@ class AutoVJEngine(QObject):
         ⚠ 不在这里创建/关闭发送端：配置切换可能发生在 GUI 线程，NDI/Spout 的
           close 最坏要等 1 秒；统一放到引擎线程的 `_rebuild_output_plan()` 里做，
           GUI 只负责保存配置和下发快照。
+
+        ★ 2026-11-29（用户：单屏模式只输出主屏，其它屏不要渲染也不要发 Spout）：
+          这里按「多屏输出」开关（`output.multi_enabled`）做**单点收敛**。
+          以前 GUI 的十几个 `set_output_config(cfg)` 调用点会在单屏模式下也把
+          “多屏配置字典”塞进来，引擎就照着建 2 路 Spout/NDI + 逐屏渲染
+          （独立屏常是全透明，纯浪费）。现在单屏模式一律按 legacy 单路走，
+          与「关闭多屏」里 `set_output_config(None)` 的行为一致。
         """
+        try:
+            _gated = output_model.gate_output_plan(self.cfg, cfg_snapshot)
+            if _gated is None and cfg_snapshot:
+                # 只在真的被拦下来时记一次，避免每个 tick 刷日志
+                if getattr(self, "_plan_gate_logged", False) is not True:
+                    self._plan_gate_logged = True
+                    try:
+                        _log("输出计划：多屏输出未开启，按单路主屏执行（忽略多屏配置）")
+                    except Exception:                          # noqa: BLE001
+                        pass
+            elif _gated is not None:
+                self._plan_gate_logged = False
+            cfg_snapshot = _gated
+        except Exception:                                      # noqa: BLE001
+            pass
         try:
             _was_plan = self._out_cfg is not None
             self._out_cfg = copy.deepcopy(cfg_snapshot) if cfg_snapshot else None
