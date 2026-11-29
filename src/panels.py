@@ -6241,6 +6241,12 @@ class AudioSourceDialog(I18nDialog):
     def _src_key(self):
         return self.SOURCE_KEYS[max(0, min(4, self.source.currentIndex()))]
 
+    def _dev_kind(self):
+        """设备枚举类别：线路输入使用 soundcard 的 mic 列表，但配置类型保留 linein。"""
+        key = self._src_key()
+        return "mic" if key == "linein" else key
+
+
     @staticmethod
     def _looks_like_lan_target(s):
         """`s` 看起来像「端口 / 对端IP」吗？（用于回填局域网那栏的下拉框）
