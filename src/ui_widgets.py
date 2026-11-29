@@ -220,6 +220,7 @@ class SettingsPanel(QWidget):
         #   只有你按「下一素材」快捷键/按钮或「播放此素材」才换画面。
         #   Kv 待机层、码表、自愈看门狗都不受影响（它们本来就不走"自动换素材"）。
         self.mode_combo.addItems(['自动', "常规切", "快切",
+                                  "32 拍", "64 拍",
                                   '手动'])
         # ★★★ 2026-11-06（用户：「演出行为这边的自动的悬浮的说明要改」）：
         #   旧文案还写着"自动：按能量/瞬态自己挑常规切/快切"——那已经是**没有段落表时**的
@@ -1354,7 +1355,6 @@ class HotkeyDialog(I18nDialog):
         for key, label in (("toggle_run", "开始/停止"), ("blackout", "黑场"), ("freeze", "冻结"),
                            ("pause_auto", "暂停自动"), ("next_scene", "下一素材"),
                            ("sync_beat", "同步到第一拍"),
-            ("tap_bpm", "手动敲拍 BPM"),
                            ("toggle_order_mode", "顺序/随机（逐拍交替）"),
                            ("toggle_beat_mode", "逐拍交替开关"), ("intensity_up", "强度+"),
                            ("intensity_down", "强度-"), ("manual_transition", "手动切换"),

@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """快捷键：局部（窗口激活时）+ 全局（Windows RegisterHotKey，默认关闭）"""
-from PySide6.QtCore import QObject, Signal, QAbstractNativeEventFilter, Qt, QEvent
+from PySide6.QtCore import QObject, Signal, QAbstractNativeEventFilter, Qt
 from PySide6.QtGui import QShortcut, QKeySequence
-from PySide6.QtWidgets import (QApplication, QLineEdit, QTextEdit, QPlainTextEdit,
-                               QAbstractSpinBox, QKeySequenceEdit)
 
 import ctypes
 import ctypes.wintypes as wt
@@ -151,22 +149,6 @@ class HotkeyManager(QObject):
         self.interactive = False
         self.apply()
         self.interactive = True
-        QApplication.instance().installEventFilter(self)
-
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.ShortcutOverride:
-            spec = self.cfg["hotkeys"].get("tap_bpm", {})
-            if spec.get("enabled", True) and spec.get("key"):
-                sequence = QKeySequence(spec["key"])
-                focus = QApplication.focusWidget()
-                while focus is not None:
-                    editing = (isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focus.isReadOnly()
-                               or isinstance(focus, (QAbstractSpinBox, QKeySequenceEdit)))
-                    if editing and sequence.count() == 1 and sequence[0] == event.keyCombination():
-                        event.accept()
-                        return True
-                    focus = focus.parentWidget()
-        return super().eventFilter(obj, event)
 
     def apply(self):
         # 清理旧绑定
@@ -198,13 +180,13 @@ class HotkeyManager(QObject):
                 continue
             sc = QShortcut(QKeySequence(key), self.win)
             sc.setContext(Qt.WindowShortcut)
-            sc.setAutoRepeat(name not in ("sync_beat", "tap_bpm"))
+            sc.setAutoRepeat(name != "sync_beat")
             sc.activated.connect(cb)
             self.shortcuts.append(sc)
             if spec.get("global"):
                 # 注册失败要能看见：全局热键会被其它程序抢占（尤其无修饰键的字母/方向键），
                 # 静默失败会让人以为「按了没反应」—— 设置面板会据此弹提示。
-                if not self.global_hk.register(key, cb, repeat=name not in ("sync_beat", "tap_bpm")):
+                if not self.global_hk.register(key, cb, repeat=name != "sync_beat"):
                     self.global_failed.append(name)
         if conflicts and self.interactive:
             self._warn_conflicts(conflicts)

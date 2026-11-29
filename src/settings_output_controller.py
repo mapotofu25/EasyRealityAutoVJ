@@ -12,7 +12,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QComboBox, QDialog, QLabel, QMessageBox, QVBoxLayout
 
 from config import DEFAULT_NDI_NAME, DEFAULT_SPOUT_NAME
-from engine import SWITCH_MANUAL
+from engine import SWITCH_MANUAL, SWITCH_MODES
 from i18n import T, Tf, tr
 from output_window import OutputWindow
 from ui_widgets import _probe_spout_once
@@ -242,7 +242,8 @@ class SettingsOutputController:
                 st.sync_beat_section()
             except Exception:                                  # noqa: BLE001
                 pass
-            # ★ BUG-D：素材切换节奏（mode 段）——auto→0 / normal→1 / fast→2 / manual→3
+            # ★ BUG-D：素材切换节奏（mode 段）——auto→0 / normal→1 / fast→2 /
+            #   slow32→3 / slow64→4 / manual→5
             md_ = eff.get("mode") or {}
             try:
                 from config import SWITCH_MANUAL as _SM
@@ -251,12 +252,12 @@ class SettingsOutputController:
             if bool(md_.get("auto", True)):
                 _mi = 0
             elif str(md_.get("manual") or "") == str(_SM):
-                _mi = 3
+                _mi = 5
             else:
-                _mi = {"normal": 1, "fast": 2}.get(
+                _mi = {"normal": 1, "fast": 2, "slow32": 3, "slow64": 4}.get(
                     str(md_.get("manual") or "normal"), 1)
             _blocked(getattr(st, "mode_combo", None),
-                     lambda w: w.setCurrentIndex(max(0, min(3, _mi))))
+                     lambda w: w.setCurrentIndex(max(0, min(5, _mi))))
             _blocked(getattr(st, "sens", None),
                      lambda w: w.setCurrentIndex(
                          {"low": 0, "mid": 1, "high": 2}.get(
@@ -736,15 +737,16 @@ class SettingsOutputController:
         if i == 0:
             _mw.engine_cfg("mode", "auto", True)
             _mw.engine_cfg("mode", "manual", "auto")
-        elif i == 3:
-            # 手动切换：不走自动打分，三个节奏档也不生效。
-            # `mode.auto=False` 与三档一致（都表示"不自动挑节奏"）；
+        elif i == 5:
+            # 手动切换：不走自动打分，所有节奏档也不生效。
+            # `mode.auto=False` 与固定档一致（都表示"不自动挑节奏"）；
             # `manual` 存 SWITCH_MANUAL，引擎侧由 manual_switch_mode() 统一判定。
             _mw.engine_cfg("mode", "auto", False)
             _mw.engine_cfg("mode", "manual", SWITCH_MANUAL)
         else:
             _mw.engine_cfg("mode", "auto", False)
-            _mw.engine_cfg("mode", "manual", ["normal", "fast"][i - 1])
+            mode = SWITCH_MODES[i - 1] if 1 <= i <= len(SWITCH_MODES) else "normal"
+            _mw.engine_cfg("mode", "manual", mode)
         _mw.engine.mode = _mw.engine.manual_mode() or _mw.engine.mode
         _mw.settings.sync_beat_section()
 
@@ -1901,15 +1903,13 @@ class SettingsOutputController:
         m = _mw.cfg["mode"]
         manual = m.get("manual", "auto")
         if str(manual) == SWITCH_MANUAL:
-            _mw.settings.mode_combo.setCurrentIndex(3)
+            _mw.settings.mode_combo.setCurrentIndex(5)
         elif m.get("auto", True) or manual in (None, "auto"):
             _mw.settings.mode_combo.setCurrentIndex(0)
+        elif manual in SWITCH_MODES:
+            _mw.settings.mode_combo.setCurrentIndex(SWITCH_MODES.index(manual) + 1)
         else:
-            try:
-                _mw.settings.mode_combo.setCurrentIndex(
-                    ["normal", "fast"].index(manual) + 1)
-            except ValueError:
-                _mw.settings.mode_combo.setCurrentIndex(0)
+            _mw.settings.mode_combo.setCurrentIndex(0)
         _mw.settings.sens.setCurrentIndex(int(m.get("sensitivity", 1)))
         b = _mw.cfg["beat"]
         _mw.settings.chk_beat_alt.setChecked(bool(b.get("enabled", False)))

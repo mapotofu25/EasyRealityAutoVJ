@@ -62,7 +62,6 @@ from engine import (AutoVJEngine, Layer, MODE_LABELS, BLEND_MODES, BLEND_LABELS,
                     SWITCH_MANUAL, SWITCH_MODES)
 from output_window import OutputWindow
 from hotkeys import HotkeyManager
-from tempo_controls import TempoControls
 from arrow_combo import ArrowComboBox
 from panels import (LayerStackPanel, PreviewPanel, AudioSourceDialog, MiniLevel,
                     LibraryGrid, CollapsibleSection, CLIP_MIME, LIB_THUMB_SIZES,
@@ -814,9 +813,6 @@ class MainWindow(QMainWindow):
         self.btn_run.setMinimumHeight(32)
         self.btn_run.clicked.connect(self.toggle_run)
         tb.addWidget(self.btn_run)
-
-        self.tempo_controls = TempoControls(self)
-        tb.addWidget(self.tempo_controls)
 
         self._build_playback_controls(tb)
         self.btn_next = QPushButton(tr("next_scene") + " ▶▶")
@@ -2139,7 +2135,6 @@ class MainWindow(QMainWindow):
             "pause_auto": self.toggle_pause_auto,
             "next_scene": self.engine.next_scene,
             "sync_beat": self.sync_beat,
-            "tap_bpm": self.tap_bpm,
             "toggle_order_mode": self.toggle_order_mode,
             "toggle_beat_mode": self.toggle_beat_mode,
             "intensity_up": lambda: self._nudge_intensity(1),
@@ -2154,14 +2149,10 @@ class MainWindow(QMainWindow):
         self.hotkeys = HotkeyManager(self, actions, self.cfg)
 
     def sync_beat(self):
-        controls = getattr(self, "tempo_controls", None)
-        ok = (controls is not None and controls.sync()) or self.audio.sync_beat()
+        ok = self.audio.sync_beat()
         text = (T("已请求同步到第一拍") if ok
                 else T("音源未运行，请先启用音频输入后再同步"))
         self.statusBar().showMessage(text, 3500)
-
-    def tap_bpm(self):
-        self.tempo_controls.tap()
 
     # ================= 音源 =================
     def _heal_fp_ids_bg(self, db):
@@ -4755,9 +4746,6 @@ class MainWindow(QMainWindow):
             i18n.retranslate(self)
         except Exception:
             pass
-        controls = getattr(self, "tempo_controls", None)
-        if controls is not None:
-            controls.retranslate()
         try:
             i18n.retranslate(self.out_win)
         except Exception:
@@ -5134,11 +5122,6 @@ class MainWindow(QMainWindow):
         """
         if not isinstance(snap, dict):
             snap = {}
-        if snap.get("tempo_active"):
-            bpm = snap.get("tempo_bpm", 0.0)
-            if isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and math.isfinite(bpm) and bpm > 0:
-                self._bpm_last_display = f"{bpm:.1f}"
-                return prefix + self._bpm_last_display
         try:
             lib = float(snap.get("lib_bpm") or 0.0)
         except (TypeError, ValueError):
@@ -5210,7 +5193,7 @@ class MainWindow(QMainWindow):
         ⚠ 本函数与 `_bpm_text` 同挂 500ms QTimer ⇒ 只读快照字典，
           **不做 IO、不循环、不加锁、不开线程**，异常一律吞掉返回空串（抛一次界面就停更）。
         """
-        if not isinstance(snap, dict) or snap.get("tempo_active"):
+        if not isinstance(snap, dict):
             return ""
         try:
             r = snap.get("recognized_rate", 1.0)
@@ -5238,9 +5221,6 @@ class MainWindow(QMainWindow):
         if self._covered_by_output():
             return
         snap = self.audio.state.snapshot()
-        tempo = (self.engine.ui_snapshot() or {}).get("tempo", {})
-        if tempo.get("active"):
-            snap = dict(snap, tempo_active=True, tempo_bpm=tempo["bpm"])
         self.lbl_section.update_audio(snap)
         self.lbl_bpm.setText(self._bpm_text(snap) + self._rate_text(snap))
         self.lbl_energy.setText(f"{tr('energy')} {snap['energy']:.2f}")
@@ -5419,9 +5399,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, ev):
         self._closing = True
-        controls = getattr(self, "tempo_controls", None)
-        if controls is not None:
-            controls.stop()
         try:
             self._flush_pending()
         except Exception:                                          # noqa: BLE001

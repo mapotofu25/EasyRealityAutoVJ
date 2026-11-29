@@ -35,7 +35,6 @@ from match_engine import match_clips
 from auto_pool import least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
-from tap_tempo import PerformanceTempo, TempoRequest
 import sections                     # 能量段落表（曲库预设，见 src/sections.py）
 import output_model                 # 多屏输出配置（纯数据模型）
 from fp import hint_window_frames
@@ -193,9 +192,6 @@ def content_speed(snap, sync_on=True):
         rate = 1.0
     if not sync_on:
         return 1.0
-
-    if d.get("tempo_active") and 40.0 <= live <= 300.0:
-        return max(0.3, min(2.5, live / 128.0))
 
     # Confirmed recent kicks follow a moving tempo; long windows lag DJ faders.
     if d.get("bpm_following") is True and 60.0 <= live <= 300.0:
@@ -1061,15 +1057,11 @@ class AutoVJEngine(QObject):
         #   铁律：**凡"某字段恒为 -1/0/None"先验证取数对象本身存不存在**（`getattr` 默认值
         #   会把"取错了对象"和"还没数据"伪装成同一件事）。
         self.audio = audio_state
-        tempo_cfg = config["audio"].get("tempo", {})
-        self._tempo_request = TempoRequest(tempo_cfg.get("mode", "auto"),
-                                           tempo_cfg.get("manual_bpm", 120.0))
-        self._performance_tempo = PerformanceTempo()
         # 真正的音频引擎（读 `_recognizer_engine` 等内部态用）。由 MainWindow 注入，
         # 未注入时为 None ⇒ 调用方必须能退化成"只读 `self.audio` 的公开状态"。
         self._audio_engine = None
-        self.library = media_library
-        self._media_availability = MediaAvailability(tuple(media_library.values()))
+        self.library = media_library if media_library is not None else {}
+        self._media_availability = MediaAvailability(tuple(self.library.values()))
         self._media_watch_at = 0.0
         self._auto_pool_refresh = threading.Event()
         self._auto_pool_revision = 0
@@ -3321,7 +3313,6 @@ class AutoVJEngine(QObject):
             pass
         self._phase_set("tick")
         snap = self.audio.snapshot()
-        snap = self._tempo_snapshot(snap)
         self._apply_beat_sync(snap)
         self._sync_media_availability()
         # ★★★ 2026-11-12（用户：没声音待机仍有 25~35% CPU）：
@@ -3757,8 +3748,7 @@ class AutoVJEngine(QObject):
                        "phrase_cd": self.phrase_countdown(snap),
                        "grid_view": self.beat_grid_view(snap),
                        # ★ T05②：当前段/多锚（有分段/多锚才有值，否则 None ⇒ HUD 一字不变）
-                       "grid_seg": self.grid_segment_info(snap),
-                       "tempo": self._performance_tempo.status()}
+                       "grid_seg": self.grid_segment_info(snap)}
                 # ★★ 2026-11-11：`next_clips` 功能已随「下一个素材」开关一起删除，
                 #   不再为 10 个图层每 0.25s 调 `next_clip_for()`（现场 ui_snap 205ms 的元凶）。
                 _ui["next_clips"] = {}
@@ -4198,33 +4188,6 @@ class AutoVJEngine(QObject):
             scores["slow32"] += (1.0 - k_short) * 0.9
         return scores
 
-    def request_tempo(self, request):
-        # Latest immutable request; GUI must never wait for the render lock.
-        self._tempo_request = request
-
-    def _tempo_snapshot(self, snap):
-        clock = self._performance_tempo
-        was_active = clock.active
-        result, rephase = clock.update(snap, self._tempo_request, time.perf_counter(),
-                                      getattr(self, "_grid_last_out", 0.0) or 0.0)
-        if rephase:
-            origin = clock.origin
-            self._bar_off_user = origin
-            self._beat_sync_pinned = True
-            self._bar_off_sid = None
-            self.switch_pos = origin
-            self._next_due = None
-            for schedule in self._scr_switch.values():
-                schedule.update(pos=origin, due=None)
-            for lay in self.layers:
-                if not getattr(lay, "is_kv", False) and not getattr(lay, "is_cuesheet", False):
-                    lay.beat_last = origin
-        elif was_active and not clock.active:
-            self._bar_off_user = None
-            self._beat_sync_pinned = False
-            self._next_due = None
-        return result
-
     def _beat_pos(self, snap):
         """连续拍位（小数）：beat_count + 拍内相位。
         鼓点/BPM 检测不可用（bpm=0 或长时间无鼓点）时，按真实时间以 120BPM 推算拍位，
@@ -4238,12 +4201,6 @@ class AutoVJEngine(QObject):
           `_grid_coord_delta`（= 上一帧返回拍位 − 本帧原生坐标），叠加后返回拍位在切换处
           **连续、不跳拍**（旧实现只在【网格→音频】记 delta，【音频→网格】重入会跳 ~2 拍
           且随切换次数线性累积）。从未开过网格时 delta 恒为 0 → 原有逻辑逐值不变（零回归）。"""
-        if snap.get("tempo_active"):
-            if getattr(self, "_beat_sync_source", None) != ("tempo", None):
-                _publish_grid_hint(self, -1.0)
-            self._grid_last_out = snap["tempo_pos"]
-            self._beat_sync_source = ("tempo", None)
-            return snap["tempo_pos"]
         gs = self._grid_state(snap)
         in_grid = gs is not None
         previous_sid = getattr(self, "_grid_active_sid", None)
@@ -4276,8 +4233,7 @@ class AutoVJEngine(QObject):
         # 坐标续接：仅在**切换边沿**（网格↔音频）重算平移量，使返回拍位连续（不跳拍）。
         sync_handoff = (getattr(self, "_beat_sync_pinned", False)
                         and getattr(self, "_beat_sync_source", source) != source)
-        tempo_handoff = getattr(self, "_beat_sync_source", None) == ("tempo", None)
-        if in_grid != was_grid or sync_handoff or tempo_handoff:
+        if in_grid != was_grid or sync_handoff:
             prev_out = getattr(self, "_grid_last_out", None)
             if prev_out is not None:
                 self._grid_coord_delta = prev_out - raw
@@ -4349,17 +4305,13 @@ class AutoVJEngine(QObject):
         if at <= 0 or at == getattr(self, "_beat_sync_seen", 0.0):
             return
         self._beat_sync_seen = at
-        if snap.get("tempo_active") and not manual:
-            return
         pos = self._beat_pos(snap)
-        gs = None if snap.get("tempo_active") else self._grid_state(snap)
+        gs = self._grid_state(snap)
         rate = (gs[4] / gs[1] if gs else float(snap["bpm"]) / 60
                 if snap.get("bpm", 0) > 0 and snap.get("beat_active") else 2.0)
         # Backdate to the audio block, including when standby rendering was slow.
         origin = pos - max(0.0, time.perf_counter() - at) * rate
         self._bar_off_user = origin
-        if snap.get("tempo_active"):
-            self._performance_tempo.origin = origin
         self._beat_sync_pinned = True
         self._bar_off_sid = gs[5] if manual and gs else None
         self.switch_pos = origin
@@ -4376,8 +4328,6 @@ class AutoVJEngine(QObject):
         """网格模式下「距下一个八拍头还有几拍 / 几秒」；非网格模式返回 None。
 
         秒的换算必须用 r：原曲 1 拍 = beat_len 秒，播放快 r 倍 ⇒ 1 拍 = beat_len/r 秒。"""
-        if snap.get("tempo_active"):
-            return None
         gs = self._grid_state(snap)
         if gs is None:
             return None
@@ -4411,8 +4361,6 @@ class AutoVJEngine(QObject):
         ⚠ 本方法**不加 `@_locked`**：只被 `_tick_locked`（已持 `_tick_lock`，RLock 可重入）
           调用，结果随 `ui_snapshot` 一起发布给 GUI；GUI 侧绝不直接调它（那会抢渲染锁）。
         """
-        if snap.get("tempo_active"):
-            return None
         try:
             gs = self._grid_state(snap)
         except Exception:                                        # noqa: BLE001
@@ -4739,8 +4687,6 @@ class AutoVJEngine(QObject):
 
     def _align_width(self, snap):
         """切换点对齐的栅格宽度（拍）：网格模式=8（八拍乐句头），否则=4（4/4 小节线，现状）。"""
-        if snap.get("tempo_active"):
-            return 4.0
         return 8.0 if self._grid_state(snap) is not None else 4.0
 
     def _bar_off(self, snap):
@@ -9216,8 +9162,9 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": _msid, "screen": main, "canvas": self.canvas,
                              "layers": self._main_screen_layers(),
                              "main": True, "display": bool(_md >= 0),
+                             "capture": bool(getattr(self, "_single_out_full", False)
+                                             or _md < 0),
                              "display_monitor": _md if _md >= 0 else 0,
-                             "capture": bool(getattr(self, "_single_out_full", False)),
                              "alpha": bool(getattr(self, "_alpha_out", False))})
             _hidden = set(getattr(self, "_hidden_sids", None) or ())
             needed_sources = self._consumed_sources()
@@ -9244,6 +9191,7 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": sid, "screen": s, "canvas": cv,
                              "layers": self._out_layers_by_ids(ids),
                              "main": False, "display": bool(_sd >= 0),
+                             "capture": bool(_sd < 0),
                              "display_monitor": _sd if _sd >= 0 else 0,
                              "alpha": bool((getattr(self, "_screen_alpha", None)
                                             or {}).get(sid, False))})
@@ -9428,12 +9376,25 @@ class AutoVJEngine(QObject):
         try:
             _th = {}
             _route_full = {}
+            # ★ 2026-11-27：窗口模式(-1)的 Qt 输出窗也必须有整帧。
+            #   GPU 子进程只有在 ndi/capture 时才写 sink；以前这里只给
+            #   `_single_out_full` 轮询，多路窗口模式（display=-1）拿不到成品帧，
+            #   输出窗就是黑的。现在只要存在 Qt 显示路由就轮询 sink。
+            _need_full = bool(getattr(self, "_single_out_full", False)
+                              or (getattr(self, "_display_route_ids", None) or set()))
+            try:
+                _plan = getattr(self, "_out_cfg", None) or {}
+                _need_full = _need_full or any(
+                    int((_s or {}).get("display", -2)) < 0
+                    for _s in (_plan.get("screens") or []))
+            except Exception:                              # noqa: BLE001
+                pass
             for _c in list((getattr(self, "_render_clients", None) or {}).values()):
                 try:
                     _th.update(_c.poll_thumbs() or {})
                 except Exception:                      # noqa: BLE001
                     pass
-                if bool(getattr(self, "_single_out_full", False)):
+                if _need_full:
                     try:
                         _route_full.update(_c.poll_route_frames() or {})
                     except Exception:                  # noqa: BLE001
@@ -9442,6 +9403,8 @@ class AutoVJEngine(QObject):
                 self._route_thumbs = _th
                 self._route_thumb_rev = int(getattr(self, "_route_thumb_rev", 0)) + 1
             if _route_full:
+                self._render_route_frames = dict(_route_full)
+                self._display_frames = dict(_route_full)
                 _f = next(iter(_route_full.values()))
                 if _f is not None and not _f.isNull():
                     self._latest_output_frame = _f

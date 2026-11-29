@@ -498,49 +498,6 @@ def check_emergency_import_button(w):
         w.lbl_status.setText(old_status)
 
 
-def check_tap_tempo(window):
-    from i18n import lang, set_lang, Tf
-    from tap_tempo import PerformanceTempo
-
-    controls = window.tempo_controls
-    previous_lang = lang()
-    previous_mode, previous_bpm = controls.mode.currentIndex(), controls.bpm.value()
-    original_engine = window.engine
-    original_request = original_engine._tempo_request
-    audio_snapshot, engine_snapshot = window.audio.state.snapshot, original_engine.ui_snapshot
-    try:
-        for language in ("zh", "en"):
-            set_lang(language)
-            window.retranslate_ui()
-            controls.mode.setCurrentIndex(0)
-            controls.estimator.reset()
-            for i in range(4):
-                controls.tap(100+i*60/220)
-            request = original_engine._tempo_request
-            ck("主窗敲拍接入拍钟 %s" % language,
-               request.mode == "hybrid" and abs(request.tap.bpm-220) < .01
-               and controls.button.text() == Tf("敲拍 {}", 4))
-            clock = PerformanceTempo()
-            clock.update(audio_snapshot(), request, request.tap.at)
-            tempo_ui = dict(engine_snapshot(), tempo=clock.status())
-            original_engine.ui_snapshot = lambda: tempo_ui
-            window._update_status()
-            ck("手动速度显示于状态栏和预览 %s" % language,
-               "220.0" in window.lbl_bpm.text() and "220.0" in window.preview_panel.hud.text())
-            ck("保存完整敲拍工具条 %s" % language,
-               window._top_bar_frame.grab().save(os.path.join(_workspace, "tap-topbar-%s.png" % language)))
-    finally:
-        original_engine.ui_snapshot = engine_snapshot
-        controls.mode.setCurrentIndex(previous_mode)
-        controls.bpm.blockSignals(True)
-        controls.bpm.setValue(previous_bpm)
-        controls.bpm.blockSignals(False)
-        controls.estimator.reset()
-        original_engine.request_tempo(original_request)
-        set_lang(previous_lang)
-        window.retranslate_ui()
-
-
 def main():
     print("UI 冒烟（offscreen）  %s" % ROOT, flush=True)
     # 清掉上一次的残留日志，只看本次
@@ -585,7 +542,27 @@ def main():
     check_emergency_import_button(w)
     check_live_section_status(w)
     check_bpm_and_switch_status(w)
-    check_tap_tempo(w)
+
+    items = [w.settings.mode_combo.itemText(i) for i in range(w.settings.mode_combo.count())]
+    ck("切换节奏下拉含 32/64 拍（6 档）",
+       items == ["自动", "常规切", "快切", "32 拍", "64 拍", "手动"], items)
+    for idx, exp_auto, exp_manual in (
+        (0, True, "auto"),
+        (1, False, "normal"),
+        (2, False, "fast"),
+        (3, False, "slow32"),
+        (4, False, "slow64"),
+        (5, False, "manual"),
+    ):
+        w.settings.mode_combo.setCurrentIndex(idx)
+        w._load_settings_to_ui()
+        w._reload_screen_params_ui()
+        ck("切换节奏 %s 写回与回填一致" % exp_manual,
+           w.cfg["mode"]["auto"] == exp_auto
+           and w.cfg["mode"]["manual"] == exp_manual
+           and w.settings.mode_combo.currentIndex() == idx,
+           (w.cfg["mode"], w.settings.mode_combo.currentIndex()))
+    w.settings.mode_combo.setCurrentIndex(0)
 
     from PySide6.QtWidgets import QScrollArea
     from PySide6.QtCore import Qt
