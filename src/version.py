@@ -14,12 +14,13 @@ try:
 except Exception:                      # 源码模式 / 未经打包
     BUILD_DATE, BUILD_SEQ, BUILD_VER, ZIP_NAME = "", 0, "dev", ""
 
-# ★ 2026-11-26：1.3 正式版（ERLIB Build Up 同步、曲库包 Build Up 随包）。
-#   对外显示「1.3 正式版」；内部兼容比较（码表包 min_app_version）用
+# ★ 2026-11-30：1.4 正式版（大重构合入 + 单屏输出收敛 + 切素材错峰 +
+#   倍频只对曲库识别不到的曲目生效 + 原生输出/窗口生命周期修复）。
+#   对外显示「1.4 正式版」；内部兼容比较（码表包 min_app_version）用
 #   APP_VERSION_NUM（仍是构建日期号）。
 APP_OFFICIAL = True
 APP_CHANNEL = ""
-APP_VERSION = "1.3 正式版"
+APP_VERSION = "1.4 正式版"
 APP_VERSION_NUM = BUILD_VER or "dev"     # 仅供版本比较/日志，不直接展示
 APP_BUILD = BUILD_DATE or ""
 APP_SEQ = BUILD_SEQ
@@ -129,6 +130,16 @@ MODELS = [
     ("Beat This! (CPJKU)", "小节头（downbeat）判定：给没有 VDJ 数据的曲目补小节相位",
      "downbeat detection for tracks without VDJ data",
      "https://github.com/CPJKU/beat_this", "MIT"),
+]
+
+# 贡献者（「关于」界面单独一节显示；与 CREDITS 的第三方来源区分开）
+#   (名字, 中文贡献说明, 英文贡献说明, 主页/账号地址)
+CONTRIBUTORS = [
+    ("SAGUMEDREAM（稀神灵梦）",
+     "1.4 主程序大重构：原生输出与窗口生命周期、自动素材池、数据管理新架构、BPM 倍频修正",
+     "1.4 main-app refactor: native output & window lifecycle, automatic clip pool, "
+     "data-management architecture, BPM octave correction",
+     "https://github.com/SAGUMEDREAM"),
 ]
 
 # 来源与致谢：代码或思路的来源项目（MIT 署名要求，须保留）

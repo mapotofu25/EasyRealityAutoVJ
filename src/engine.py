@@ -2,9 +2,8 @@
 """自动 VJ 决策引擎 + 多图层合成渲染
 
 视觉行为模式（四种）：
-- slow    慢切：每 8~14 拍切一次，长过渡。
-- normal  常规切：每 8~16 拍切一次，中等过渡。
-- fast    快切：每 4~8 拍切一次，短过渡。
+- normal  16 拍：每 16 拍切一次，中等过渡。
+- fast    8 拍：每 8 拍切一次，短过渡。
 - beat    逐拍交替：每拍 ABAB 交替（保留一个换一个、随机池防重复）。
 
 自动模式：综合低频能量/瞬态密度/BPM 稳定性/节拍清晰度/频谱复杂度/
@@ -35,7 +34,7 @@ from match_engine import match_clips
 from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
-from tap_tempo import PerformanceTempo, TempoRequest
+from tempo_octave import OctaveCorrection, bpm_range
 import sections                     # 能量段落表（曲库预设，见 src/sections.py）
 import output_model                 # 多屏输出配置（纯数据模型）
 from fp import hint_window_frames
@@ -193,9 +192,6 @@ def content_speed(snap, sync_on=True):
         rate = 1.0
     if not sync_on:
         return 1.0
-
-    if d.get("tempo_active") and 40.0 <= live <= 300.0:
-        return max(0.3, min(2.5, live / 128.0))
 
     # Confirmed recent kicks follow a moving tempo; long windows lag DJ faders.
     if d.get("bpm_following") is True and 60.0 <= live <= 300.0:
@@ -561,11 +557,11 @@ BLEND_QT = {
     "darken": QPainter.CompositionMode_Darken,
 }
 
-SWITCH_MODES = ("normal", "fast", "slow32", "slow64")
+SWITCH_MODES = ("fast", "normal", "slow32", "slow64")
 MODES = SWITCH_MODES + ("beat",)
 MODE_LABELS = {
-    "normal": "常规切",
-    "fast": "快切",
+    "normal": "16 拍",
+    "fast": "8 拍",
     "slow32": "32 拍",
     "slow64": "64 拍",
     "beat": "逐拍交替",
@@ -629,7 +625,7 @@ BLEND_LABELS = {
 }
 # 每模式：切换间隔（拍，固定值）、过渡时长。
 # 拍数为固定值（不再随能量在区间内插值）：素材切换时机对齐 4 拍小节线，
-# 常规切 16 拍 = 4 个 4/4 小节，快切 8 拍 = 2 个 4/4 小节；
+# 16 拍 = 4 个 4/4 小节，8 拍 = 2 个 4/4 小节；
 # 32 / 64 拍是用户手动选的更慢档位（8 / 16 个 4/4 小节）。
 MODE_META = {
     "normal":  {"beats": (16, 16), "trans_ms": 600},
@@ -1061,18 +1057,23 @@ class AutoVJEngine(QObject):
         #   铁律：**凡"某字段恒为 -1/0/None"先验证取数对象本身存不存在**（`getattr` 默认值
         #   会把"取错了对象"和"还没数据"伪装成同一件事）。
         self.audio = audio_state
-        tempo_cfg = config["audio"].get("tempo", {})
-        self._tempo_request = TempoRequest(tempo_cfg.get("mode", "auto"),
-                                           tempo_cfg.get("manual_bpm", 120.0),
-                                           octave_enabled=bool(tempo_cfg.get("octave_enabled", False)),
-                                           octave_low=tempo_cfg.get("octave_low", 100.0),
-                                           octave_high=tempo_cfg.get("octave_high", 180.0))
-        self._performance_tempo = PerformanceTempo()
+        # ★ 倍频修正（朋友 c58e6fe 的功能，本分支精简版）：
+        #   本分支已移除敲拍/MIDI/手动混合的整套拍钟（`PerformanceTempo`），只保留
+        #   "把识别到的原始 BPM 自动折算到常用范围（÷2 / ×2）"这一层，且完全在引擎
+        #   线程内做（`_octave_snapshot`），GUI 只读 `ui_snapshot()["octave"]`。
+        #   这样既保留了朋友的功能，又不用把整套拍钟接线接回来。
+        _tempo_cfg = (config["audio"] or {}).get("tempo", {}) or {}
+        _low, _high = bpm_range(_tempo_cfg.get("octave_low"), _tempo_cfg.get("octave_high"))
+        self._octave = OctaveCorrection()
+        self._octave_cfg = {"enabled": bool(_tempo_cfg.get("octave_enabled", False)),
+                            "low": _low, "high": _high}
+        self._octave_status = {"enabled": self._octave_cfg["enabled"],
+                               "state": "waiting" if self._octave_cfg["enabled"] else "off"}
         # 真正的音频引擎（读 `_recognizer_engine` 等内部态用）。由 MainWindow 注入，
         # 未注入时为 None ⇒ 调用方必须能退化成"只读 `self.audio` 的公开状态"。
         self._audio_engine = None
-        self.library = media_library
-        self._media_availability = MediaAvailability(tuple(media_library.values()))
+        self.library = media_library if media_library is not None else {}
+        self._media_availability = MediaAvailability(tuple(self.library.values()))
         self._media_watch_at = 0.0
         self._auto_pool_refresh = threading.Event()
         self._auto_pool_revision = 0
@@ -3308,6 +3309,14 @@ class AutoVJEngine(QObject):
     def _tick_locked(self):
         self._ptrace = []
         self._seg_reset()
+        # ★ 2026-11-29（用户：「每次自动图层切素材都掉一下帧」）：
+        #   段落边界/小节线时往往 2~3 个自动层在**同一帧**一起切，一帧里连开
+        #   三个解码器 + 三组过渡，尖峰能到 200ms 以上，GUI 跟着卡掉 3~6 帧。
+        #   这里每个 tick 只放行 1 次真正的图层切换，其余排队到后续 tick（约
+        #   1~2 帧后），把一次尖峰摊平成两三次小抖动，画面基本看不出。
+        self._sw_budget = 1
+        self._sw_budget_on = True
+        self._drain_deferred_switches()
         # ★ 2026-11-25：本 tick 的「输出快照」令牌 —— NDI/Spout 共用同一张
         #   QImage 快照（见 `_get_output_snapshot`），每 tick 失效一次。
         self._out_snap_token = object()
@@ -3331,7 +3340,8 @@ class AutoVJEngine(QObject):
             pass
         self._phase_set("tick")
         snap = self.audio.snapshot()
-        snap = self._tempo_snapshot(snap)
+        # ★ 倍频修正：把原始 BPM 折算到常用范围（÷2 / ×2），只改数值不接管拍位。
+        snap = self._octave_snapshot(snap)
         self._apply_beat_sync(snap)
         self._sync_media_availability()
         # ★★★ 2026-11-12（用户：没声音待机仍有 25~35% CPU）：
@@ -3733,6 +3743,18 @@ class AutoVJEngine(QObject):
                     frame = self.canvas.copy()
                 # ★ 只保留最新帧 + 投递一个轻量序号：队列里再也不会堆 8MB 的图
                 self._latest_frame = frame
+                # ★ 2026-11-29（单屏模式收敛后的回归）：legacy 单路下画布本身就是
+                #   “满尺寸输出帧”，必须同步给 `_latest_output_frame`。以前只有
+                #   渲染子进程分支（`_publish_gui_frame`）会写它，单屏模式下输出窗
+                #   `latest_output_frame()` 恒为 None ⇒ 窗口一直是黑的（v1.3 老逻辑
+                #   里没有 `_single_out_full`/`_latest_output_frame` 这套）。 
+                if self._single_out_full:
+                    # 直接引用即可：`frame` 是本 tick 新建的独立副本（不再是共享内存
+                    # 缓冲），引擎下一 tick 会新建另一张，绝不会原地改写它 ⇒ 少一次
+                    # 1080p 全帧拷贝（约 8MB/帧）。
+                    self._latest_output_frame = frame
+                else:
+                    self._latest_output_frame = None
                 self._frame_seq += 1
                 self.frame_ready.emit(self._frame_seq)
             # ★ 2026-11-08（用户：显示器输出码表演出仍掉帧）：把 "copy" 拆开记录。
@@ -3767,15 +3789,15 @@ class AutoVJEngine(QObject):
                        "phrase_cd": self.phrase_countdown(snap),
                        "grid_view": self.beat_grid_view(snap),
                        # ★ T05②：当前段/多锚（有分段/多锚才有值，否则 None ⇒ HUD 一字不变）
-                       "grid_seg": self.grid_segment_info(snap),
-                       "tempo": self._performance_tempo.status()}
+                       "grid_seg": self.grid_segment_info(snap)}
                 # ★★ 2026-11-11：`next_clips` 功能已随「下一个素材」开关一起删除，
                 #   不再为 10 个图层每 0.25s 调 `next_clip_for()`（现场 ui_snap 205ms 的元凶）。
                 _ui["next_clips"] = {}
+                # ★ 倍频修正状态（GUI 读它显示「÷2 → 140.0 / 等待 BPM / 确认中」）。
+                _oct = getattr(self, "_octave_status", None)
+                _ui["octave"] = dict(_oct) if isinstance(_oct, dict) else {}
                 self._ui_calc_t = _now_ui
                 self._ui_snap = _ui          # 整体赋值（GIL 下原子）
-        except Exception:
-            pass
         except Exception:
             pass
 
@@ -4208,47 +4230,67 @@ class AutoVJEngine(QObject):
             scores["slow32"] += (1.0 - k_short) * 0.9
         return scores
 
-    def request_tempo(self, request):
-        # Latest immutable request; GUI must never wait for the render lock.
-        self._tempo_request = request
+    def request_octave(self, cfg):
+        """GUI 线程设置倍频修正（开关 + BPM 常用范围）。
 
-    def _tempo_snapshot(self, snap):
-        clock = self._performance_tempo
-        was_active = clock.active
-        old_source = clock.source
-        request = self._tempo_request
-        origin, width = 0.0, 4.0
-        if (request.octave_enabled and old_source != "octave" and request.mode != "manual"
-                and clock.automatic_bpm(snap)):
-            origin, width = self._bar_off(snap), self._align_width(snap)
-        result, rephase = clock.update(snap, request, time.perf_counter(),
-                                      getattr(self, "_grid_last_out", 0.0) or 0.0,
-                                      origin, width)
-        if rephase:
-            origin = clock.origin
-            self._bar_off_user = origin
-            self._beat_sync_pinned = True
-            self._bar_off_sid = None
-            self.switch_pos = origin
-            self._next_due = None
-            for schedule in self._scr_switch.values():
-                schedule.update(pos=origin, due=None)
-            for lay in self.layers:
-                if not getattr(lay, "is_kv", False) and not getattr(lay, "is_cuesheet", False):
-                    lay.beat_last = origin
-        elif clock.source == "octave" and old_source != "octave":
-            self._bar_off_user = clock.origin
-            self._beat_sync_pinned = True
-        elif old_source == "octave" and not clock.active:
-            # Retain the alignment and scheduled cuts across the clock handoff.
-            if self._bar_off_user is None:
-                self._bar_off_user = clock.origin
-        elif was_active and not clock.active:
-            self._bar_off_user = None
-            self._beat_sync_pinned = False
-            self._next_due = None
-        return result
+        只更新两个不可变的小对象，**不碰渲染锁**；音频热路径下一 tick 自然读到新值。
+        """
+        low, high = bpm_range((cfg or {}).get("octave_low"), (cfg or {}).get("octave_high"))
+        enabled = bool((cfg or {}).get("octave_enabled", False))
+        self._octave_cfg = {"enabled": enabled, "low": low, "high": high}
+        if not enabled:
+            self._octave.reset()
+        self._octave_status = {"enabled": enabled, "state": "off" if not enabled else "waiting"}
 
+    def _octave_snapshot(self, snap):
+        """把识别到的原始 BPM 折算到常用范围（÷2 / ×2），并写回本 tick 的 `snap`。
+
+        ★ 为什么不做完整拍钟：本分支已移除敲拍/MIDI/手动混合，拍位仍然完全由
+          `beat_count` / 网格决定（`_beat_pos`），倍频只影响"BPM 这个数值"，
+          因此这里不需要像朋友原版那样重建 origin/相位。
+
+        折算判定（`OctaveCorrection`）：原速 / ÷2 / ×2 三选一；等价拍（差 ≤8%，如
+        70/140/280）即时续接；换倍要求 0.75s + 3 个样本，边缘留 2% 缓冲，否则保持
+        上一次生效的 BPM，避免现场来回跳。
+        """
+        cfg = getattr(self, "_octave_cfg", None) or {}
+        enabled = bool(cfg.get("enabled", False))
+        try:
+            raw = float(snap.get("bpm", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            raw = 0.0
+        silent = float(snap.get("silent_sec", 0.0) or 0.0)
+        # ★ 2026-11-29（用户）：倍频**只对曲库识别不到的曲目生效**。
+        #   曲库里的歌已有预分析好的 BPM/节拍网格，事后折算只会把准值改坏；
+        #   只有现场放了曲库里没有的歌、BPM 只能靠实时检测估出来时，才需要
+        #   ÷2 / ×2 兜底。识别到曲目（`recognized_song_id >= 0`）就原样透传。
+        try:
+            _sid = int(snap.get("recognized_song_id", -1) or -1)
+        except (TypeError, ValueError):
+            _sid = -1
+        if enabled and _sid >= 0:
+            self._octave.reset()
+            self._octave_status = {"enabled": True, "state": "library",
+                                   "song_id": _sid,
+                                   "low": cfg["low"], "high": cfg["high"]}
+            return snap
+        if not enabled or raw <= 0 or silent >= 2.0 or not snap.get("beat_active"):
+            # 静音 / 停歌 / 无鼓点：复位，别让下一次播放停在旧倍频上。
+            self._octave.reset()
+            self._octave_status = {"enabled": enabled, "state": "waiting" if enabled else "off"}
+            return snap
+        bpm = self._octave.update(raw, cfg["low"], cfg["high"], time.perf_counter())
+        factor, pending = self._octave.factor, self._octave.pending
+        out = dict(snap)
+        out["bpm_raw"] = raw
+        out["bpm"] = bpm
+        out["tempo_source"] = "octave" if factor != 1.0 else "auto"
+        out["tempo_octave"] = factor
+        self._octave_status = {"enabled": True, "state": "pending" if pending else "active",
+                               "raw_bpm": raw, "effective_bpm": float(bpm),
+                               "factor": factor,
+                               "low": cfg["low"], "high": cfg["high"]}
+        return out
     def _beat_pos(self, snap):
         """连续拍位（小数）：beat_count + 拍内相位。
         鼓点/BPM 检测不可用（bpm=0 或长时间无鼓点）时，按真实时间以 120BPM 推算拍位，
@@ -4262,12 +4304,6 @@ class AutoVJEngine(QObject):
           `_grid_coord_delta`（= 上一帧返回拍位 − 本帧原生坐标），叠加后返回拍位在切换处
           **连续、不跳拍**（旧实现只在【网格→音频】记 delta，【音频→网格】重入会跳 ~2 拍
           且随切换次数线性累积）。从未开过网格时 delta 恒为 0 → 原有逻辑逐值不变（零回归）。"""
-        if snap.get("tempo_active"):
-            if getattr(self, "_beat_sync_source", None) != ("tempo", None):
-                _publish_grid_hint(self, -1.0)
-            self._grid_last_out = snap["tempo_pos"]
-            self._beat_sync_source = ("tempo", None)
-            return snap["tempo_pos"]
         gs = self._grid_state(snap)
         in_grid = gs is not None
         previous_sid = getattr(self, "_grid_active_sid", None)
@@ -4300,8 +4336,7 @@ class AutoVJEngine(QObject):
         # 坐标续接：仅在**切换边沿**（网格↔音频）重算平移量，使返回拍位连续（不跳拍）。
         sync_handoff = (getattr(self, "_beat_sync_pinned", False)
                         and getattr(self, "_beat_sync_source", source) != source)
-        tempo_handoff = getattr(self, "_beat_sync_source", None) == ("tempo", None)
-        if in_grid != was_grid or sync_handoff or tempo_handoff:
+        if in_grid != was_grid or sync_handoff:
             prev_out = getattr(self, "_grid_last_out", None)
             if prev_out is not None:
                 self._grid_coord_delta = prev_out - raw
@@ -4373,17 +4408,13 @@ class AutoVJEngine(QObject):
         if at <= 0 or at == getattr(self, "_beat_sync_seen", 0.0):
             return
         self._beat_sync_seen = at
-        if snap.get("tempo_active") and snap.get("tempo_source") != "octave" and not manual:
-            return
         pos = self._beat_pos(snap)
-        gs = None if snap.get("tempo_active") else self._grid_state(snap)
+        gs = self._grid_state(snap)
         rate = (gs[4] / gs[1] if gs else float(snap["bpm"]) / 60
                 if snap.get("bpm", 0) > 0 and snap.get("beat_active") else 2.0)
         # Backdate to the audio block, including when standby rendering was slow.
         origin = pos - max(0.0, time.perf_counter() - at) * rate
         self._bar_off_user = origin
-        if snap.get("tempo_active"):
-            self._performance_tempo.origin = origin
         self._beat_sync_pinned = True
         self._bar_off_sid = gs[5] if manual and gs else None
         self.switch_pos = origin
@@ -4400,8 +4431,6 @@ class AutoVJEngine(QObject):
         """网格模式下「距下一个八拍头还有几拍 / 几秒」；非网格模式返回 None。
 
         秒的换算必须用 r：原曲 1 拍 = beat_len 秒，播放快 r 倍 ⇒ 1 拍 = beat_len/r 秒。"""
-        if snap.get("tempo_active"):
-            return None
         gs = self._grid_state(snap)
         if gs is None:
             return None
@@ -4435,8 +4464,6 @@ class AutoVJEngine(QObject):
         ⚠ 本方法**不加 `@_locked`**：只被 `_tick_locked`（已持 `_tick_lock`，RLock 可重入）
           调用，结果随 `ui_snapshot` 一起发布给 GUI；GUI 侧绝不直接调它（那会抢渲染锁）。
         """
-        if snap.get("tempo_active"):
-            return None
         try:
             gs = self._grid_state(snap)
         except Exception:                                        # noqa: BLE001
@@ -4763,8 +4790,7 @@ class AutoVJEngine(QObject):
 
     def _align_width(self, snap):
         """切换点对齐的栅格宽度（拍）：网格模式=8（八拍乐句头），否则=4（4/4 小节线，现状）。"""
-        if snap.get("tempo_active"):
-            return snap.get("tempo_align_width", 4.0) if snap.get("tempo_source") == "octave" else 4.0
+        # ★ 倍频修正只改 BPM 数值，不改拍位/栅格宽度（本分支没有拍钟接管）。
         return 8.0 if self._grid_state(snap) is not None else 4.0
 
     def _bar_off(self, snap):
@@ -7759,10 +7785,51 @@ class AutoVJEngine(QObject):
         所以无需预加载。保留空实现供可能的旧引用调用。"""
         return
 
+    # ---- 切素材错峰（见 `_tick_locked` 开头注释）-----------------------------
+    def _defer_switch(self, lay, idx, instant):
+        """把一个图层切换排到后续 tick（同一图层只保留最后一次请求）。"""
+        pend = getattr(self, "_deferred_sw", None)
+        if pend is None:
+            pend = self._deferred_sw = {}
+        try:
+            path = str(lay.clips[idx].path)
+        except Exception:                                  # noqa: BLE001
+            return
+        pend[id(lay)] = (lay, path, bool(instant))
+
+    def _drain_deferred_switches(self):
+        """每 tick 开头放行一个排队的图层切换（素材已不在池里就直接丢掉）。"""
+        pend = getattr(self, "_deferred_sw", None)
+        if not pend:
+            return
+        lay, path, instant = next(iter(pend.values()))
+        pend.pop(id(lay), None)
+        try:
+            clips = getattr(lay, "clips", None) or []
+            idx = -1
+            for i, c in enumerate(clips):
+                if str(getattr(c, "path", None)) == path:
+                    idx = i
+                    break
+            if idx < 0:
+                return
+            self._switch_layer_to(lay, idx, instant=instant)
+        except Exception:                                  # noqa: BLE001
+            pass
+
     @_locked
     def _switch_layer_to(self, lay, idx, instant=False):
         if idx < 0 or idx >= len(lay.clips):
             return False
+        # ★ 切素材错峰（见 `_tick_locked` 开头）：同一 tick 只真正切 1 层，
+        #   多余的本 tick 排队、下一 tick 起各切一个。排队时先不碰解码器，
+        #   避免"排队了却已经把容器打开"白花时间。
+        if getattr(self, "_sw_budget_on", False):
+            if int(getattr(self, "_sw_budget", 1)) > 0:
+                self._sw_budget = int(self._sw_budget) - 1
+            else:
+                self._defer_switch(lay, idx, instant)
+                return True
         _item = lay.clips[idx]
         player = self._get_player(lay, _item)
         if player is None:
@@ -9245,8 +9312,9 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": _msid, "screen": main, "canvas": self.canvas,
                              "layers": self._main_screen_layers(),
                              "main": True, "display": bool(_md >= 0),
+                             "capture": bool(getattr(self, "_single_out_full", False)
+                                             or _md < 0),
                              "display_monitor": _md if _md >= 0 else 0,
-                             "capture": bool(getattr(self, "_single_out_full", False)),
                              "alpha": bool(getattr(self, "_alpha_out", False))})
             _hidden = set(getattr(self, "_hidden_sids", None) or ())
             needed_sources = self._consumed_sources()
@@ -9273,6 +9341,7 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": sid, "screen": s, "canvas": cv,
                              "layers": self._out_layers_by_ids(ids),
                              "main": False, "display": bool(_sd >= 0),
+                             "capture": bool(_sd < 0),
                              "display_monitor": _sd if _sd >= 0 else 0,
                              "alpha": bool((getattr(self, "_screen_alpha", None)
                                             or {}).get(sid, False))})
@@ -9457,12 +9526,25 @@ class AutoVJEngine(QObject):
         try:
             _th = {}
             _route_full = {}
+            # ★ 2026-11-27：窗口模式(-1)的 Qt 输出窗也必须有整帧。
+            #   GPU 子进程只有在 ndi/capture 时才写 sink；以前这里只给
+            #   `_single_out_full` 轮询，多路窗口模式（display=-1）拿不到成品帧，
+            #   输出窗就是黑的。现在只要存在 Qt 显示路由就轮询 sink。
+            _need_full = bool(getattr(self, "_single_out_full", False)
+                              or (getattr(self, "_display_route_ids", None) or set()))
+            try:
+                _plan = getattr(self, "_out_cfg", None) or {}
+                _need_full = _need_full or any(
+                    int((_s or {}).get("display", -2)) < 0
+                    for _s in (_plan.get("screens") or []))
+            except Exception:                              # noqa: BLE001
+                pass
             for _c in list((getattr(self, "_render_clients", None) or {}).values()):
                 try:
                     _th.update(_c.poll_thumbs() or {})
                 except Exception:                      # noqa: BLE001
                     pass
-                if bool(getattr(self, "_single_out_full", False)):
+                if _need_full:
                     try:
                         _route_full.update(_c.poll_route_frames() or {})
                     except Exception:                  # noqa: BLE001
@@ -9471,6 +9553,8 @@ class AutoVJEngine(QObject):
                 self._route_thumbs = _th
                 self._route_thumb_rev = int(getattr(self, "_route_thumb_rev", 0)) + 1
             if _route_full:
+                self._render_route_frames = dict(_route_full)
+                self._display_frames = dict(_route_full)
                 _f = next(iter(_route_full.values()))
                 if _f is not None and not _f.isNull():
                     self._latest_output_frame = _f
@@ -9947,7 +10031,29 @@ class AutoVJEngine(QObject):
         ⚠ 不在这里创建/关闭发送端：配置切换可能发生在 GUI 线程，NDI/Spout 的
           close 最坏要等 1 秒；统一放到引擎线程的 `_rebuild_output_plan()` 里做，
           GUI 只负责保存配置和下发快照。
+
+        ★ 2026-11-29（用户：单屏模式只输出主屏，其它屏不要渲染也不要发 Spout）：
+          这里按「多屏输出」开关（`output.multi_enabled`）做**单点收敛**。
+          以前 GUI 的十几个 `set_output_config(cfg)` 调用点会在单屏模式下也把
+          “多屏配置字典”塞进来，引擎就照着建 2 路 Spout/NDI + 逐屏渲染
+          （独立屏常是全透明，纯浪费）。现在单屏模式一律按 legacy 单路走，
+          与「关闭多屏」里 `set_output_config(None)` 的行为一致。
         """
+        try:
+            _gated = output_model.gate_output_plan(self.cfg, cfg_snapshot)
+            if _gated is None and cfg_snapshot:
+                # 只在真的被拦下来时记一次，避免每个 tick 刷日志
+                if getattr(self, "_plan_gate_logged", False) is not True:
+                    self._plan_gate_logged = True
+                    try:
+                        _log("输出计划：多屏输出未开启，按单路主屏执行（忽略多屏配置）")
+                    except Exception:                          # noqa: BLE001
+                        pass
+            elif _gated is not None:
+                self._plan_gate_logged = False
+            cfg_snapshot = _gated
+        except Exception:                                      # noqa: BLE001
+            pass
         try:
             _was_plan = self._out_cfg is not None
             self._out_cfg = copy.deepcopy(cfg_snapshot) if cfg_snapshot else None

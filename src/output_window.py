@@ -440,6 +440,13 @@ class OutputWindow(QWidget):
         self.apply_window_size()
         g = self.geometry()
         self._win_geom = [g.x(), g.y(), g.width(), g.height()]
+        from PySide6.QtCore import QTimer as _QTimer
+        _QTimer.singleShot(0, self._sync_view_backend)
+        _QTimer.singleShot(0, self.update)
+        try:
+            self._view.update()
+        except Exception:                                      # noqa: BLE001
+            pass
 
     def reset_window_size(self):
         """手动重置窗口大小：退出全屏，按输出分辨率强制重置并显示"""

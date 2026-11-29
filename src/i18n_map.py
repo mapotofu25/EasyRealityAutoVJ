@@ -19,7 +19,7 @@
 # 长文案统一用 Q 前缀（引用时清晰），短词直接用
 ZH2EN = {
     '倍频修正': 'BPM ×½ / ×2',
-    '只对自动 BPM 尝试 ÷2 或 ×2；手动输入与敲拍优先。箭头可设置常用范围。': 'Try half or double automatic BPM. Manual entry and taps take priority. Use the arrow to set the preferred range.',
+    '只对自动识别的 BPM 尝试 ÷2 或 ×2；箭头可设置常用范围。': 'Try half or double of the detected BPM only. Use the arrow to set the preferred range.',
     '设置 BPM 范围…': 'Set BPM range…',
     'BPM 倍频修正范围': 'BPM octave correction range',
     '下限': 'Minimum',
@@ -31,6 +31,9 @@ ZH2EN = {
     '确认中': 'Confirming',
     '范围外': 'Outside range',
     '原始 BPM：{:.1f}；常用范围：{:g}–{:g} BPM': 'Raw BPM: {:.1f}; preferred range: {:g}–{:g} BPM',
+    '只对曲库识别不到的曲目生效；曲库曲目使用预分析 BPM。': 'Only applies to tracks not identified from the library; library tracks use their pre-analysed BPM.',
+    '曲库曲目 · 不折算': 'Library track · no correction',
+    '曲库已识别（ID {}）：使用曲库预分析的 BPM，倍频修正只对识别不到的曲目生效。': 'Identified from the library (ID {}): its pre-analysed BPM is used. Octave correction only applies to unidentified tracks.',
     '曲库：{} 首 · 已有节拍网格 {} 首': 'Library: {} tracks · {} with beat grids',
 
     "尚无码表。请在「码表」页导入 .ercue 包。": "No Cue packages. Import an .ercue package on the Cue page.",
@@ -75,7 +78,7 @@ ZH2EN = {
     '监听 3 秒，将静音阈值设为底噪以上 3 dB。': 'Listen for 3 seconds and set the silence threshold 3 dB above the noise floor.',
     '静音切入': 'Fade in on silence',
     '有声切出': 'Fade out on audio',
-    '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择常规切（16 拍）或快切（8 拍）。\n常规切 / 快切：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。': 'Auto: switch pools at energy sections, with up to 64 beats between switches within a section. Without sections, energy selects Normal (16 beats) or Fast (8 beats).\nNormal / Fast: fixed intervals; section boundaries still trigger a switch.\nManual: use Next Clip or Play Clip; KV and Cue playback are unaffected.',
+    '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择 16 拍或 8 拍。\n16 拍 / 8 拍：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。': 'Auto: switch pools at energy sections, with up to 64 beats between switches within a section. Without sections, energy picks 16 beats or 8 beats.\n16 beats / 8 beats: fixed intervals; section boundaries still trigger a switch.\nManual: use Next Clip or Play Clip; KV and Cue playback are unaffected.',
     '渲染帧率不超过素材帧率；开启时也会限制手动选择的 60 FPS。': 'Cap rendering at the clip frame rate, including when 60 FPS is selected manually.',
     '对输出画面整体调色': 'Apply color grading to the output',
     'LUT：整体调色，保留素材细节。\n双色调：将明暗映射为双色渐变。': 'LUT: grade colors while preserving detail.\nDuotone: map luminance to a two-color gradient.',
@@ -221,19 +224,19 @@ ZH2EN = {
     "自动（推荐）——让软件自己决定什么时候换素材：\n"
     "· 这首歌在曲库里标过「能量段落」⇒ 跟着段落边界切：进 drop 那一拍就换，\n"
     "  并提前换好符合该段动态（低/中/高）的素材池，不再等 8/16 拍排期；\n"
-    "· 没有段落表 ⇒ 按能量在「常规切（16 拍）/ 快切（8 拍）」之间自动选；\n"
+    "· 没有段落表 ⇒ 按能量在「16 拍 / 8 拍」之间自动选；\n"
     "· 一个段落再长，最多 64 拍也会换一次，不会长时间不动；\n"
     "· 段落边界只切一次（同一次边界不会连着切两个素材）。\n\n"
-    "常规切 / 快切 / 逐拍交替：固定用这一种节奏（有段落表时，段落边界仍会先切一次）。\n"
+    "16 拍 / 8 拍 / 逐拍交替：固定用这一种节奏（有段落表时，段落边界仍会先切一次）。\n"
     "手动（不自动切换）：永远不自动换素材，只在素材右键「手动切换素材」、"
     "「播放此素材」或按「下一素材」快捷键时换。Kv 待机层与码表不受影响。":
         "Auto (recommended) - the app decides when to switch://n"
         "- If the track has energy sections in the library, switches follow the section "
         "boundaries (the pool is swapped for the incoming section's level, no 8/16-beat wait);\n"
-        "- Without sections, it picks between Normal (16 beats) and Fast (8 beats) by energy;\n"
+        "- Without sections, it picks between 16 beats and 8 beats by energy;\n"
         "- However long a section is, one switch happens at least every 64 beats;\n"
         "- Each section boundary switches exactly once (never two clips in a row).\n\n"
-        "Normal / Fast / Per-beat: fixed rhythm (a section boundary still switches once first).\n"
+        "16 beats / 8 beats / Per-beat: fixed rhythm (a section boundary still switches once first).\n"
         "Manual: never switches automatically.",
     "锁定画面：只固定这一层的画面（不随脉冲缩放/漂移），与选素材无关":
         "Lock frame: freezes this layer's motion only (no pulse scaling / drift), "
@@ -475,8 +478,8 @@ ZH2EN = {
     # ==================== 切换节奏 ====================
     "素材切换节奏": "Clip Switch Tempo",
     "自动（推荐）": "Auto (recommended)",
-    "常规切": "Normal",
-    "快切": "Fast",
+    "16 拍": "16 Beats",
+    "8 拍": "8 Beats",
     "逐拍交替": "Beat Alternation",
     "灵敏度": "Sensitivity",
     "低": "Low",
@@ -1380,9 +1383,9 @@ ZH2EN = {
     "立刻切到本层的下一个素材（不影响其它图层与节奏）":
         "Switch this layer to its next clip right away — other layers and the "
         "global switch countdown are left alone",
-    "自动：按能量/瞬态自己挑「常规切 / 快切」\n常规切 / 快切 / 逐拍交替：固定用这一种节奏\n手动（不自动切换）：永远不自动换素材，只在素材右键「手动切换素材」、「播放此素材」或按「下一素材」快捷键时换。Kv 待机层与码表不受影响。":
-        "Auto: picks Normal / Fast by energy and transients\n"
-        "Normal / Fast / Beat: always use that one tempo\n"
+    "自动：按能量/瞬态自己挑「16 拍 / 8 拍」\n8 拍 / 16 拍 / 逐拍交替：固定用这一种节奏\n手动（不自动切换）：永远不自动换素材，只在素材右键「手动切换素材」、「播放此素材」或按「下一素材」快捷键时换。Kv 待机层与码表不受影响。":
+        "Auto: picks 16 beats / 8 beats by energy and transients\n"
+        "8 beats / 16 beats / Beat: always use that one tempo\n"
         "Manual (no auto switching): never switches on its own — only via the clip "
         "menu (Switch Clip Manually / Play This Clip) or the Next Clip hotkey. "
         "The Kv standby layer and cue sheets are unaffected.",

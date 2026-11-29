@@ -396,6 +396,41 @@ def consumed_sources(cfg, shown=(), preview="", thumbnails=False):
     return needed
 
 
+def multi_output_active(data):
+    """UI 的「多屏输出」开关（`output.multi_enabled`）。
+
+    ★ 2026-11-29（用户：单屏模式下 OBS 还能看到第二路 Spout、第二块屏还在渲染）：
+      下发给引擎的“输出计划”是**活动配置字典**，里面只有 mode/screens，
+      **不含** multi_enabled（那是 output 级别的开关）。于是只要活动配置存的是
+      多屏配置（mode=multi + 两块屏），即使界面在「普通演出台 / 单屏模式」，
+      引擎也照样按计划建多路 Spout/NDI 发送端并逐屏渲染 —— 多出来的屏往往
+      全透明，纯白烧 GPU/CPU，OBS 源列表里还会多出一个空源。
+      单屏模式的语义是：**只输出主屏内容，其它屏不渲染也不发送**。
+    """
+    data = getattr(data, "data", data)          # 兼容 Config 对象
+    if not isinstance(data, dict):
+        return False
+    out = data.get("output") or {}
+    try:
+        return bool(out.get("multi_enabled", False))
+    except Exception:                                          # noqa: BLE001
+        return False
+
+
+def gate_output_plan(data, plan):
+    """按「多屏输出」开关收敛输出计划。
+
+    多屏输出关着时返回 `None` ⇒ 引擎走 legacy 单路逻辑（只主屏，按
+    `output.width/height/spout_enabled/ndi_enabled` 出画），与 v1.3 的单屏行为一致；
+    开着时原样返回。切换开关时 GUI 会重新下发计划，所以这里不需要缓存。
+    """
+    if not plan:
+        return plan
+    if multi_output_active(data):
+        return plan
+    return None
+
+
 def main_screen(cfg):
     for s in (cfg or {}).get("screens") or []:
         if s.get("type") == "main":

@@ -498,63 +498,63 @@ def check_emergency_import_button(w):
         w.lbl_status.setText(old_status)
 
 
-def check_tap_tempo(window):
-    from i18n import lang, set_lang, Tf
-    from tap_tempo import PerformanceTempo
+def check_octave(window):
+    """倍频修正控件：开关、状态标签（中英）、范围对话框校验、工具条截图。"""
+    from i18n import lang, set_lang
 
-    controls = window.tempo_controls
+    controls = window.octave_controls
     previous_lang = lang()
-    previous_mode, previous_bpm = controls.mode.currentIndex(), controls.bpm.value()
-    previous_octave = controls.octave_button.isChecked()
-    original_engine = window.engine
-    original_request = original_engine._tempo_request
-    audio_snapshot, engine_snapshot = window.audio.state.snapshot, original_engine.ui_snapshot
+    engine = window.engine
+    original_snapshot = engine.ui_snapshot
+    previous_enabled = controls.button.isChecked()
+    previous_low = controls.settings.get("octave_low", 100.0)
+    previous_high = controls.settings.get("octave_high", 180.0)
     try:
+        if not controls.button.isChecked():
+            controls.button.setChecked(True)
         for language in ("zh", "en"):
             set_lang(language)
             window.retranslate_ui()
-            controls.mode.setCurrentIndex(0)
-            controls.octave_button.setChecked(True)
-            clock = PerformanceTempo()
-            clock.update(dict(audio_snapshot(), bpm=280, beat_active=True, silent_sec=0),
-                         original_engine._tempo_request, 100)
-            tempo_ui = dict(engine_snapshot(), tempo=clock.status())
-            original_engine.ui_snapshot = lambda: tempo_ui
-            window._update_status()
+            cases = (
+                ({"enabled": True, "state": "waiting"}, "等待 BPM", "Waiting for BPM"),
+                ({"enabled": True, "state": "active", "raw_bpm": 280.0,
+                  "effective_bpm": 140.0, "factor": 0.5}, "÷2 → 140.0", "÷2 → 140.0"),
+                ({"enabled": True, "state": "pending", "raw_bpm": 280.0,
+                  "effective_bpm": 140.0, "factor": 0.5}, "确认中", "Confirming"),
+            )
+            for state, zh_expect, en_expect in cases:
+                snap = dict(original_snapshot() or {})
+                snap["octave"] = state
+                engine.ui_snapshot = lambda: snap
+                window._update_status()
+                QApplication.processEvents()
+                expect = zh_expect if language == "zh" else en_expect
+                ck("倍频状态显示「%s」(%s)" % (expect, language),
+                   controls.label.isVisible() and expect in controls.label.text(),
+                   controls.label.text())
+            ck("保存倍频修正工具条 (%s)" % language,
+               window._top_bar_frame.grab().save(
+                   os.path.join(_workspace, "octave-topbar-%s.png" % language)))
+            controls.show_range()
             QApplication.processEvents()
-            ck("倍频修正同步状态栏和预览 %s" % language,
-               "140.0" in window.lbl_bpm.text() and "140.0" in window.preview_panel.hud.text()
-               and controls.octave_label.text() == "÷2 → 140.0")
-            ck("倍频状态完整可见 %s" % language,
-               controls.octave_label.width() >= controls.octave_label.sizeHint().width())
-            ck("保存倍频修正工具条 %s" % language,
-               window._top_bar_frame.grab().save(os.path.join(_workspace, "octave-topbar-%s.png" % language)))
-            controls.octave_button.setChecked(False)
-            controls.estimator.reset()
-            for i in range(4):
-                controls.tap(100+i*60/220)
-            request = original_engine._tempo_request
-            ck("主窗敲拍接入拍钟 %s" % language,
-               request.mode == "hybrid" and abs(request.tap.bpm-220) < .01
-               and controls.button.text() == Tf("敲拍 {}", 4))
-            clock = PerformanceTempo()
-            clock.update(audio_snapshot(), request, request.tap.at)
-            tempo_ui = dict(engine_snapshot(), tempo=clock.status())
-            original_engine.ui_snapshot = lambda: tempo_ui
-            window._update_status()
-            ck("手动速度显示于状态栏和预览 %s" % language,
-               "220.0" in window.lbl_bpm.text() and "220.0" in window.preview_panel.hud.text())
-            ck("保存完整敲拍工具条 %s" % language,
-               window._top_bar_frame.grab().save(os.path.join(_workspace, "tap-topbar-%s.png" % language)))
+            ck("倍频范围对话框可打开 (%s)" % language,
+               controls.range_dialog is not None and controls.range_dialog.isVisible())
+            controls.range_low.setValue(200.0)
+            controls.range_high.setValue(100.0)
+            controls._apply_range()
+            ck("倍频范围校验：下限必须小于上限 (%s)" % language,
+               controls.range_error.text() != "" and controls.range_dialog is not None)
+            controls.range_low.setValue(previous_low)
+            controls.range_high.setValue(previous_high)
+            controls._apply_range()
+            QApplication.processEvents()
+            ck("倍频范围对话框确认后关闭 (%s)" % language,
+               controls.range_dialog is None)
     finally:
-        original_engine.ui_snapshot = engine_snapshot
-        controls.mode.setCurrentIndex(previous_mode)
-        controls.octave_button.setChecked(previous_octave)
-        controls.bpm.blockSignals(True)
-        controls.bpm.setValue(previous_bpm)
-        controls.bpm.blockSignals(False)
-        controls.estimator.reset()
-        original_engine.request_tempo(original_request)
+        engine.ui_snapshot = original_snapshot
+        controls.settings["octave_low"] = previous_low
+        controls.settings["octave_high"] = previous_high
+        controls.button.setChecked(previous_enabled)
         set_lang(previous_lang)
         window.retranslate_ui()
 
@@ -606,7 +606,28 @@ def main():
     check_emergency_import_button(w)
     check_live_section_status(w)
     check_bpm_and_switch_status(w)
-    check_tap_tempo(w)
+    check_octave(w)
+
+    items = [w.settings.mode_combo.itemText(i) for i in range(w.settings.mode_combo.count())]
+    ck("切换节奏下拉含 32/64 拍（6 档）",
+       items == ["自动", "8 拍", "16 拍", "32 拍", "64 拍", "手动"], items)
+    for idx, exp_auto, exp_manual in (
+        (0, True, "auto"),
+        (1, False, "fast"),
+        (2, False, "normal"),
+        (3, False, "slow32"),
+        (4, False, "slow64"),
+        (5, False, "manual"),
+    ):
+        w.settings.mode_combo.setCurrentIndex(idx)
+        w._load_settings_to_ui()
+        w._reload_screen_params_ui()
+        ck("切换节奏 %s 写回与回填一致" % exp_manual,
+           w.cfg["mode"]["auto"] == exp_auto
+           and w.cfg["mode"]["manual"] == exp_manual
+           and w.settings.mode_combo.currentIndex() == idx,
+           (w.cfg["mode"], w.settings.mode_combo.currentIndex()))
+    w.settings.mode_combo.setCurrentIndex(0)
 
     from PySide6.QtWidgets import QScrollArea
     from PySide6.QtCore import Qt

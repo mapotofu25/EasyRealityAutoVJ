@@ -52,7 +52,6 @@ DEFAULT_HOTKEYS = {
     # 需要改回只在本窗口生效，可在「快捷键设置」里把「范围」改成仅窗口。
     "next_scene": {"key": "Ctrl+Right", "global": True, "enabled": True},
     "sync_beat": {"key": "Ctrl+Shift+Space", "global": False, "enabled": True},
-    "tap_bpm": {"key": "Space", "global": False, "enabled": True},
     # 注：「上一素材（Left）」已移除——它的实现与「下一素材」完全相同（都是随机切下一个），
     # 属于死键，留着只会让人以为能往回切。旧配置里的 prev_scene 项会被自动忽略。
     "toggle_order_mode": {"key": "Ctrl+R", "global": False, "enabled": True},
@@ -148,9 +147,10 @@ DEFAULTS = {
         #   老配置里残留的 `safe_decode` 键会被忽略，不需要迁移。
     },
     "audio": {
-        "tempo": {"mode": "auto", "manual_bpm": 120.0,
-                  "octave_enabled": False, "octave_low": 100.0, "octave_high": 180.0,
-                  "midi_enabled": False, "midi_device": None, "midi_binding": None},
+        # ★ 本分支已移除敲拍/MIDI/手动混合 BPM 的整套子系统，只保留
+        #   "BPM 倍频修正"（朋友提交）——引擎按此范围把识别到的原始 BPM
+        #   自动折算到常用区间。旧配置里残留的 mode/manual_bpm/midi_* 会被忽略。
+        "tempo": {"octave_enabled": False, "octave_low": 100.0, "octave_high": 180.0},
         "source_type": "system",      # system / mic / linein
         "device_name": "",            # 与 source_type 配对的设备名（仅当前音源类型）
         # 按音源类型分别记住上次用的设备：{"system": "...", "mic": "..."}
