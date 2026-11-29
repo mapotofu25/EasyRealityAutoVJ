@@ -59,7 +59,7 @@ from preview_hover import PreviewHoverCard, clear_previews
 import proxy_plan
 import proxy_convert
 from engine import (AutoVJEngine, Layer, MODE_LABELS, BLEND_MODES, BLEND_LABELS,
-                    SWITCH_MANUAL)
+                    SWITCH_MANUAL, SWITCH_MODES)
 from output_window import OutputWindow
 from hotkeys import HotkeyManager
 from tempo_controls import TempoControls
@@ -3514,6 +3514,7 @@ class MainWindow(QMainWindow):
 
     def _schedule_library_refresh(self):
         return self._media_wf._schedule_library_refresh()
+
 
     def _exists_cached(self, path):
         return self._media_wf._exists_cached(path)
