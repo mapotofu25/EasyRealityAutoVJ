@@ -108,6 +108,7 @@ cmd = [
     #   出处：panels._open_music_detail（music_detail）/ music_detail._lazy_waveform（waveform）
     #        / music_detail._build（waveform_mark）/ engine._grid_segment_of（beatgrid）
     "--hidden-import", "music_detail",
+    "--hidden-import", "song_detail_base",
     "--hidden-import", "waveform",
     "--hidden-import", "waveform_mark",
     # ★ 2026-10-27 详情页试听：`music_detail._ensure_player` 里惰性 import，
@@ -152,6 +153,10 @@ cmd = [
     "--exclude-module", "numba",
     "--exclude-module", "llvmlite",
     "--exclude-module", "sklearn",
+    # Test tools may be installed in the build venv; never ship them at runtime.
+    "--exclude-module", "pytest",
+    "--exclude-module", "_pytest",
+    "--exclude-module", "pytestqt",
     "--collect-all", "cyndilib",
     # GPU 解码（实验）：glfw 用来建离屏 GL 上下文（自带 glfw3.dll）；
     # _dxvlz.dll 是自研的 DXV3 LZ 解包（zig 编译，187KB），必须随包。

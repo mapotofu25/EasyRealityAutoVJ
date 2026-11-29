@@ -14,7 +14,7 @@ import os
 from tags_def import (DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH, DYNAMIC_FLICKER,
                       COVERAGE_FULL, COVERAGE_PART)
 from PySide6.QtCore import (Qt, QSize, Signal, QMimeData, QTimer, QPoint, QRectF,
-                            QThread, QPointF, QEvent)
+                            QThread, QPointF, QEvent, QPersistentModelIndex)
 from PySide6.QtGui import (QColor, QPixmap, QImage, QDrag, QAction, QPainter, QPen,
                            QIcon, QFont, QPolygonF)
 from PySide6.QtWidgets import (
@@ -29,7 +29,9 @@ from PySide6.QtWidgets import (
 
 from engine import BLEND_MODES, BLEND_LABELS, MODE_LABELS
 from media_manager import MediaGrid, MediaItem, ThumbBackfillWorker, pixmap_file
+from library_grid import LibraryItemDelegate
 from i18n import T, Tf, retranslate as i18n_retranslate
+from arrow_combo import ArrowComboBox
 import theme
 
 CLIP_MIME = "application/x-autovj-media"
@@ -274,7 +276,7 @@ class NewLayerDialog(I18nDialog):
         rv = QVBoxLayout(self._role_box)
         rv.setContentsMargins(0, 0, 0, 0)
         rv.setSpacing(8)
-        rv.addWidget(QLabel("图层角色（自动匹配按此挑素材）"))
+        rv.addWidget(QLabel('图层角色'))
         self.rb_fg = QRadioButton("前景（特效/覆盖在上层）")
         self.rb_bg = QRadioButton("背景（铺满画面打底）")
         self.rb_bg.setChecked(True)
@@ -658,31 +660,32 @@ class MusicLibraryPanel(QWidget):
         lay.setSpacing(10)
 
         # ---------------- 左栏：排序 / 筛选 ----------------
-        left_w = QWidget()
-        left_w.setFixedWidth(216)
+        left_w = QFrame()
+        left_w.setProperty("stageCard", True)
+        left_w.setFixedWidth(226)
         lv = QVBoxLayout(left_w)
-        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setContentsMargins(10, 10, 10, 10)
         lv.setSpacing(6)
         t = QLabel(T("排序 / 筛选"))
         t.setStyleSheet("font-weight:bold;color:" + theme.V("text") + ";")
         lv.addWidget(t)
 
         lv.addWidget(QLabel(T("排序")))
-        self.cb_sort = QComboBox()
+        self.cb_sort = ArrowComboBox()
         for label, _key in self.SORTS:
             self.cb_sort.addItem(label)
         self.cb_sort.currentIndexChanged.connect(lambda _i: self.refresh())
         lv.addWidget(self.cb_sort)
 
-        lv.addWidget(QLabel(T("BPM（按节拍网格）")))
-        self.cb_bpm = QComboBox()
+        lv.addWidget(QLabel(T('BPM')))
+        self.cb_bpm = ArrowComboBox()
         for label, _v in self.BPM_FILTERS:
             self.cb_bpm.addItem(label)
         self.cb_bpm.currentIndexChanged.connect(lambda _i: self.refresh())
         lv.addWidget(self.cb_bpm)
 
         lv.addWidget(QLabel(T("时长")))
-        self.cb_dur = QComboBox()
+        self.cb_dur = ArrowComboBox()
         for label, _v in self.DUR_FILTERS:
             self.cb_dur.addItem(label)
         self.cb_dur.currentIndexChanged.connect(lambda _i: self.refresh())
@@ -692,13 +695,13 @@ class MusicLibraryPanel(QWidget):
         #   选项在每次 refresh 前重建（用户可能刚导入新包）⇒ 程序化重填必须
         #   blockSignals（否则 setCurrentIndex 会触发 cascade refresh）。
         lv.addWidget(QLabel(T("来源")))
-        self.cb_src = QComboBox()
+        self.cb_src = ArrowComboBox()
         self.cb_src.addItem(T("全部"))
         self.cb_src.currentIndexChanged.connect(lambda _i: self.refresh())
         lv.addWidget(self.cb_src)
 
         self.chk_missing = QCheckBox(T("只看文件缺失"))
-        self.chk_missing.setToolTip(T("换盘 / 改名之后找不到文件的曲目（修复清单）"))
+        self.chk_missing.setToolTip(T('仅显示文件缺失的曲目'))
         self.chk_missing.toggled.connect(lambda _s: self.refresh())
         lv.addWidget(self.chk_missing)
 
@@ -718,8 +721,7 @@ class MusicLibraryPanel(QWidget):
         row_sel.addWidget(b_none)
         lv.addLayout(row_sel)
 
-        hint = QLabel(T("BPM / 时长来自曲库扫描时建的节拍网格；「无节拍网格」的曲目"
-                        "八拍乐句对齐用不了，是需要处理的清单。"))
+        hint = QLabel(T('无节拍网格的曲目无法对齐八拍乐句，请扫描分析。'))
         hint.setWordWrap(True)
         hint.setStyleSheet("color:" + theme.V("muted") + ";font-size:11px;")
         lv.addWidget(hint)
@@ -736,10 +738,7 @@ class MusicLibraryPanel(QWidget):
         self.lbl_cue_legend.setWordWrap(True)
         self.lbl_cue_legend.setStyleSheet("font-size:11px;")
         self.lbl_cue_legend.setToolTip(T(
-            "码表曲目的颜色只表示「是否正在参与演出」：\n"
-            "· 青绿 = 该表已装载（绑定到图层），演出中会跟着它切素材 / 换位置\n"
-            "· 灰　 = 该表只在曲库里参考，当前没装载，不影响演出\n"
-            "「来源」列会写明表名，并标「演出中」或「未装载」。"))
+            '青绿：已装载到图层；灰色：未装载。表名与装载状态见「来源」列。'))
         lv.addWidget(self.lbl_cue_legend)
         lv.addStretch(1)
         self.lbl_filter = QLabel("")
@@ -755,7 +754,7 @@ class MusicLibraryPanel(QWidget):
         b_dir = QPushButton(T("导入音乐文件夹"))
         b_file = QPushButton(T("导入音乐文件"))
         self.btn_scan = QPushButton(T("扫描分析"))
-        self.btn_scan.setToolTip(T("逐首建指纹 + 算节拍网格 + 能量段落（后台、增量）"))
+        self.btn_scan.setToolTip(T('后台扫描指纹、BPM、节拍网格和能量段落，跳过已有结果。'))
         b_rescan = QPushButton(T("全量重扫"))
         b_rescan.setToolTip(T("忽略已有结果，重新分析全部"))
         b_clear = QPushButton(T("清除分析数据"))
@@ -765,7 +764,7 @@ class MusicLibraryPanel(QWidget):
         #   包 = 封面 + 指纹 + 离线节拍网格（**不含音频**）。
         #   导入后：DJ 放歌时本机能认出是哪首，自动套用八拍网格。
         b_imp = QPushButton(T("导入曲库分析包"))
-        b_imp.setToolTip(T("导入 erlib 导出的 .eravjlib（DJ 机扫好的封面/指纹/节拍网格）"))
+        b_imp.setToolTip(T('导入 .eravjlib 曲库分析包'))
         # ★ 2026-11-16（用户要求）：导入曲库分析包右边加「删除已勾选」。
         #   支持本机曲目 + 导入库曲目；码表派生行没有实体，提示去「码表」页处理。
         self.btn_del_checked = QPushButton(T("删除已勾选"))
@@ -2053,9 +2052,8 @@ class MusicLibraryPanel(QWidget):
         ret = QMessageBox.question(
             self, T("清理重复导入曲目"),
             Tf("要清理这 {} 首导入副本吗？\n\n{}\n\n"
-               "这些歌本机已有同名同长的文件，删掉导入副本即可让识别只认本机那份。\n"
-               "删的是**导入库里的副本，不会动你的音乐文件**。\n\n"
-               "会先备份 imported_meta.db；指纹按 song_id 精确删除（不备份指纹库）。",
+               "这些歌本机已有同名同长的文件，移除导入副本后将只保留本机记录。\n"
+               "仅从软件的导入记录中移除，不会删除你的音乐文件（操作前会自动备份导入记录）。",
                len(items), names),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
@@ -2086,7 +2084,7 @@ class MusicLibraryPanel(QWidget):
         try:
             from config import app_base_dir
             import imported_lib as _IL
-            st = _IL.purge_sids(app_base_dir(), sids, protect_sids=protect)
+            st = _IL.purge_sids(app_base_dir(), sids, protect_sids=protect, state=self.main.cfg.data)
         except Exception as e:                                   # noqa: BLE001
             print("[曲库] 清理重复导入曲目失败：%s" % e)
             QMessageBox.warning(self, T("清理重复导入曲目"),
@@ -2111,14 +2109,10 @@ class MusicLibraryPanel(QWidget):
         _pt = st.get("protected") or []
         QMessageBox.information(
             self, T("清理重复导入曲目"),
-            Tf("已清理 {} 首导入副本：\n"
-               "· 删除指纹 {} 条（只按 song_id）\n"
-               "· 删除封面 {} 张\n"
-               "· 元数据已备份：{}\n\n"
-               "本机的音乐文件没有动；下次导入同一个包还会重新出现（到时选「跳过这些」即可）。",
+            Tf('已清理 {} 首导入副本：指纹 {} 条，封面 {} 张。\n元数据备份：{}\n音乐文件已保留；重新导入时可选择「跳过这些」。',
                st.get("songs", 0), st.get("fingerprints", 0), st.get("covers", 0),
                os.path.basename(st.get("backup") or "") or "—")
-            + (("\n\n⚠ 这几首的 sid 与本机相同，指纹**保留**（那是本机那首歌的）：\n"
+            + (("\n\n⚠ 以下曲目与本机记录相同，对应指纹已保留：\n"
                 + ", ".join(str(x) for x in _pt)) if _pt else ""))
         return int(st.get("songs") or 0)
 
@@ -2699,7 +2693,7 @@ class MusicLibraryPanel(QWidget):
                 if sids:
                     from config import app_base_dir
                     import imported_lib as _IL
-                    _IL.remove_songs(app_base_dir(), sids)
+                    _IL.remove_songs(app_base_dir(), sids, state=self.main.cfg.data)
         except Exception as e:                                   # noqa: BLE001
             print("[曲库] 删除已勾选失败：%s" % e)
             QMessageBox.warning(self, T("删除已勾选"),
@@ -2755,7 +2749,7 @@ class MusicLibraryPanel(QWidget):
         try:
             from config import app_base_dir
             import imported_lib as _IL
-            _IL.remove_songs(app_base_dir(), sids)
+            _IL.remove_songs(app_base_dir(), sids, state=self.main.cfg.data)
         except Exception as e:                                   # noqa: BLE001
             # ⚠ 2026-10-10（审计 P2）：同 _remove_local —— 失败要提示且**不 refresh**
             #   （旧实现失败也照样 refresh，让"没删掉"看起来像"删掉了"）。
@@ -2819,6 +2813,7 @@ class LibraryGrid(MediaGrid):
     def __init__(self, main, parent=None):
         super().__init__(parent)
         self.main = main
+        self.setItemDelegate(LibraryItemDelegate(self))
         # ★ 2026-11-08：拖拽状态必须先初始化。以前只在 mousePressEvent 里创建，
         #   某些鼠标进入/重排后直接收到 mouseMoveEvent（没有 press）⇒
         #   `AttributeError: 'LibraryGrid' object has no attribute '_press_item'`。
@@ -2981,8 +2976,9 @@ class LibraryGrid(MediaGrid):
         scan_one = menu.addAction("重扫此素材的动态/铺满度")
         scan_one.setEnabled(bool(sel))
         rescan_all = menu.addAction("全量重扫素材")
-        a_prev = menu.addAction("重建预览")
-        a_prev.setToolTip("清空预览缓存并重新生成所有视频的悬浮胶片预览")
+        a_prev = menu.addAction("实时预览")
+        a_prev.setEnabled(bool(sel))
+        a_prev.setToolTip(T("静音播放所选素材，移开鼠标后停止"))
         rescan_all.setToolTip(T("含已扫过的一起重扫（动态三档 / 频闪 / 铺满度 + 角色）"))
 
         menu.addSeparator()          # 分组：危险操作（红点标记）
@@ -3027,7 +3023,7 @@ class LibraryGrid(MediaGrid):
         elif act == rescan_all:
             self.main.scan_tags(force=True)
         elif act == a_prev:
-            self.main._rebuild_previews()
+            self.main._rebuild_previews(sel[0], self.mapToGlobal(pos))
         elif act == setdir:
             self.main.set_library_dir()
         elif act == rm_lib:
@@ -3167,6 +3163,32 @@ class ClipRow(QListWidget):
     def _apply_theme(self):
         self.setStyleSheet(
             f"#clipRow{{background:{theme.V('row')};border:1px solid {theme.V('border')};}}")
+
+    def follow_playing_item(self, item, path):
+        if path == getattr(self, "_followed_playing_path", None):
+            return
+        self._followed_playing_path = path
+        index = QPersistentModelIndex(self.indexFromItem(item))
+
+        def reveal(remaining=8):
+            if not index.isValid() or self._followed_playing_path != path:
+                return
+            if not self.isVisible():
+                self._followed_playing_path = None
+                return
+            self.scrollTo(index, QAbstractItemView.EnsureVisible)
+            rect = self.visualRect(index)
+            viewport = self.viewport().rect()
+            # Batched layout may not have reached this item yet. Retry briefly
+            # without forcing a synchronous layout of the whole pool.
+            if (rect.isEmpty() or rect.left() < viewport.left() - 2
+                    or rect.right() > viewport.right() + 2):
+                if remaining:
+                    QTimer.singleShot(16, self, lambda: reveal(remaining - 1))
+                else:
+                    self._followed_playing_path = None  # Next refresh can retry.
+
+        QTimer.singleShot(0, self, reveal)
 
     def set_cell_height(self, h):
         """改行高（同时改格子/图标尺寸）。⚠ 只改控件尺寸；格子里的 item 要重填
@@ -3665,6 +3687,8 @@ class LayerStackPanel(QWidget):
 
     def __init__(self, main, layer_ids=None):
         super().__init__()
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty("stageCard", True)
         self.main = main
         self.rows = []            # [(header_frame, ClipRow)]，**已按 `layer_ids` 过滤**
         self._row_sig = {}        # idx -> 素材路径元组；自动切换时路径没变就不重建行
@@ -3682,11 +3706,12 @@ class LayerStackPanel(QWidget):
         self.screen_id = None
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(4)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(5)
 
         bar = QHBoxLayout()
-        self.title = QLabel("图层（越靠上显示越靠上）")
+        self.title = QLabel('图层')
+        self.title.setToolTip("上层覆盖下层。")
         self.title.setStyleSheet("color:" + theme.V("muted") + ";font-weight:bold;")
         bar.addWidget(self.title)
         bar.addStretch(1)
@@ -3743,6 +3768,7 @@ class LayerStackPanel(QWidget):
         theme.register(self, self.apply_theme)   # 主题切换：重设各图层头样式
 
         self.scroll = QScrollArea()
+        self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.content = QWidget()
@@ -4775,7 +4801,7 @@ class LayerStackPanel(QWidget):
             blend.setCurrentIndex(BLEND_MODES.index(getattr(lay, "blend", "normal")))
         except ValueError:
             blend.setCurrentIndex(0)
-        blend.setToolTip("混合模式：决定这一层怎么和下面的层叠在一起。正常=直接盖住；相加=提亮；相减=抠掉黑底；正片叠底=压暗，适合光效/花纹")
+        blend.setToolTip('设置本层与下层的混合方式。')
         _row2.addWidget(blend, 0, Qt.AlignVCenter)
 
         # 自动图层专属：角色按钮（前景/背景，点击切换，自动匹配按此挑素材）
@@ -4784,7 +4810,7 @@ class LayerStackPanel(QWidget):
             btn_role = QPushButton(T("前景") if lay.role == "fg" else T("背景"))
             btn_role.setFixedSize(46, 22)   # 与其他按钮同高对齐
             btn_role.setObjectName("btnRole")
-            btn_role.setToolTip("图层角色（自动匹配按此挑素材）：点击在前景/背景间切换")
+            btn_role.setToolTip('点击切换前景 / 背景，影响自动选片。')
             btn_role.setStyleSheet(self._role_style(lay.role))
             btn_role.clicked.connect(lambda _c=False: self.main.toggle_layer_role(int(f._layer_idx)))
             _row1.addWidget(btn_role)
@@ -5210,6 +5236,7 @@ class LayerStackPanel(QWidget):
             return                         # 本栈不显示这个图层（过滤掉了）
         grid = self.rows[pos][1]
         grid.clear()
+        grid._followed_playing_path = None
         h = self.cell_h
         # ★ 格子宽度跟着行高走（见 `ClipRow.set_cell_height`）——这里必须用**这一行**
         #   的 `cell_w`，否则 item 还是 104 宽、图标被缩到 56，右边照样空一大截。
@@ -5395,6 +5422,13 @@ class LayerStackPanel(QWidget):
             #   把它重置成 -1（只在换池/硬切时置 -1）⇒ 无条件带上它就会
             #   **永远有两个金框**（用户 2026-10-01 反馈「不在逐拍为什么有两个框」）。
             idxs = [getattr(lay, "cur", -1)]
+            follow_path = ""
+            if not getattr(lay, "is_cuesheet", False):
+                current = idxs[0]
+                if isinstance(current, int) and 0 <= current < len(lay.clips):
+                    follow_path = _key(lay.clips[current].path)
+                else:
+                    follow_path = _key(getattr(getattr(lay, "player", None), "path", ""))
             if getattr(lay, "trans_active", False):
                 idxs.append(getattr(lay, "prev_idx", -1))
             for idx in idxs:
@@ -5410,10 +5444,13 @@ class LayerStackPanel(QWidget):
                     p = getattr(getattr(lay, attr, None), "path", "")
                     if p:
                         playing.add(_key(p))
+            follow_item = None
             for k in range(grid.count()):
                 it = grid.item(k)
                 m = it.data(Qt.UserRole)
                 pth = getattr(m, "path", None) or (m if isinstance(m, str) else "")
+                if follow_path and _key(pth) == follow_path:
+                    follow_item = it
                 _is_play = bool(_key(pth) and _key(pth) in playing)
                 # ★ 2026-11-11：只在状态变化时改 item。旧实现每秒对每个格子
                 #   setBackground/setForeground/setFont/setData 一遍，7 屏 × 11 行 ×
@@ -5432,6 +5469,11 @@ class LayerStackPanel(QWidget):
                 if f.bold() != _is_play:
                     f.setBold(_is_play)
                     it.setFont(f)
+            # Follow actual switches, not timer refreshes, so manual browsing stays usable.
+            if follow_item is not None and grid.isVisible():
+                grid.follow_playing_item(follow_item, follow_path)
+            elif not follow_path:
+                grid._followed_playing_path = None
 
 
 class CollapsibleSection(QWidget):
@@ -5439,6 +5481,7 @@ class CollapsibleSection(QWidget):
 
     def __init__(self, title, expanded=True, parent=None, count=None):
         super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
@@ -5446,7 +5489,8 @@ class CollapsibleSection(QWidget):
         self.btn.setCheckable(True)
         self.btn.setChecked(bool(expanded))
         self.btn.setObjectName("secHead")
-        # 标题带 ▼/▶ 展开符号，属动态文本：标记后由 retranslate() 统一重建，
+        self.btn.setIconSize(QSize(12, 12))
+        # 标题属动态文本：标记后由 retranslate() 统一重建，箭头使用独立图标，
         # 避免被 i18n 当成静态文案记录（否则切换语言后标题会串味）
         self.btn.setProperty("_i18nDynamic", True)
         self.btn.clicked.connect(self._toggle)
@@ -5462,27 +5506,37 @@ class CollapsibleSection(QWidget):
 
     def _sync_theme(self):
         self.btn.setStyleSheet(
-            "#secHead{text-align:left;font-weight:bold;padding:6px 8px;"
+            "#secHead{text-align:left;font-weight:bold;padding:6px 10px;"
             "background:" + theme.V("head") + ";color:" + theme.V("text") +
-            ";border:1px solid " + theme.V("border") + ";border-radius:3px;}"
-            "#secHead:hover{background:" + theme.V("btn_hov") + ";}")
+            ";border:1px solid " + theme.V("border") + ";border-radius:6px;}"
+            "#secHead:hover{background:" + theme.V("btn_hov") + ";border-color:" + theme.V("muted") + ";}")
+        if hasattr(self, "_title"):
+            self._sync_text()
 
     def set_content(self, widget_or_layout):
         if isinstance(widget_or_layout, QWidget):
             l = QVBoxLayout(self.body)
-            l.setContentsMargins(2, 4, 2, 6)
+            l.setContentsMargins(0, 4, 0, 6)
             l.addWidget(widget_or_layout)
         else:
             self.body.setLayout(widget_or_layout)
 
     def _sync_text(self):
-        txt = T(self._title)
+        # Keep the persisted section key while shortening its display title.
+        txt = T({"逐拍交替（仅前景 · 仅 Drop）": "Drop 段交替"}.get(self._title, self._title))
         if self._count is not None:
             txt = f"{txt} ({self._count})"
-        self.btn.setText(("▼ " if self.btn.isChecked() else "▶ ") + txt)
+        self.btn.setText(txt)
+        arrow = QStyle.SP_ArrowDown if self.btn.isChecked() else QStyle.SP_ArrowRight
+        pixmap = self.style().standardIcon(arrow).pixmap(self.btn.iconSize())
+        painter = QPainter(pixmap)
+        painter.setCompositionMode(QPainter.CompositionMode_SourceIn)
+        painter.fillRect(pixmap.rect(), QColor(theme.V("text")))
+        painter.end()
+        self.btn.setIcon(QIcon(pixmap))
 
     def retranslate(self):
-        """语言切换后重建标题（▼/▶ 符号 + 译文）"""
+        """语言切换后重建标题和固定尺寸的展开箭头。"""
         self._sync_text()
 
     def _toggle(self):
@@ -5494,34 +5548,56 @@ class CollapsibleSection(QWidget):
 
 
 class MiniLevel(QWidget):
-    """工具条迷你电平：3 段小灯（绿/黄/红）"""
+    """工具条迷你电平：14 段抗锯齿圆角 LED + 峰值保持游标。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(58, 16)
+        self.setFixedSize(78, 18)
         self.level = 0.0
+        self._peak = 0.0
         self.setToolTip("输入电平")
 
     def set_level(self, v):
         v = max(0.0, min(1.0, v))
-        if abs(v - self.level) > 0.01:
+        new_peak = max(v, self._peak * 0.90)
+        if new_peak < 0.02:
+            new_peak = 0.0
+        if abs(v - self.level) > 0.008 or abs(new_peak - self._peak) > 0.008:
             self.level = v
+            self._peak = new_peak
             self.update()
 
     def paintEvent(self, _e):
-        from PySide6.QtGui import QPainter
         p = QPainter(self)
-        n = 12
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor(theme.V("border")), 1))
+        p.setBrush(QColor(theme.V("row")))
+        p.drawRoundedRect(QRectF(0.5, 1.5, w - 1.0, h - 3.0), 4.0, 4.0)
+
+        n = 14
+        gap = 1.5
+        inner_x = 4.0
+        seg_w = (w - 8.0 - gap * (n - 1)) / n
+        seg_h = h - 7.0
+        dark_mode = theme.current() == "dark"
+        peak_idx = int(self._peak * n) - 1 if self._peak > 0.02 else -1
         for i in range(n):
             frac = (i + 1) / n
             on = self.level >= frac * 0.95
-            if frac > 0.9:
-                c = QColor(230, 70, 70) if on else QColor(60, 26, 26)
-            elif frac > 0.7:
-                c = QColor(230, 200, 60) if on else QColor(58, 52, 24)
+            is_peak = (i == peak_idx)
+            if frac > 0.86:
+                c = QColor(235, 78, 78) if on else QColor(68, 28, 30) if dark_mode else QColor(225, 200, 202)
+            elif frac > 0.65:
+                c = QColor(240, 195, 58) if on else QColor(64, 54, 24) if dark_mode else QColor(228, 218, 188)
             else:
-                c = QColor(80, 210, 110) if on else QColor(24, 50, 30)
-            p.fillRect(i * 5, 3, 4, 10, c)
+                c = QColor(64, 208, 128) if on else QColor(26, 54, 38) if dark_mode else QColor(196, 224, 206)
+            if is_peak and not on:
+                c = QColor(240, 244, 250) if dark_mode else QColor(50, 62, 80)
+            rx = inner_x + i * (seg_w + gap)
+            p.setPen(Qt.NoPen)
+            p.setBrush(c)
+            p.drawRoundedRect(QRectF(rx, 3.5, seg_w, seg_h), 1.3, 1.3)
         p.end()
 
 
@@ -5571,10 +5647,11 @@ class BeatGridOverlay(QWidget):
         if self._idx is None:
             return
         p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
         w, h = self.width(), self.height()
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 150))
-        p.drawRoundedRect(0, 0, w - 1, h - 1, 3, 3)
+        p.setPen(QPen(QColor(76, 158, 255, 72), 1))
+        p.setBrush(QColor(13, 16, 23, 195))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 5.0, 5.0)
         n = self._w * 2
         for j in range(n):
             gp = (self._idx + j) % self._w      # 该格在本组里的位置
@@ -5597,10 +5674,12 @@ class PreviewPanel(QWidget):
 
     def __init__(self, main):
         super().__init__()
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setProperty("stageCard", True)
         self.main = main
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 4, 4, 4)
-        lay.setSpacing(3)
+        lay.setContentsMargins(8, 6, 8, 8)
+        lay.setSpacing(5)
 
         bar = QHBoxLayout()
         t = QLabel("输出预览")
@@ -5612,8 +5691,7 @@ class PreviewPanel(QWidget):
         self.btn_pic.clicked.connect(self.open_pic_settings)
         bar.addWidget(self.btn_pic)
         self.chk_preview = QCheckBox("预览")
-        self.chk_preview.setToolTip("关掉主界面预览画面。实测省的 CPU 很少（约 0.05 个核，整机不到 1%）——\n"
-                                    "它属于「微调」，解决不了卡顿；输出窗口 / Spout / NDI 完全不受影响")
+        self.chk_preview.setToolTip('关闭预览不影响输出窗口、Spout 或 NDI。')
         self.chk_preview.toggled.connect(self._set_preview_on)
         bar.addWidget(self.chk_preview)
         self.chk_hud = QCheckBox("HUD")
@@ -5625,14 +5703,17 @@ class PreviewPanel(QWidget):
         self.view = QLabel()
         self.view.setMinimumSize(360, 203)
         self.view.setAlignment(Qt.AlignCenter)
-        self.view.setStyleSheet("background:#000;border:1px solid #2a2a2a;")
+        self.view.setStyleSheet(
+            f"background:#07090d;border:1px solid {theme.V('border')};border-radius:6px;")
         self.view.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         lay.addWidget(self.view, 1)
 
         # 子浮层
         self.hud = QLabel(self.view)
-        self.hud.setStyleSheet("background:rgba(0,0,0,150);color:#9fe;padding:3px 6px;"
-                               "border-radius:3px;font-size:11px;")
+        self.hud.setStyleSheet(
+            "background:rgba(13,16,23,205);color:#b7ecff;"
+            "border:1px solid rgba(76,158,255,0.28);padding:4px 8px;"
+            "border-radius:5px;font-size:11px;")
         self.hud.move(8, 8)
         self.hud.hide()
 
@@ -5641,16 +5722,76 @@ class PreviewPanel(QWidget):
 
         self.chk_hud.toggled.connect(self._sync_overlays)
         self.apply_preview_state()
+        theme.register(self, self._draw_standby_if_idle)
         # ★ 2026-11-12：启动时把预览帧率（30/15）同步给引擎，避免固定 60fps 白缩
         try:
             main.engine.set_gui_fps(self.pic_cfg().get("fps", 30))
         except Exception:                                      # noqa: BLE001
             pass
 
+    def _draw_standby_if_idle(self):
+        """未开启输出或无画面帧时刷新舞台监视器空态背景（有真实画面帧后立即停用）。"""
+        if self._img is None and self.preview_on():
+            self._draw_standby_view()
+
+    def _draw_standby_view(self):
+        """绘制专业取景器/监视器待机图，消除纯黑死块；收到第一帧后即被真实画面覆盖。"""
+        sz = self.view.size()
+        vw = max(320, int(sz.width()) - 2)
+        vh = max(180, int(sz.height()) - 2)
+        pm = QPixmap(vw, vh)
+        pm.fill(QColor("#090b10"))
+        p = QPainter(pm)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            # 微弱参考网格
+            p.setPen(QPen(QColor(34, 44, 62, 65), 1))
+            step = 32
+            for x in range(step, vw, step):
+                p.drawLine(x, 0, x, vh)
+            for y in range(step, vh, step):
+                p.drawLine(0, y, vw, y)
+            # 16:9 舞台安全框与四角参考线
+            pad_x, pad_y = max(24, vw // 12), max(18, vh // 10)
+            rx0, ry0, rx1, ry1 = pad_x, pad_y, vw - pad_x, vh - pad_y
+            arm = 14
+            p.setPen(QPen(QColor(76, 158, 255, 110), 1.4))
+            for cx, cy, dx, dy in (
+                (rx0, ry0, 1, 1), (rx1, ry0, -1, 1),
+                (rx0, ry1, 1, -1), (rx1, ry1, -1, -1),
+            ):
+                p.drawLine(cx, cy, cx + dx * arm, cy)
+                p.drawLine(cx, cy, cx, cy + dy * arm)
+            # 中心微弱对焦准星
+            mx, my = vw // 2, vh // 2 - 8
+            p.setPen(QPen(QColor(95, 120, 158, 90), 1))
+            p.drawLine(mx - 10, my, mx + 10, my)
+            p.drawLine(mx, my - 10, mx, my + 10)
+            p.drawEllipse(QPoint(mx, my), 18, 18)
+            # 居中待机文案
+            f_title = QFont(self.font())
+            f_title.setPointSize(10)
+            f_title.setBold(True)
+            p.setFont(f_title)
+            p.setPen(QColor(156, 210, 255, 175))
+            p.drawText(0, my + 24, vw, 20, Qt.AlignCenter, "STANDBY · OUTPUT MONITOR")
+            f_sub = QFont(self.font())
+            f_sub.setPointSize(9)
+            p.setFont(f_sub)
+            p.setPen(QColor(138, 148, 166, 190))
+            p.drawText(16, my + 46, vw - 32, 22, Qt.AlignCenter,
+                       T("待机 · 点击左上角「▶ 开始自动 VJ」开始输出"))
+        finally:
+            p.end()
+        self.view.setPixmap(pm)
+
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._place_overlays()
-        self._rescale()
+        if self._img is None and self.preview_on():
+            self._draw_standby_view()
+        else:
+            self._rescale()
 
     #: HUD 靠右上（多屏模式置 True；单屏演出台保持左上）
     hud_align_right = False
@@ -5748,15 +5889,20 @@ class PreviewPanel(QWidget):
             self.chk_preview.setChecked(on)
             self.chk_preview.blockSignals(False)
         if on:
-            self.view.setStyleSheet("background:#000;border:1px solid #2a2a2a;")
+            self.view.setStyleSheet(
+                f"background:#07090d;border:1px solid {theme.V('border')};border-radius:6px;")
             self.view.setText("")
             if self._img is not None:
                 self._rescale()
+            else:
+                self._draw_standby_view()
         else:
             self.view.setPixmap(QPixmap())
-            self.view.setStyleSheet("background:#111;border:1px solid #2a2a2a;color:#666;")
+            self.view.setStyleSheet(
+                f"background:{theme.V('row')};border:1px solid {theme.V('border')};"
+                f"border-radius:6px;color:{theme.V('muted')};")
             self.view.setProperty("_i18nDynamic", True)
-            self.view.setText(T("预览已关闭\n（关掉它省的 CPU 很少，约 0.05 个核；可在「画面设置」里重新打开）"))
+            self.view.setText(T("预览已关闭\n（可在顶部勾选「预览」或前往「画面设置」重新开启）"))
             self._img = None
         self._sync_overlays()
 
@@ -5924,10 +6070,7 @@ class AudioSourceDialog(I18nDialog):
         self.source.addItem("局域网音频（另一台电脑）")
         self._lan_idx = 4
         self.source.setItemData(self._lan_idx, T(
-            "接收另一台电脑通过局域网发来的音频（需在 A 机运行"
-            "「EasyReality 音频发送端」）。零第三方依赖，两机需在同一局域网，"
-            "防火墙放行 UDP。下方「设备」填端口（默认 47811），"
-            "或直接填 A 机的 IP（如 192.168.1.100）以跳过自动发现。"), Qt.ToolTipRole)
+            '接收局域网音频；发送机需运行 EasyReality 音频发送端，防火墙需放行 UDP。设备栏填写端口（默认 47811）或发送机 IP。'), Qt.ToolTipRole)
         g.addWidget(self.source, 0, 1, 1, 2)
 
         self.lbl_device = QLabel("设备")
@@ -5944,11 +6087,11 @@ class AudioSourceDialog(I18nDialog):
         g.addWidget(QLabel("采样率"), 2, 0)
         self.rate = QComboBox()
         self.rate.addItems(["自动（跟随系统）", "44100", "48000", "96000"])
-        self.rate.setToolTip("自动=跟随设备原生采样率（避免重采样、能量更准）；手动可强制指定")
+        self.rate.setToolTip('自动跟随设备采样率，也可手动指定。')
         g.addWidget(self.rate, 2, 1)
 
         self.chk_mono = QCheckBox("单声道分析")
-        self.chk_mono.setToolTip("只取左声道做分析。不省 CPU，作用是在左右声道反相时避免低频被平均抵消")
+        self.chk_mono.setToolTip("只取左声道进行分析，适合左右声道反相导致低频互相抵消的场景")
         g.addWidget(self.chk_mono, 3, 0)
         # ★ 2026-11-22（1.2 Beta1）：手动输入增益（-12~+12 dB）。
         #   开关不开 ⇒ 滑块灰色不可拖；只影响软件分析与表头，不改现场 PA。
@@ -6087,7 +6230,7 @@ class AudioSourceDialog(I18nDialog):
         self.scan_devices()
 
     # ---- 配置载入/应用 ----
-    #                   下拉索引 → 设备类别（线路输入有独立 source_type，但设备仍走 mic 枚举）
+    # 下拉索引 → 持久化音源类型；mic / linein 只在设备枚举时共用录音端点。
     SOURCE_KEYS = ("system", "mic", "linein", "asio", "lan")
 
     def _mic_category(self):
@@ -6436,11 +6579,11 @@ class AudioSourceDialog(I18nDialog):
         # ASIO 输入通道（只有 ASIO 音源才有这一步）
         if self._src_key() == "asio" and devs is not None and "asio_ch" in devs:
             self._ensure_ch_items(devs.get("asio_ch"), devs.get("asio_ch_err") or "")
-        kind = self._dev_kind()
-        items = self._devs.get(kind, [])
-        # ★ 麦克风 / 线路 同为 "mic" 通道，但**列出的端点要分开**：
+        kind = self._src_key()
+        items = self._devs.get("mic" if kind == "linein" else kind, [])
+        # ★ 麦克风 / 线路共用录音端点，但**列出的端点要分开**：
         #   麦克风类看名字含「麦克风 / Microphone」，其余（线路、立体声混音、采集卡）归线路。
-        if kind == "mic":
+        if kind in ("mic", "linein"):
             _cat = self._mic_category()
             if _cat == "mic":
                 _f = [n for n in items if any(k in n.lower() for k in ("麦克风", "microphone", "webcam"))]
@@ -6709,8 +6852,7 @@ class ImageAdjustDialog(I18nDialog):
         self.sl_rot = row(3, "旋转", 0, 360, round(float(self._xf.get("rot", 0.0))), " °")
         outer.addLayout(grid)
 
-        hint = QLabel(T("100% = 完整显示（保持比例）；位置为相对画面中心的百分比。\n"
-                        "只作用于当前图层里的这个片段；同一素材在别的图层不受影响。"))
+        hint = QLabel(T('100% 保持比例完整显示；位置相对画面中心。仅修改当前图层中的此片段。'))
         hint.setStyleSheet("color:#888;")
         hint.setWordWrap(True)
         outer.addWidget(hint)
@@ -6787,8 +6929,7 @@ class PreviewSettingsDialog(I18nDialog):
         # 预览总开关（⚠ 实测省的 CPU 很少，约 0.05 核 —— 别把它当省 CPU 的主要手段；
         #   真正吃 CPU 的是解码与后处理特效，见「更新内容」的说明）
         self.on = QCheckBox("显示预览画面")
-        self.on.setToolTip("关掉后主界面不再渲染预览。实测省的 CPU 很少（约 0.05 个核）；\n"
-                           "输出窗口 / Spout / NDI 完全不受影响。它解决不了卡顿")
+        self.on.setToolTip("关闭后主界面不再渲染预览画面；输出窗口 / Spout / NDI 均不受影响")
         self.on.setChecked(bool(p.get("on", True)))
         grid.addWidget(self.on, 0, 0, 1, 2)
 

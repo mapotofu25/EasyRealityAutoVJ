@@ -1,29 +1,30 @@
 # -*- coding: utf-8 -*-
 """配置与项目保存/加载（JSON）"""
 import json
+import logging
 import os
 import shutil
 import sys
 import threading
 import time
 from contextlib import contextmanager
+from app_paths import ensure_data_root
+from app_paths import runtime_root
+from pathlib import Path
+from state_store import StateStore
 
 
 def exe_dir():
-    """程序所在目录：打包 exe=exe 同级；源码=项目根（便携模式素材库默认放这里的子文件夹）"""
+    """程序所在目录：打包 exe=exe 同级；源码=项目根。"""
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def app_base_dir():
-    """数据目录：源码运行=项目根；打包 exe=%LOCALAPPDATA%/AutoVJ（可写、随用户环境）"""
-    if getattr(sys, "frozen", False):
-        base = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "AutoVJ")
-    else:
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    os.makedirs(base, exist_ok=True)
-    return base
+    """Writable data root; source uses AutoVJ-dev, explicit overrides support QA."""
+    ensure_data_root()
+    return str(runtime_root())
 
 
 CONFIG_FILE = os.path.join(app_base_dir(), "config.json")
@@ -50,6 +51,8 @@ DEFAULT_HOTKEYS = {
     # 裸 Right 会让浏览器 / 编辑器 / VDJ 里翻不了页。
     # 需要改回只在本窗口生效，可在「快捷键设置」里把「范围」改成仅窗口。
     "next_scene": {"key": "Ctrl+Right", "global": True, "enabled": True},
+    "sync_beat": {"key": "Ctrl+Shift+Space", "global": False, "enabled": True},
+    "tap_bpm": {"key": "Space", "global": False, "enabled": True},
     # 注：「上一素材（Left）」已移除——它的实现与「下一素材」完全相同（都是随机切下一个），
     # 属于死键，留着只会让人以为能往回切。旧配置里的 prev_scene 项会被自动忽略。
     "toggle_order_mode": {"key": "Ctrl+R", "global": False, "enabled": True},
@@ -145,6 +148,9 @@ DEFAULTS = {
         #   老配置里残留的 `safe_decode` 键会被忽略，不需要迁移。
     },
     "audio": {
+        "tempo": {"mode": "auto", "manual_bpm": 120.0,
+                  "octave_enabled": False, "octave_low": 100.0, "octave_high": 180.0,
+                  "midi_enabled": False, "midi_device": None, "midi_binding": None},
         "source_type": "system",      # system / mic / linein
         "device_name": "",            # 与 source_type 配对的设备名（仅当前音源类型）
         # 按音源类型分别记住上次用的设备：{"system": "...", "mic": "..."}
@@ -277,7 +283,7 @@ DEFAULTS = {
         "borderless": False,
         "always_top": False,
         "geometry": None,             # [x, y, w, h]
-        "library_dir": "",            # 素材库目录：空=exe 同级/素材库；否则用此路径
+        "library_dir": "",            # 本机素材存储目录；空值在首次启动时询问
         "import_strategy": "",        # 记住的导入策略：copy/move/link；空=每次询问
         "spout_enabled": False,       # Spout 输出：把画面发给本机 OBS/Resolume 等
         # Spout/NDI 是否发送 Alpha（透明通道）。默认关＝原来的不透明 BGRA；
@@ -346,13 +352,19 @@ class Config:
         self.data = json.loads(json.dumps(DEFAULTS))  # deep copy
         self._batch = 0        # batch() 嵌套层数（>0 时 save() 只标脏）
         self._dirty = False    # 批量期间有未落盘的改动
+        self._deferred_revision = 0
         # ★ 进程内写锁：串行化多线程 save()（后台扫描线程 + GUI 线程会并发调）。
         #   必须在 load()/`_migrate()` 之前创建 —— `_migrate()` 里就会调 save()。
         self._save_lock = threading.Lock()
         self._timer_lock = threading.Lock()
         self._pending_timer = None
+        self._store = StateStore(Path(app_base_dir()))
         self.load()
+        from project_store import ProjectSession
+        self.projects = ProjectSession(Path(app_base_dir()), self.data)
         self._migrate()
+        from companion_sync import CompanionSync
+        self.companions = CompanionSync(Path(app_base_dir()), self.data)
 
     def _migrate(self):
         """一次性迁移：只在缺标记位时改，**不覆盖用户手动改过的值**。"""
@@ -465,9 +477,12 @@ class Config:
 
     # ---------- IO ----------
     def load(self):
-        """读配置。**坏文件不能让软件打不开**：解析失败时退回 .bak，再不行就用默认值，
-        并把坏文件改名留档（用户导入大量素材时崩溃过一次，若正好写坏配置文件，
-        下次启动就会「有进程没窗口」）。"""
+        """Load split state, or read the legacy configuration with backup fallback."""
+        if self._store.exists:
+            stored = self._store.load()
+            self.data = deep_merge(self.data, stored)
+            _migrate_hotkeys(self.data)
+            return
         for path in (CONFIG_FILE, CONFIG_FILE + ".bak"):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -497,12 +512,20 @@ class Config:
         没有脏改动时是**零成本**的（不碰磁盘），可以随手调。
         """
         if getattr(self, "_dirty", False):
-            self._dirty = False
             self.save(force=True)
 
     def flush_if_dirty(self):
         """别名：语义上更明确（供定时器调用）。"""
         self.flush()
+
+    def request_save(self):
+        """Remember UI-only changes now; reuse the background coalesced writer."""
+        if getattr(self, "_closed", False):
+            return
+        self._deferred_revision += 1
+        self._dirty = True
+        if getattr(self, "_batch", 0) <= 0:
+            self._schedule_flush()
 
     def _schedule_flush(self):
         """合并窗口到期后补写一次：避免“最后一次修改后没有下一次 save”丢盘。"""
@@ -515,8 +538,8 @@ class Config:
                 t.daemon = True
                 self._pending_timer = t
                 t.start()
-        except Exception:                                      # noqa: BLE001
-            pass
+        except Exception:
+            logging.getLogger(__name__).exception("Cannot schedule configuration save; changes remain pending")
 
     def _flush_from_timer(self):
         try:
@@ -524,8 +547,8 @@ class Config:
                 self._pending_timer = None
             if getattr(self, "_dirty", False):
                 self.save(force=True)
-        except Exception:                                      # noqa: BLE001
-            pass
+        except Exception:
+            logging.getLogger(__name__).exception("Deferred configuration save failed; changes remain pending")
 
     def save(self, force: bool = False):
         """**原子写 + 多线程安全**：先写临时文件再替换，避免写一半被强杀 → 配置文件损坏。
@@ -540,6 +563,8 @@ class Config:
           现在：① 进程内 `_save_lock` 串行化；② 临时文件名带 pid + 线程 id 唯一化
           （即使将来去掉锁也不会撞名）；③ 异常时清理自己的临时文件。
         """
+        if getattr(self, "_closed", False):
+            return
         if not force:
             if getattr(self, "_batch", 0) > 0:
                 self._dirty = True
@@ -554,12 +579,29 @@ class Config:
                 self._schedule_flush()
                 return
         with self._save_lock:
+            if getattr(self, "_closed", False):
+                return
+            deferred_revision = self._deferred_revision  # A later UI request must survive this snapshot's write.
+            snapshot = json.loads(json.dumps(self.data, ensure_ascii=False, allow_nan=False))
+            if hasattr(self, "projects"):
+                self.projects.save(snapshot)
             self._last_write_t = time.monotonic()
             self._write_count = int(getattr(self, "_write_count", 0)) + 1
+            if self._store.exists:
+                try:
+                    self._store.save(snapshot)
+                    self._dirty = self._deferred_revision != deferred_revision
+                    if hasattr(self, "companions"):
+                        self.companions.submit(snapshot)
+                except Exception as exc:
+                    self._dirty = True
+                    print("split config save failed:", exc)
+                    raise
+                return
             tmp = "%s.tmp.%d.%d" % (CONFIG_FILE, os.getpid(), threading.get_ident())
             try:
                 with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+                    json.dump(snapshot, f, ensure_ascii=False, indent=2)
                     f.flush()
                     os.fsync(f.fileno())
                 if os.path.exists(CONFIG_FILE):
@@ -568,13 +610,25 @@ class Config:
                     except Exception:
                         pass
                 os.replace(tmp, CONFIG_FILE)
-                self._dirty = False
+                self._dirty = self._deferred_revision != deferred_revision
+                if hasattr(self, "companions"):
+                    self.companions.submit(snapshot)
             except Exception as e:
                 print("config save failed:", e)
                 try:
                     os.remove(tmp)
                 except Exception:
                     pass
+
+    def quiesce(self):
+        """Finish the last write, then reject late scanner/timer writes during a switch."""
+        self.save(force=True)
+        with self._save_lock:
+            self._closed = True
+        with self._timer_lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+                self._pending_timer = None
 
     @contextmanager
     def batch(self):

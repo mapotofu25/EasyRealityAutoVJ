@@ -42,6 +42,7 @@ _HIDDEN = [
     #   (`from erlib.detail import ErlibDetailDialog`)，静态分析看不到 ⇒ 不显式声明打包后
     #   一点右键「歌曲详情」就 ImportError。
     "erlib.detail",
+    "song_detail_base",
     # ★ 2026-10-31：主表新增「封面 / 波形」列（`erlib.wavecol` 是**延迟 import**，
     #   静态分析看不到 ⇒ 不显式声明，打包后两列会静默变空）。
     "erlib.wavecol",
@@ -75,7 +76,9 @@ _HIDDEN = [
 
 # 主程序专用的东西一律不要（erlib 既不播放也不渲染）
 _EXCLUDES = [
-    "engine", "ui_main", "panels", "glctx", "ndi_out", "asio_engine",
+    "engine", "ui_main", "ui_workers", "ui_widgets",
+    "music_workflows", "media_workflows",
+    "multistage_controller", "settings_output_controller", "panels", "glctx", "ndi_out", "asio_engine",
     "lan_audio", "lan_audio_recv", "lan_audio_send", "SpoutGL", "dxvnative",
     "postprocess", "colorfx", "match_engine", "charge_engine", "beatgrid_ui",
     # ★★ 体积杀手：这三个只为"读封面"而存在，而 erlib 用的是自带的轻量版

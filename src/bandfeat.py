@@ -14,6 +14,7 @@ KDJ/KVJ 的做法是「先提候选，再用**白化频带相关**判真假」�
 ⚠ 建库是**离线**的（tools/build_bandfeat.py）；识别线程绝不现场解码库文件
   （库在 <曲库目录> 网络盘上，一次几百毫秒会拖死识别循环）。
 """
+from app_paths import storage_join
 import os
 import sqlite3
 import threading
@@ -32,7 +33,7 @@ DB_NAME = "bandfeat.db"
 
 
 def db_path(local_dir):
-    return os.path.join(local_dir, DB_NAME)
+    return storage_join(local_dir, DB_NAME)
 
 
 def to_mono8k(sig, sr):

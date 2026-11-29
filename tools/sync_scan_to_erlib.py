@@ -35,10 +35,12 @@ sys.path.insert(0, _SRC)
 
 from erlib.format import LibReader, LibWriter, song_id_of             # noqa: E402
 
-LOCAL = os.path.join(os.environ["LOCALAPPDATA"], "AutoVJ")
-CFG = os.path.join(LOCAL, "config.json")
-FP_DB = os.path.join(LOCAL, "fingerprints.db")
-WORK = os.path.join(LOCAL, "erlib_scan.eravjlib")
+from tool_data import path, load_state, require_offline
+from app_paths import runtime_root
+from song_identity import local_song_id
+LOCAL = str(runtime_root())
+FP_DB = path("fingerprints.db")
+WORK = path("erlib_scan.eravjlib")
 
 DRY = "--dry" in sys.argv
 # ★ 2026-10-31（用户「详情页还得能播放，只是导出的文件不要带位置」）：
@@ -59,13 +61,14 @@ print("· 模式：%s" % ("只补 src_path 路径列（不备份）" if ONLY_SRC
 
 
 def main():
-    if not os.path.isfile(CFG):
-        print("!! 找不到 config.json")
-        return 1
+    if not DRY:
+        require_offline()
     if not os.path.isfile(FP_DB):
         print("!! 找不到 fingerprints.db")
         return 1
-    c = json.load(open(CFG, encoding="utf-8"))
+    c = load_state()
+    def song_id_of(path):
+        return local_song_id(path, (c.get("music_meta") or {}).get(path))
     meta_all = c.get("music_meta") or {}
     lib = [p for p in (c.get("music_library") or []) if os.path.isfile(p)]
     if LIMIT:

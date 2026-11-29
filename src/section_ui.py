@@ -63,10 +63,7 @@ class EnergySectionDialog(QDialog):
         root = QVBoxLayout(self)
 
         head = QLabel(
-            "每个段落写明「目标能量」和「档位」。演出时指纹认到歌、位置一对齐，"
-            "到点就按这张表**立刻**切素材池 —— 不再等实测能量爬上来。\n"
-            "边界会按下方选择的粒度吸附：八拍（乐句头）或小节（4 拍）——"
-            "与波形图上那套网格是同一条。")
+            '设置段落能量与档位；边界按八拍或小节吸附。')
         head.setWordWrap(True)
         head.setStyleSheet("color:#9fb3c8;")
         root.addWidget(head)

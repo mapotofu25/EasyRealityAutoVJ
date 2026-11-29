@@ -10,9 +10,12 @@
 本进程不启动 QApplication，只使用 QImage 作为纹理载体；窗口/事件由 GLFW 负责。
 """
 from __future__ import annotations
+from app_paths import data_root
+from app_paths import storage_join
 
 import multiprocessing as _mp
 import os
+import queue
 import struct
 import time
 import traceback
@@ -32,6 +35,7 @@ except Exception:                                          # noqa: BLE001
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
+from gpu_frames import BcFrame
 
 _PREVIEW_W, _PREVIEW_H = 480, 270
 
@@ -63,6 +67,9 @@ class _ShmImages:
                 except Exception:                              # noqa: BLE001
                     pass
             shm = shared_memory.SharedMemory(name=name)
+            if shm.size < need:
+                shm.close()
+                raise ValueError('shared input smaller than descriptor')
             self._shms[name] = shm
         return shm
 
@@ -91,6 +98,15 @@ class _ShmImages:
             return img
         need = w * h * 4
         try:
+            if desc.get('kind') == 'bc':
+                expected = w // 4 * (h // 4) * (8 if desc.get('bc_fmt') == 1 else 16)
+                if desc.get('size') != expected:
+                    raise ValueError('BC shared payload size mismatch')
+                shm = self._shm(name, expected)
+                return BcFrame(desc['source'], desc['epoch'], desc['seq'], desc['pts'],
+                               w, h, desc['bc_fmt'], shm.buf[:expected],
+                               desc['display_w'], desc['display_h'],
+                               desc['source_alpha'], desc.get('crop'), desc.get('flatten', False))
             shm = self._shm(name, need)
             mv = memoryview(shm.buf)[:need]
             img = QImage(mv, w, h, w * 4,
@@ -103,9 +119,10 @@ class _ShmImages:
                 self._order = self._order[32:]
             return img
         except Exception as e:                                 # noqa: BLE001
-            _log(os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ",
-                              "gpu_render.log"),
+            _log(storage_join(str(data_root()), "gpu_render.log"),
                  "共享内存帧包装失败 %s：%s" % (name, e))
+            if desc.get('kind') == 'bc':
+                raise RuntimeError('invalid BC input: %s' % name) from e
             return None
 
     def close(self):
@@ -157,8 +174,7 @@ def _sink_write(sinks, desc, img):
         struct.pack_into("<q", shm.buf, 8, nxt)
         struct.pack_into("<q", shm.buf, 0, int(seq) + 1)
     except Exception as e:                                     # noqa: BLE001
-        _log(os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ",
-                          "gpu_render.log"),
+        _log(storage_join(str(data_root()), "gpu_render.log"),
              "路由成品帧写入失败 %s：%s" % (name, e))
 
 
@@ -185,7 +201,7 @@ def _preview_write(shm, seq, img):
         pass
 
 
-def render_main(job_q, preview_name, preview_seq, log_path):
+def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=None):
     """子进程入口。job_q 收到 {"screens":[...]}; None 退出。"""
     _log(log_path, "渲染进程启动 pid=%d" % os.getpid())
     preview = None
@@ -220,10 +236,24 @@ def render_main(job_q, preview_name, preview_seq, log_path):
                 if stage is None:
                     time.sleep(0.002)
                 continue
+            # Render the newest queued scene. Superseded jobs never acquire
+            # image views, so their leases can be acknowledged immediately.
+            while job != 'STOP':
+                try:
+                    newer = job_q.get_nowait()
+                except queue.Empty:
+                    break
+                if acknowledgements is not None:
+                    acknowledgements.put_nowait(job['seq'])
+                job = newer
             if job == "STOP":
                 break
+            # The previous job was fully uploaded/composed before acknowledging
+            # it. No object wrapping input SHM may survive into the next job.
             screens = job.get("screens") or []
             if not screens:
+                if acknowledgements is not None:
+                    acknowledgements.put_nowait(job['seq'])
                 continue
             main = None
             for sc in screens:
@@ -262,6 +292,9 @@ def render_main(job_q, preview_name, preview_seq, log_path):
             # Spout/NDI 由**引擎进程**里已验证的 SpoutOut/NDIOutput 发送；
             # 本进程只把成品帧写进共享内存，避免在 GLFW 上下文旁再建 Spout GL。
             # 每屏进程只负责自己这一路：SpoutOut 线程和 GLFW 上下文各自独立。
+            active_spouts = {str(sc.get("sid") or "") for sc in screens if sc.get("spout")}
+            for stale_sid in set(spouts) - active_spouts:
+                spouts.pop(stale_sid).close()
             for sc in screens:
                 sid = str(sc.get("sid") or "")
                 nm = str(sc.get("spout") or "").strip()
@@ -308,9 +341,11 @@ def render_main(job_q, preview_name, preview_seq, log_path):
                          "display": bool(sc.get("display")),
                          "spout": False,
                          "blackout": bool(sc.get("blackout")),
-                         "layers": layers, "lut": lut}
-                readback = bool(sc.get("display") or sc.get("spout")
-                                or sc.get("preview") or sc.get("sink"))
+                         "layers": layers, "lut": lut,
+                         "postfx": sc.get("postfx")}
+                # Native display consumes the FBO directly. Only CPU consumers
+                # need a full output frame; interface previews read a small FBO.
+                readback = bool(sc.get("spout") or sc.get("sink"))
                 try:
                     out = stage.compose(scene, readback=readback)
                 except Exception as e:                         # noqa: BLE001
@@ -324,25 +359,29 @@ def render_main(job_q, preview_name, preview_seq, log_path):
                             sp.send_image(out)
                         except Exception as e:                 # noqa: BLE001
                             _log(log_path, "SpoutOut 发送失败 %s：%s" % (sid, e))
-                    if sc.get("thumb"):
-                        try:
-                            _td = sc.get("thumb")
-                            _tw, _th = int(_td.get("w") or 320), int(_td.get("h") or 180)
-                            _small = out.scaled(
-                                _tw, _th, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                Qt.TransformationMode.SmoothTransformation)
-                            _sink_write(sinks, _td, _small)
-                        except Exception:                      # noqa: BLE001
-                            pass
                     if sc.get("sink"):
                         _sink_write(sinks, sc.get("sink"), out)
                         if sid not in logged_sink:
                             logged_sink.add(sid)
                             _log(log_path, "NDI 成品帧 sink 已写入 sid=%s %s"
                                  % (sid, sc.get("sink").get("name")))
-                    if sc.get("preview") or sc.get("display"):
-                        _preview_write(preview, preview_seq, out)
+                if not stage.available:
+                    _log(log_path, "GPU 合成失败，进程退出：%s" % stage.last_error)
+                    return
+                if sc.get("thumb"):
+                    td = sc["thumb"]
+                    small = stage.read_image(int(td.get("w") or 320), int(td.get("h") or 180))
+                    if small is not None:
+                        _sink_write(sinks, td, small)
+                if sc.get("preview"):
+                    small = stage.read_image(_PREVIEW_W, _PREVIEW_H)
+                    if small is not None:
+                        _preview_write(preview, preview_seq, small)
             now_l = time.time()
+            scene = layers = d = img = lut = None
+            images.close()
+            if acknowledgements is not None:
+                acknowledgements.put_nowait(job['seq'])
             if now_l - last_log >= 2.0:
                 last_log = now_l
                 st = stage.stats() if stage is not None else {}
@@ -380,6 +419,9 @@ def render_main(job_q, preview_name, preview_seq, log_path):
             except Exception:                                  # noqa: BLE001
                 pass
         sinks.clear()
+        # QImages wrap shared buffers. Drop the last job's local aliases before
+        # closing mmap handles, otherwise Windows reports exported pointers.
+        scene = layers = d = img = lut = None
         images.close()
         if preview is not None:
             try:

@@ -1,5 +1,6 @@
-Easy Reality AutoVJ 1.2 Beta2 — User Guide
+Easy Reality AutoVJ 1.3 Release — User Guide
 ====================================
+Version 2026.11.27.01
 
 1. What this is
 ---------------
@@ -79,12 +80,13 @@ Cue Sheets — import .ercue cue-sheet packages and bind them to layers.
   background). The search box matches file names or tags.
 - Right-click a clip:
     Play on layer, Open file location, Rescan this clip, Rescan all,
-    Rebuild preview, Role (foreground/background), Exclude from auto matching,
+    Live preview, Role (foreground/background), Exclude from auto matching,
     Remove from library.
   "Exclude from auto matching" is for logos and bugs: they stay in the library
   but are never picked automatically.
-- Hover preview: rest the mouse on a video to see a 10-frame filmstrip. If the
-  cache is broken, right-click "Rebuild preview".
+- Hover preview: rest the mouse on a video for silent live playback in a loop;
+  move away to stop. You can also right-click "Live preview". Images/GIF use static thumbnails.
+- Video thumbnails travel in the adjacent .eravjmeta file. Copy it with the video to reuse analysis and thumbnails on another computer.
 - What "Scan clips" does:
     1) Detects ultra-wide clips (aspect ratio >= 2.2) — not transcoded, only listed;
     2) Transcodes when needed: no alpha -> DXV, alpha -> ProRes 4444;

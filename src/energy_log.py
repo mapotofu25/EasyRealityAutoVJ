@@ -32,6 +32,8 @@ r"""常驻能量日志（1 Hz CSV）+ 采集事件日志。
 
 ⚠ 全部失败静默（写日志绝不能反过来影响演出），且文件超 `max_bytes` 自动轮转成 `.1`。
 """
+from app_paths import data_root
+from app_paths import storage_join
 import os
 import threading
 import time
@@ -170,14 +172,14 @@ def _base_dir():
         from config import app_base_dir
         return app_base_dir()
     except Exception:                                            # noqa: BLE001
-        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ")
+        return str(data_root())
 
 
 def log_capture_event(msg, base_dir=None):
     """往 `capture.log` 追加一条采集事件（启动/退出）。失败静默。"""
     try:
         d = base_dir or _base_dir()
-        p = os.path.join(d, CAP_LOG)
+        p = storage_join(d, CAP_LOG)
         if os.path.isfile(p) and os.path.getsize(p) > CAP_MAX:
             try:
                 os.replace(p, p + ".1")
@@ -212,7 +214,7 @@ class EnergyCsvLogger(threading.Thread):
 
     # ---------------- 文件 ----------------
     def _path(self, day):
-        return os.path.join(self.base_dir, "energy_%s.csv" % day)
+        return storage_join(self.base_dir, "energy_%s.csv" % day)
 
     def _open(self, day):
         p = self._path(day)

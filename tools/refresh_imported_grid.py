@@ -26,6 +26,10 @@ sys.path.insert(0, os.path.join(_ROOT, "src"))
 
 def main():
     dry = "--dry" in sys.argv
+    from tool_data import path, load_state, require_offline
+    from app_paths import runtime_root
+    if not dry:
+        require_offline()
     only = ""
     if "--only" in sys.argv:
         only = sys.argv[sys.argv.index("--only") + 1].lower()
@@ -34,10 +38,8 @@ def main():
     import beatgrid as bg
     import sections as sec
 
-    # ⚠ 必须显式指向 **exe 的数据目录**：`config.app_base_dir()` 在源码运时返回项目根，
-    #   那里的 `imported_meta.db` 是另一个（空的）库，不是用户真正在用的那个。
-    base = os.path.join(os.environ["LOCALAPPDATA"], "AutoVJ")
-    db = os.path.join(base, "imported_meta.db")
+    base = str(runtime_root())
+    db = path("imported_meta.db")
     print("导入库: %s（%.1f MB）" % (db, os.path.getsize(db) / 1e6))
     print("算法：HOP=%d  GRID_VER=%d  margin=%.2f  topn=%d"
           % (bg.HOP, bg.GRID_VER, bg.TEMPO_FIT_ALT_MARGIN, bg.TEMPO_FIT_ALT_TOPN))
@@ -60,7 +62,7 @@ def main():
     # ★ 导入库**没有** `src_path` 列（导出时按"不带位置"设计）。这些歌的音频文件
     #   在本机的位置只能从**工作库**（ERLIB 扫出来的 `erlib_scan.eravjlib`）按
     #   `song_id` 取 —— 两边是同一批文件、同一个 id 算法。
-    work = os.path.join(base, "erlib_scan.eravjlib")
+    work = path("erlib_scan.eravjlib")
     wmap, libmap = {}, {}
     if os.path.isfile(work):
         try:
@@ -73,7 +75,7 @@ def main():
         except Exception as ex:                                # noqa: BLE001
             print("!! 读工作库失败：%s" % ex)
     try:
-        cfg = json.load(open(os.path.join(base, "config.json"), encoding="utf-8"))
+        cfg = load_state()
         for p in (cfg.get("music_library") or []):
             if os.path.isfile(p):
                 libmap[os.path.basename(p).lower()] = p

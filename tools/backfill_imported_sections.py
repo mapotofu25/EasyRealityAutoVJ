@@ -26,13 +26,15 @@ import sqlite3
 import sys
 import time
 
-BASE = os.path.join(os.environ["LOCALAPPDATA"], "AutoVJ")
-IMP = os.path.join(BASE, "imported_meta.db")
-WORK = os.path.join(BASE, "erlib_scan.eravjlib")
+from tool_data import path, require_offline
+IMP = path("imported_meta.db")
+WORK = path("erlib_scan.eravjlib")
 DRY = "--dry" in sys.argv
 
 
 def main():
+    if not DRY:
+        require_offline()
     if not os.path.isfile(IMP):
         print("!! 没有 imported_meta.db（还没导入过任何包）")
         return 2

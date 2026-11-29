@@ -18,6 +18,118 @@
 
 # 长文案统一用 Q 前缀（引用时清晰），短词直接用
 ZH2EN = {
+    '倍频修正': 'BPM ×½ / ×2',
+    '只对自动 BPM 尝试 ÷2 或 ×2；手动输入与敲拍优先。箭头可设置常用范围。': 'Try half or double automatic BPM. Manual entry and taps take priority. Use the arrow to set the preferred range.',
+    '设置 BPM 范围…': 'Set BPM range…',
+    'BPM 倍频修正范围': 'BPM octave correction range',
+    '下限': 'Minimum',
+    '上限': 'Maximum',
+    '仅选择原速、÷2、×2；都不在范围内时保留原速。真实高速曲目也可能被折半。': 'Choose only the original tempo, half or double. Keep the original if none fits. Actual fast tracks may also be halved.',
+    '下限必须小于上限': 'Minimum must be less than maximum',
+    '人工优先': 'Manual override',
+    '等待 BPM': 'Waiting for BPM',
+    '确认中': 'Confirming',
+    '范围外': 'Outside range',
+    '原始 BPM：{:.1f}；常用范围：{:g}–{:g} BPM': 'Raw BPM: {:.1f}; preferred range: {:g}–{:g} BPM',
+    '曲库：{} 首 · 已有节拍网格 {} 首': 'Library: {} tracks · {} with beat grids',
+
+    "尚无码表。请在「码表」页导入 .ercue 包。": "No Cue packages. Import an .ercue package on the Cue page.",
+    '接收局域网音频；发送机需运行 EasyReality 音频发送端，防火墙需放行 UDP。设备栏填写端口（默认 47811）或发送机 IP。': 'Receive LAN audio. Run EasyReality Audio Sender on the source computer and allow UDP through the firewall. Enter a port (default 47811) or the sender IP in Device.',
+    '已清理 {} 首导入副本：指纹 {} 条，封面 {} 张。\n元数据备份：{}\n音乐文件已保留；重新导入时可选择「跳过这些」。': 'Removed {} imported copies: {} fingerprints and {} covers.\nMetadata backup: {}\nMusic files were kept. Choose Skip These when importing again.',
+    '后处理：无生效效果': 'Post FX: inactive',
+    '自动效果强度 = 全局强度（上限 60%）× 能量；能量低于 0.15 时休眠，达到 0.70 时满额。': 'Automatic intensity = global intensity (capped at 60%) × energy. Inactive below 0.15 energy; full scale at 0.70.',
+    '{} 个包文件缺失，请定位文件或移除后重新导入。': '{} package files missing. Locate the files or remove and import them again.',
+    '重算勾选曲目的 BPM、能量段落、波形与封面，覆盖旧分析。手动修改默认保留，可在确认框中选择重算；已导出的 .eravjlib 不受影响。': 'Reanalyze BPM, energy sections, waveforms and covers for checked tracks, replacing old results. Manual edits are preserved unless selected in the confirmation. Exported .eravjlib packages are unaffected.',
+    '筛选文件名，回车应用': 'Filter filenames; press Enter to apply',
+    '调整行高与封面大小': 'Adjust row height and cover size',
+
+    '静音时切入，有声时切出；不参与自动选片。': 'Fade in on silence and out on audio; excluded from automatic clip selection.',
+    '手动效果使用各自强度，不受全局强度影响。': 'Manual effects use their own intensity, independent of global intensity.',
+    '上层覆盖下层。': 'Upper layers cover lower layers.',
+    '自动轮换颜色；点击色卡可临时锁色。': 'Rotate colors automatically; click a swatch to lock its color temporarily.',
+    "尚无码表。导入 .ercue 包，或使用 <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>EasyRealityCue</a> 制作。": "No Cue packages. Import an .ercue package or create one with <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>EasyRealityCue</a>.",
+
+    # 简洁操作文案
+    'GPU 解码 DXV，不支持时自动回退 CPU。仅作用于普通图层，下次切换素材时生效。': 'Decode DXV on the GPU with CPU fallback. Applies to regular layers from the next clip change.',
+    '主题、语言、快捷键、日志与关于': 'Theme, language, shortcuts, logs and About',
+    '后台扫描素材标签，支持继续扫描。': 'Scan clip tags in the background; scanning can be resumed.',
+    '仅显示当前收藏夹的素材': 'Show clips in the current collection only',
+    '导入音乐并扫描 BPM、节拍网格和能量段落。': 'Import music and analyze BPM, beat grids and energy sections.',
+    '双击素材发送到当前图层。拖放请在演出台操作。': 'Double-click a clip to send it to the current layer. Drag clips in Performance.',
+    '设置本层与下层的混合方式。': 'Set how this layer blends with the layers below.',
+    '关闭预览不影响输出窗口、Spout 或 NDI。': 'Disabling preview does not affect the output window, Spout or NDI.',
+    '自动跟随设备采样率，也可手动指定。': 'Follow the device sample rate or select one manually.',
+    '仅显示文件缺失的曲目': 'Show tracks with missing files only',
+    '无节拍网格的曲目无法对齐八拍乐句，请扫描分析。': 'Analyze tracks without beat grids to enable eight-beat phrase alignment.',
+    '青绿：已装载到图层；灰色：未装载。表名与装载状态见「来源」列。': 'Teal: loaded on a layer. Gray: not loaded. See Source for the package name and load status.',
+    '后台扫描指纹、BPM、节拍网格和能量段落，跳过已有结果。': 'Analyze fingerprints, BPM, beat grids and energy sections in the background; skip existing results.',
+    '导入 .eravjlib 曲库分析包': 'Import an .eravjlib analysis package',
+    '点击切换前景 / 背景，影响自动选片。': 'Click to switch Foreground / Background for automatic clip selection.',
+    '100% 保持比例完整显示；位置相对画面中心。仅修改当前图层中的此片段。': '100% fits the full image with its aspect ratio preserved. Position is relative to frame center. Applies to this clip on this layer only.',
+    'BPM': 'BPM',
+    '在资源管理器中定位 .ercue 文件': 'Locate the .ercue file in Explorer',
+    '刷新码表包信息': 'Refresh Cue package information',
+    '最近文件、绑定曲目、手动起拍与定位设置': 'Recent files, track binding, manual start and seek settings',
+    '管理已导入的 Cue 包。编辑请使用 EasyRealityCue。': 'Manage imported Cue packages. Edit them in EasyRealityCue.',
+    '将清理已解压的临时文件，不会删除原始 .ercue 文件。': 'Extracted temporary files will be cleared. Original .ercue files will be kept.',
+    '监听 3 秒，将静音阈值设为底噪以上 3 dB。': 'Listen for 3 seconds and set the silence threshold 3 dB above the noise floor.',
+    '静音切入': 'Fade in on silence',
+    '有声切出': 'Fade out on audio',
+    '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择常规切（16 拍）或快切（8 拍）。\n常规切 / 快切：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。': 'Auto: switch pools at energy sections, with up to 64 beats between switches within a section. Without sections, energy selects Normal (16 beats) or Fast (8 beats).\nNormal / Fast: fixed intervals; section boundaries still trigger a switch.\nManual: use Next Clip or Play Clip; KV and Cue playback are unaffected.',
+    '渲染帧率不超过素材帧率；开启时也会限制手动选择的 60 FPS。': 'Cap rendering at the clip frame rate, including when 60 FPS is selected manually.',
+    '对输出画面整体调色': 'Apply color grading to the output',
+    'LUT：整体调色，保留素材细节。\n双色调：将明暗映射为双色渐变。': 'LUT: grade colors while preserving detail.\nDuotone: map luminance to a two-color gradient.',
+    '频闪素材可暂停染色，避免闪烁与变色叠加。随机模式在每次换素材时决定，片段内保持不变。手动锁色优先。': 'Pause coloring on strobe clips to avoid combined flashing and color changes. Random decides per clip and stays fixed during playback. Manual color lock takes priority.',
+    '每组自动效果保持的拍数；「实时」随能量立即变化，可能频繁切换。': 'Beats to hold each automatic effect set. Realtime follows energy immediately and may switch frequently.',
+    '仅前景层，仅 Drop 段；无能量段落数据时不触发。每个新 Drop 段更换素材对，段内按 A/B 交替。背景层沿用原切换方式。': 'Foreground layers in Drop sections only; requires energy section data. Select a new pair at each new Drop and alternate A/B within it. Background switching is unchanged.',
+    'Drop 段交替': 'Drop alternation',
+    '素材切换间隔': 'Clip switch interval',
+    '色卡': 'Palette',
+    'LUT 调色': 'LUT grading',
+    '双色调': 'Duotone',
+    '暂停染色': 'Pause coloring',
+    '继续染色': 'Continue coloring',
+    '本屏分辨率与性能设置跟随主屏幕。': 'Follow the main screen resolution and performance settings.',
+    '管理屏幕与 Mapping 配置': 'Manage screen and Mapping configurations',
+    '设置输出画布、屏幕位置与 Mapping': 'Set the output canvas, screen positions and Mapping',
+    '打开素材库，拖放素材到图层。': 'Open the media library and drag clips onto layers.',
+    '切换单屏 / 多屏输出工作区': 'Switch between single-screen and multi-screen workspaces',
+    '设置段落能量与档位；边界按八拍或小节吸附。': 'Set section energy and tier; snap boundaries to eight-beat phrases or bars.',
+    '选择 MIDI 输入设备，再学习 Note 或 CC 敲拍按键。': 'Select a MIDI input, then learn a Note or CC tap control.',
+    '选择要绑定的曲目；认歌后自动匹配。': 'Select a track to bind; recognition matches it automatically.',
+    '从 0:00 手动起拍，按经过时间推进码表。': 'Start manually from 0:00 and advance the Cue by elapsed time.',
+    '音频驱动强度': 'Audio-driven intensity',
+
+    "自动 BPM": "Auto BPM",
+    "手动 BPM": "Manual BPM",
+    "混合 BPM": "Hybrid BPM",
+    "敲拍": "Tap",
+    "敲拍 {}": "Tap {}",
+    "敲拍 {}/4": "Tap {}/4",
+    "手动敲拍 BPM": "Tap tempo",
+    "自动分析；手动敲拍；混合敲拍校正后跟随缓慢变速": "Automatic analysis; manual taps; hybrid tap correction with gradual tempo following",
+    "跟随每拍连续敲击至少四次；自动模式下敲拍会切到混合模式。快捷键可在设置中修改。": "Tap each beat at least four times. Tapping in Auto selects Hybrid. Change the shortcut in settings.",
+    "手动输入速度会切到手动模式；不改变歌曲或码表的位置": "Entering a tempo selects Manual. Song and cue positions are unchanged.",
+    "MIDI 未启用": "MIDI disabled",
+    "MIDI 敲拍设置": "MIDI tap settings",
+    "启用 MIDI 敲拍": "Enable MIDI tap tempo",
+    "刷新 MIDI 设备": "Refresh MIDI devices",
+    "学习敲拍按键": "Learn tap control",
+    "连接控制器后选择输入设备，再学习一个 Note 或 CC 按钮。按下算一拍，松开不计拍；不需要控制器也可使用键盘和界面按钮。": "Connect a controller, select its input, then learn a Note or CC button. Presses count as taps; releases do not. Keyboard and on-screen tapping work without a controller.",
+    "请选择 MIDI 输入设备": "Select a MIDI input device",
+    "设备不可用：{}": "Device unavailable: {}",
+    "等待按下控制器的 Note 或 CC 按钮…": "Waiting for a controller Note or CC press...",
+    "已绑定：{}，通道 {}，编号 {}": "Bound: {}, channel {}, number {}",
+    "尚未绑定敲拍按键": "No tap control bound",
+    "未发现 MIDI 输入设备；可继续使用键盘敲拍": "No MIDI inputs found; keyboard tapping is available",
+    "MIDI 敲拍按键已绑定": "MIDI tap control bound",
+    "MIDI 已连接：{}": "MIDI connected: {}",
+    "MIDI 输入失败：{}；请检查设备后刷新并重新选择": "MIDI input failed: {}. Check the device, refresh and select it again.",
+    "自动切换已暂停": "Automatic switching paused",
+    "同步到第一拍": "Sync to first beat",
+    "已请求同步到第一拍": "First-beat sync requested",
+    "音源未运行，请先启用音频输入后再同步": "Audio input is inactive. Enable it before syncing.",
+    "解压包内素材失败：{}": "Failed to extract embedded media: {}",
     "已补齐 {} 个素材的缩略图": "Rebuilt thumbnails for {} clips",
     "已清理 {} 个缓存文件，正在后台重新生成缩略图。":
         "Cleared {} cache files. Thumbnails are being rebuilt in the background.",
@@ -72,9 +184,8 @@ ZH2EN = {
         "Only one is allowed globally and it is pinned to the top when added; "
         "its settings live in the pinned section at the top of the right-hand settings area.",
     "在「{}」分类下新建标签：": "New tag under \"{}\": ",
-    "只取左声道做分析。不省 CPU，作用是在左右声道反相时避免低频被平均抵消":
-        "Analyse the left channel only. Does not save CPU - it prevents bass from being "
-        "averaged away when the two channels are out of phase",
+    "只取左声道进行分析，适合左右声道反相导致低频互相抵消的场景":
+        "Analyse the left channel only, suited for out-of-phase stereo mixes where bass cancels out",
     "当前节奏: -": "Tempo: -",
     "仍然加入（复制模式下会生成 \"名字 (1)\" 的独立新条目）":
         "Add anyway (in copy mode it becomes a separate entry named \"name (1)\")",
@@ -94,6 +205,15 @@ ZH2EN = {
         "Lock frame (for logos / subtitles): no energy-pulse scaling, no drift",
     # ---- 2026-11-06：设置页「素材切换节奏」的说明与「当前节奏」显示 ----
     "当前节奏：{}": "Current rhythm: {}",
+    "段落：{}": "Section: {}",
+    "判断中": "Listening",
+    "输入中断": "Input interrupted",
+    "静音": "Silence",
+    "常规段": "Steady",
+    "实时音源估计，仅用于状态显示。确认需要数秒；叠歌或跳段可能存在歧义，证据不足时显示判断中。此提示不控制素材切换或效果。":
+        "Live audio estimate for display only. Confirmation takes a few seconds; "
+        "overlapping tracks, jumps or insufficient evidence may show Listening. "
+        "Does not control clip switching or effects.",
     "当前节奏：不自动切换（手动）": "Current rhythm: no auto switching (manual)",
     "跟随段落「{}」": "following section \"{}\"",
     "还有 {} 拍": "{} beats to go",
@@ -272,11 +392,11 @@ ZH2EN = {
     #   「本地」= 只有同一台电脑上的程序能收；「局域网」= 通过网络发给别的设备。
     "Spout 输出（本地）": "Spout Output (Local)",
     "NDI 输出（局域网）": "NDI Output (LAN)",
-    "**本地**输出：把画面实时共享给同一台电脑上的程序（OBS 装 Spout 插件后选本 Sender；局域网里别的机器看不到）":
-        "**Local** output: shares frames with programs on THIS computer only "
+    "本地输出：把画面实时共享给同一台电脑上的程序（OBS 装 Spout 插件后选本 Sender；局域网里别的机器看不到）":
+        "Local output: shares frames with programs on THIS computer only "
         "(in OBS pick this sender with the Spout plugin; other machines on the LAN cannot see it)",
-    "**局域网**输出：通过网线/WiFi 把画面+声音发给别的电脑、手机（本机也能收）。运行时已随软件自带，接收端需装 NDI Runtime":
-        "**LAN** output: sends video+audio over the network to other computers/phones "
+    "局域网输出：通过网线/WiFi 把画面+声音发给别的电脑、手机（本机也能收）。运行时已随软件自带，接收端需装 NDI Runtime":
+        "LAN output: sends video+audio over the network to other computers/phones "
         "(this machine can receive it too). Runtime is bundled; the receiver needs NDI Runtime",
     "本机共享名（默认 {}）": "Local sender name (default {})",
     "局域网源名（默认 {}）": "LAN source name (default {})",
@@ -324,10 +444,9 @@ ZH2EN = {
         "A clip already playing switches over on its next switch",
     "这台机器暂时用不了 GPU 解码，已自动回退软解：\n{}":
         "GPU decoding is not available on this machine, fell back to software decoding:\n{}",
-    "引擎每秒合成多少次画面；素材多为 25 到 30fps，选 60 时约有一半是把同一帧重复合成 —— 机器吃紧（同时开 VDJ、直播、录制）就选 30，能省约一半渲染 CPU，画面仍跟得上素材":
-        "How many frames per second the engine composites. Footage is usually 25-30 fps, so at 60 "
-        "roughly half the composites repeat the same frame. If the machine is busy (VDJ + streaming "
-        "+ recording), pick 30 - it cuts render CPU about in half and still keeps up with the footage",
+    "设置画面每秒合成次数；常规 25~30fps 素材推荐 30，高帧率素材或需要更高流畅度时可选 60":
+        "How many frames per second the engine composites. 30 is recommended for standard "
+        "25-30 fps footage; pick 60 for high-frame-rate clips or extra smoothness",
     "NDI 不可用": "NDI unavailable",
     "NDI 运行时加载失败，无法启用 NDI 输出。":
         "The NDI runtime failed to load, so NDI output cannot be enabled.",
@@ -548,20 +667,12 @@ ZH2EN = {
     "预览": "Preview",
     "显示预览画面": "Show preview",
     "预览显示设置：开关 / 缩放模式 / 刷新率": "Preview display: on/off, scale mode, refresh rate",
-    "关掉主界面预览画面。实测省的 CPU 很少（约 0.05 个核，整机不到 1%）——\n它属于「微调」，解决不了卡顿；输出窗口 / Spout / NDI 完全不受影响":
-        "Turn off the main-window preview. It saves very little CPU (about 0.05 cores, under 1% of a "
-        "16-core machine) - a fine-tuning switch, not a fix for freezing; the output window, Spout and "
-        "NDI are completely unaffected",
-    "关掉后主界面不再渲染预览。实测省的 CPU 很少（约 0.05 个核）；\n输出窗口 / Spout / NDI 完全不受影响。它解决不了卡顿":
-        "The main window stops rendering the preview. It saves very little CPU (about 0.05 cores); the "
-        "output window, Spout and NDI are completely unaffected. It will not fix freezing",
-    "预览已关闭\n（关掉它省的 CPU 很少，约 0.05 个核；可在「画面设置」里重新打开）":
-        "Preview is off\n(it saves very little CPU, about 0.05 cores; turn it back on in \"Display settings\")",
-    "「预览刷新率」和「预览分辨率」对 CPU 的影响都很小（60→30 大约省 0.05 个核）；\n关掉上面的「显示预览画面」也就省这么多 —— 它们都是微调，解决不了卡顿。\n真正吃 CPU 的是解码（用「GPU 解码」解决）和后处理特效。\n预览设置只影响主界面预览窗口，不改变输出画面。":
-        "Preview refresh rate and resolution barely affect CPU (60->30 saves about 0.05 cores);\n"
-        "switching off \"Show preview\" above saves about the same - these are fine-tuning, not a fix for freezing.\n"
-        "The real CPU eaters are decoding (solved by GPU decoding) and post-processing effects.\n"
-        "Preview settings only affect the main-window preview, never the output.",
+    "关闭主界面预览画面（仅关闭界面预览，输出窗口 / Spout / NDI 正常输出）":
+        "Turn off the main-window preview (output window, Spout and NDI are completely unaffected)",
+    "关闭后主界面不再渲染预览画面；输出窗口 / Spout / NDI 均不受影响":
+        "The main window stops rendering the preview; the output window, Spout and NDI are unaffected",
+    "预览已关闭\n（可在顶部勾选「预览」或前往「画面设置」重新开启）":
+        "Preview is off\n(re-enable Preview at the top or in \"Display settings\")",
     "原始（最清晰）": "Full (sharpest)",
     "1/2（省性能）": "1/2 (lighter)",
     "1/4（最省性能）": "1/4 (lightest)",
@@ -583,6 +694,8 @@ ZH2EN = {
     "🌙 暗色": "🌙 Dark",
     "高级设置 ▸": "Advanced ▸",
     "高级设置 ▾": "Advanced ▾",
+    "配置 ▾": "Config ▾",
+    "待机 · 点击左上角「▶ 开始自动 VJ」开始输出": "Standby · Click 'Start Auto VJ' above to begin output",
     "检测中…": "Detecting…",
     "（自动切换已停，画面实时）": " (auto switching stopped, preview live)",
     "  [自动]": "  [Auto]",
@@ -597,23 +710,20 @@ ZH2EN = {
         "tracks already removed from the library",
     # ★ 2026-10-30：文案随「清除分析数据」的语义一起改（只清本机算法产物，
     #   码表与导入的曲库分析包一律保留）。中文原文是 key，必须与 ui_main 逐字一致。
-    "将清除**本机曲库的自动分析结果**：指纹、BPM、节拍网格、自动段落。\n"
-    "（包括已从曲库删除、但仍留在指纹库里的历史指纹——删歌后导入包仍在报重复，"
-    "点这里就能清干净。）\n"
+    "将清除本机曲库的自动分析结果：指纹、BPM、节拍网格、自动段落\n"
+    "（同时清理已移出曲库的历史指纹缓存）。\n"
     "以下内容一律保留：\n"
     "  · 音乐文件与曲库列表\n"
     "  · 手工标注（手改的 BPM / 拍锚点 / 段落）\n"
-    "  · **码表**：码表本身与它内嵌曲目的指纹（照常认歌）\n"
-    "  · **导入的曲库分析包**：节拍网格、封面、指纹":
-        "This clears **this machine's auto-analysis**: fingerprints, BPM, beat grid, "
-        "auto sections.\n"
-        "(Including stale fingerprints of songs already removed from the library — "
-        "if imports still report duplicates after deleting tracks, this cleans them.)\n"
+    "  · 码表：码表本身与它内嵌曲目的指纹（照常认歌）\n"
+    "  · 导入的曲库分析包：节拍网格、封面、指纹":
+        "This clears this machine's auto-analysis: fingerprints, BPM, beat grid, "
+        "auto sections (as well as stale fingerprint caches from tracks removed from the library).\n"
         "These are always kept:\n"
         "  · Music files and the library list\n"
         "  · Manual edits (hand-set BPM / beat anchors / sections)\n"
-        "  · **Cue sheets**: the sheet itself and its embedded tracks' fingerprints\n"
-        "  · **Imported library packages**: genres, beat grid, covers, fingerprints",
+        "  · Cue sheets: the sheet itself and its embedded tracks' fingerprints\n"
+        "  · Imported library packages: beat grid, covers, fingerprints",
     "保留手动设置过的曲风": "Keep manually set genres",
     "以下 {} 个素材已在素材库中：": "The following {} clip(s) are already in the library:",
     "确定从素材库移除「{}」吗？\n（图层中的该素材会一并移除，标签与摆位也会清除）":
@@ -1011,8 +1121,8 @@ ZH2EN = {
     "🗂 素材库": "🗂 Library",
     "全屏管理素材：搜索 / 筛选 / 导入 / 打标签（演出台那份原样不动）":
         "Manage clips full-screen: search / filter / import / tag (the Live-page copy stays untouched)",
-    "这里是全屏版素材库，和「🎬 演出台」上那份是同一批素材（那份保持原样）。\n搜索 / 筛选 / 导入 / 右键打标签都在这里做；双击缩略图 = 播放到当前图层。\n⚠ 「拖进图层」只能在演出台做（跨页面拖拽系统不允许）。":
-        "This is the full-screen copy of the media library (same clips as the 🎬 Live page, which stays untouched).\nSearch / filter / import / right-click to tag here; double-click a thumbnail to play it on the current layer.\n⚠ Dragging a clip into a layer only works on the Live page (cross-page drag is not supported by Qt).",
+    "这里是全屏版素材库，和「🎬 演出台」上那份是同一批素材（那份保持原样）。\n搜索 / 筛选 / 导入 / 右键扫描素材都在这里做；双击缩略图 = 播放到当前图层。\n如需将素材拖入指定图层，请切回「🎬 演出台」操作。":
+        "This is the full-screen copy of the media library (same clips as the 🎬 Live page, which stays untouched).\nSearch / filter / import / right-click to scan here; double-click a thumbnail to play it on the current layer.\nTo drag clips directly onto a layer, switch back to the 🎬 Live page.",
     "排序 / 筛选": "Sort / Filter",
     "排序": "Sort",
     "BPM（按节拍网格）": "BPM (from beat grid)",
@@ -1181,15 +1291,14 @@ ZH2EN = {
         "“{}” contains {} track(s) you already have in this library:",
     "　· {}　←　{}（指纹吻合 {:.0f}%）": "　· {}　←　{} (fingerprint match {:.0f}%)",
     # ⚠ key 必须与 `cue_page.SAME_SONG_DETAIL` **逐字一致**（测试会校验）
-    "判定方式：指纹内容比对（不是文件名、也不是 fp_id 签名）。\n"
-    "同一首歌换专辑 / 换容器 / 重新压制后，fp_id 会完全不同，但指纹内容大面积重合。\n"
+    "判定方式：按音频指纹内容比对（不依赖文件名或封装格式）。\n"
+    "同一首歌换专辑、换容器或重新压制后，仍可通过指纹内容大面积重合自动认出。\n"
     "\n"
     "这些歌不会在曲库里重复出现：本机那一条会标上「码表：表名」并用颜色区分\n"
     "（青绿 = 这张表正在演出中，灰 = 未装载）。\n"
     "演出时画面用码表的编排；BPM / 段落仍用本机的分析结果。":
-        "How this is decided: fingerprint content overlap (not file name, not the fp_id signature).\n"
-        "Re-releasing the same song on another album / container / bitrate changes the fp_id, "
-        "but the fingerprints still overlap heavily.\n"
+        "How this is decided: audio fingerprint content overlap (independent of filename or container).\n"
+        "Re-releasing, repackaging, or re-encoding the same track still matches via fingerprint overlap.\n"
         "\n"
         "These tracks are NOT duplicated in the library: the local row is tagged "
         "“Cue sheet: <name>” and colour-coded (teal = that sheet is in the show, grey = not loaded).\n"
@@ -1448,7 +1557,7 @@ ZH2EN.update({
     "这张表有多首歌的编排时，在这里手动指定要跟哪一首（不指定也能用：放歌后会自动认）":
         "If this sheet arranges several songs, pick the one to follow here "
         "(optional — it is recognised automatically once the song plays)",
-    "已装载码表，但**没有绑定曲目** ⇒ 图层不接管（请选一首曲目）。":
+    "已装载码表，但没有绑定曲目 ⇒ 图层不接管（请选一首曲目）。":
         "The cue sheet is loaded but no track is bound, so the layer does not take "
         "over (pick a track first).",
     "已按 {} 命中曲目（{}）。": "Track matched by {} ({}).",
@@ -1461,7 +1570,7 @@ ZH2EN.update({
         "chosen automatically once the song plays.",
     "切换曲目失败：{}": "Failed to switch track: {}",
     "已手动指定曲目：{} — {}。": "Track set manually: {} — {}.",
-    "未选择曲目 ⇒ 已装表但**不接管**（画面仍走普通自动调度）。":
+    "未选择曲目 ⇒ 已装表但不接管（画面仍走普通自动调度）。":
         "No track selected — the sheet is loaded but does not take over "
         "(normal auto scheduling continues).",
     "以下 {} 个文件不是有效的码表包：": "These {} file(s) are not valid cue-sheet packages:",
@@ -1578,11 +1687,121 @@ CATEGORY_EN = {
     "风格": "Style",
 }
 
+ZH2EN.update({
+    "正在备份并整理数据…": "Backing up and organizing data…",
+    "数据迁移": "Data migration",
+    "正在备份与校验：{}（{}/{}）": "Backing up and verifying: {} ({}/{})",
+    "已有实例正在使用此数据目录。": "Another instance is using this data directory.",
+    "请先关闭正在运行的旧版本，再迁移数据。": "Close the running version before migrating data.",
+    "数据迁移失败，原始数据已保留。\n{}": "Data migration failed. Original data was preserved.\n{}",
+    "软件启动时出错，窗口无法打开。\n错误日志：{}\n数据备份：{}": "The application could not open its window.\nError log: {}\nData backups: {}",
+})
+
 _inject_tag_labels()
 
+ZH2EN.update({
+    "伴随分析文件": "Analysis companions",
+    "数据管理": "Data management",
+    "数据管理…": "Data management…",
+    "工程": "Project",
+    "分析伴随文件": "Analysis companion files",
+    "本机数据": "Local data",
+    "新建工程…": "New project…",
+    "打开工程…": "Open project…",
+    "保存工程": "Save project",
+    "另存为工程…": "Save project as…",
+    "打开默认工程": "Open default project",
+    "导入工程包…": "Import project package…",
+    "导出工程包…": "Export project package…",
+    "导出引用包…": "Export references…",
+    "收集素材并导出…": "Collect media and export…",
+    "切换或导入工程后将重启应用；首次载入的显示器保持未绑定，请检查输出设置。": "The app restarts after switching or importing a project. New monitor bindings remain unset; check output settings.",
+    "素材": "Media",
+    "状态": "Status",
+    "原因": "Reason",
+    "写入或重试当前工程伴随文件": "Write or retry project companions",
+    "载入当前工程伴随分析": "Load project companion analyses",
+    "刷新状态": "Refresh status",
+    "打开日志文件夹": "Open log folder",
+    "打开迁移备份文件夹": "Open migration backup folder",
+    "恢复上一次数据切换…": "Restore previous data generation…",
+    "操作已取消，当前工程保持可用。": "Operation cancelled. The current project remains available.",
+    "当前工程：{}\n位置：{}": "Current project: {}\nLocation: {}",
+    "已同步": "Synced",
+    "本机已保存，等待写入": "Saved locally; waiting to write",
+    "修订冲突": "Revision conflict",
+    "工程已保存。": "Project saved.",
+    "保存当前工程并重启以载入所选工程？": "Save the current project and restart to load the selected project?",
+    "以下 {} 项依赖缺失，继续将保留缺失标记：\n{}": "The following {} dependencies are missing. Continue with explicit missing markers?\n{}",
+    "缺失依赖": "Missing dependencies",
+    "已导出：{}\n素材：{}，缺失依赖：{}，缺少指纹的曲目：{}": "Exported: {}\nMedia: {}; missing dependencies: {}; songs without fingerprints: {}",
+    "选择工程收集目录": "Select a folder for the imported project",
+    "重定位素材根目录：{}（取消则尝试原路径）": "Relocate media root: {} (cancel to try original paths)",
+    "导入未激活，暂存目录：{}": "Import not activated. Staging folder: {}",
+    "处理 {} 项：已同步 {}，已复用 {}，待写入 {}，冲突 {}，失败 {}，已取消 {}，未分析 {}，无伴随 {}。": "Processed {} items: synced {}, reused {}, pending {}, conflicts {}, failed {}, cancelled {}, unanalysed {}, missing companions {}.",
+    "错误详情（前 {} 项）：\n{}": "Error details (first {} items):\n{}",
+    "最终保存失败，请保留数据目录并查看日志：\n{}": "Final save failed. Keep the data directory and check the logs:\n{}",
+    "正在处理：{}（{}/{}）": "Processing: {} ({}/{})",
+    "正在提交工程…": "Committing project…",
+    "请先停止演出，再管理工程和分析数据。": "Stop the show before managing projects or analyses.",
+    "后台任务尚未结束，请等待导入和扫描完成。": "Wait for background imports and scans to finish.",
+    "请先关闭 ERLIB 曲库工具，再管理数据。": "Close the ERLIB tool before managing data.",
+    "解决所选修订冲突…": "Resolve selected revision conflict…",
+    "请选择要采用的修订，原修订保留在本机历史中：\n{}": "Choose a revision. Previous revisions remain in local history:\n{}",
+    "采用本机修订": "Use local revision",
+    "采用伴随修订": "Use companion revision",
+    "正在载入音乐伴随分析…": "Loading music companion analyses…",
+    "工程不可用": "Project unavailable",
+    "当前工程文件无法读取。请连接原存储设备、定位工程，或明确选择默认工程。": "The current project cannot be read. Connect its storage device, locate the project, or explicitly open the default project.",
+    "定位工程…": "Locate project…",
+    "{} 个伴随文件未能复用，素材已保留，可在数据管理中重试。\n{}": "{} companion files could not be reused. Media was kept; retry in Data Management.\n{}",
+})
+
 # ★ 2026-10-19：工具提示（含换行/长句）统一在这里补，避免插错到别的字典。
+ZH2EN["实时预览"] = "Live preview"
+ZH2EN["正在校验伴随文件 {}/{}：{}（{}%）"] = "Verifying companion media {}/{}: {} ({}%)"
+ZH2EN["正在导入 {}/{}：{}"] = "Importing {}/{}: {}"
+ZH2EN["导入 {}/{}（%p%）"] = "Imported {}/{} (%p%)"
+ZH2EN["跳过校验"] = "Skip verification"
+ZH2EN["已跳过校验"] = "Verification skipped"
+ZH2EN["仅跳过本次导入的视频内容校验，直接使用已有伴随分析。请确认素材与伴随文件对应；稍后可在数据管理中重新校验。"] = "Skip video content verification for this import and use existing companion analyses. Check that media and companion files match; verify later in Data Management."
+ZH2EN["已跳过内容校验，正在读取已有伴随分析…"] = "Content verification skipped; loading existing companion analyses…"
+ZH2EN["已跳过内容校验，正在导入 {}/{}：{}"] = "Content verification skipped; importing {}/{}: {}"
+ZH2EN["；{} 个素材未校验，可在数据管理中重新校验"] = "; {} media files unverified; verify later in Data Management"
+ZH2EN["未校验（应急导入）"] = "Unverified (emergency import)"
+ZH2EN["缩略图 {}/{}（%p%）"] = "Thumbnails {}/{} (%p%)"
+ZH2EN["缩略图 %p%"] = "Thumbnails %p%"
+ZH2EN["静音播放所选素材，移开鼠标后停止"] = "Play the selected clip silently; move the pointer away to stop"
+ZH2EN["预览缓存已清理"] = "Preview cache cleared"
+
+ZH2EN.update({
+    "选择素材存储目录": "Choose Media Storage Folder",
+    "素材库里的 {} 个素材文件全部找不到。\n\n请连接原素材盘或恢复文件原路径。\n修改素材存储目录仅影响后续导入，不会自动搬移已有素材。\n需要更换路径时，可在数据管理中导入并重定位工程包。": "All {} media files in the library are missing.\n\nReconnect the original media drive or restore the original paths.\nChanging media storage only affects future imports; it does not move existing media.\nTo relocate media, import and relink a project package in Data Management.",
+    "⚠ 有 {} 个素材文件缺失（红框「文件丢失」），请连接原素材盘或检查文件原路径。": "⚠ {} media files are missing (marked in red). Reconnect the original media drive or check their original paths.",
+    "复制或移动导入的素材及代理文件将存放在这里。请选择程序目录之外的位置，升级软件时保留该目录。": "Copied or moved imports and proxy files will be stored here. Choose a folder outside the application directory and keep it when upgrading.",
+    "浏览…": "Browse…",
+    "保存并继续": "Save and Continue",
+    "已有 {} 个素材或代理文件引用。修改存储目录不会搬动这些文件；若它们位于旧程序目录，删除旧版本前请在数据管理中收集素材并导出完整工程包，再导入到独立目录并确认可用。": "There are {} existing media or proxy references. Changing storage does not move these files. If they are in an old application folder, collect and export a complete project package in Data Management before deleting that version, then import it into a separate folder and verify it works.",
+    "正在检查并保存素材存储目录…": "Checking and saving the media storage folder…",
+    "操作已取消，素材存储设置保持不变。": "Cancelled. Media storage settings are unchanged.",
+    "请选择程序目录之外的素材目录，避免删除旧版本时误删素材。": "Choose a media folder outside the application directory so deleting an old version cannot remove your media.",
+    "请输入素材目录的绝对路径，或点击浏览选择目录。": "Enter an absolute media folder path or click Browse to choose a folder.",
+    "无法使用素材目录：{}\n原因：{}": "Cannot use media folder: {}\nReason: {}",
+    "素材存储目录已设置：\n{}\n\n后续复制、移动导入和代理文件将保存到这里，已有素材仍使用原路径。": "Media storage folder set:\n{}\n\nFuture copied or moved imports and proxy files will be saved here. Existing media keeps its original paths.",
+})
+
 ZH2EN["混合模式：决定这一层怎么和下面的层叠在一起。正常=直接盖住；相加=提亮；相减=抠掉黑底；正片叠底=压暗，适合光效/花纹"] = (
     "Blend mode: how this layer stacks on the ones below. "
     "Normal = cover; Add = brighten; Subtract = knock out black; Multiply = darken.")
 ZH2EN["勾选：按画面比例缩放，不够的地方留黑边（不拉伸、不变形）；不勾选：拉伸铺满输出尺寸（填满，但比例不对时会变形）。"] = (
     "On: keep aspect ratio and letterbox (no stretching). Off: stretch to fill the output.")
+ZH2EN["　·　当前 {} 块屏使用独立画面参数"] = "  ·  {} screen(s) currently use custom image parameters"
+ZH2EN["继续导入将跳过重复检测，本机已有的同名或相同曲目不会被自动过滤。\n若需要排查重复检测异常，可在「⋯ 更多 → 导出全部日志…」中查看详细错误。"] = (
+    "Continuing will import without deduplication; existing tracks with the same name or content will not be skipped.\n"
+    "For troubleshooting details, use \"⋯ More → Export All Logs…\".")
+ZH2EN["只作用于前景层（背景层不参与）。只在 drop 段触发；曲目没有能量段落表时不会触发。一对素材跟着段落换：进入新的 drop 段才换下一对，段内一直 A↔B 交替。"] = (
+    "Applies to foreground layers only during drop sections (requires an energy section map). "
+    "Alternates A↔B within each drop and picks a new pair on the next drop.")
+ZH2EN["拖动调整各屏幕的输出位置，点击「应用」生效；取消则放弃本次修改。\n右键点击屏幕可开关「参与输出」；画布尺寸小于布局时会给出提示。"] = (
+    "Drag screens to arrange their output layout and click Apply to commit, or Cancel to discard.\n"
+    "Right-click a screen to toggle Output; a warning appears if the canvas is smaller than the layout.")

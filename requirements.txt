@@ -15,9 +15,11 @@ numpy==2.5.3                 # 全流程数值计算
 SoundCard==0.4.6             # WASAPI 回环 / 麦克风采集
 sounddevice==0.5.6           # 详情页试听播放（PortAudio）
 soundfile==0.14.0            # 音频读写（libsndfile）
-av==18.1.0                   # PyAV：带 alpha 的 DXV / ProRes4444 必须用它，OpenCV 会丢 alpha
+av==18.1.1                   # 18.1.0 已撤回：自定义音频声道布局解码 double free；保留 18.1 补丁线
 opencv-python==4.10.0.84     # 颜色 LUT / 缩放 / 图像处理
 glfw==2.10.2                 # GPU 解码的离屏 OpenGL 上下文（缺它会自动回退软解）
+moderngl==5.13.0             # 独立 GPU 渲染进程，与现有发行版一致
+glcontext==3.1.0             # ModernGL 上下文后端，与现有发行版一致
 cyndilib==0.1.1              # NDI 输出（wheel 内自带 NDI 运行库）
 SpoutGL==0.1.1               # Spout 输出（发给 OBS / Resolume）
 onnxruntime==1.30.0          # Beat This! 小节检测的推理后端

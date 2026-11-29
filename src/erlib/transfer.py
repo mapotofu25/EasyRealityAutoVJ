@@ -12,6 +12,7 @@ r"""erlib 包之间的**传输逻辑** —— 与界面解耦，便于自动化�
 界面里点"导出"只是调一个函数；测试可以直接调同一个函数跑端到端，
 不需要起 GUI —— 否则导出这条链就永远测不到（GUI 难自动化）。
 """
+from app_paths import storage_join
 
 import os
 
@@ -287,7 +288,7 @@ def _import_fingerprints(src, base_dir, sids, on_progress=None, skip=None):
        不写的话：导入完 → 主程序一打开 → 指纹全没了（而且没有任何提示）。
     """
     import sqlite3
-    db = os.path.join(base_dir, "fingerprints.db")
+    db = storage_join(base_dir, "fingerprints.db")
     d = os.path.dirname(db)
     if d and not os.path.isdir(d):
         os.makedirs(d, exist_ok=True)
@@ -360,7 +361,14 @@ def _import_fingerprints(src, base_dir, sids, on_progress=None, skip=None):
     return n
 
 
-def import_into(pkg_path, base_dir, on_progress=None, clear_first=False,
+def import_into(pkg_path, base_dir, on_progress=None, clear_first=False, skip_sids=None):
+    """Validate in isolation; a failed import preserves the existing library."""
+    from erlib.import_transaction import import_staged
+    return import_staged(pkg_path, base_dir, _import_prepared, on_progress=on_progress,
+                         clear_first=clear_first, skip_sids=skip_sids)
+
+
+def _import_prepared(pkg_path, base_dir, on_progress=None, clear_first=False,
                 skip_sids=None):
     """把 `.eravjlib` **并进本机**（演出机侧）。返回统计 dict。
 
@@ -426,10 +434,7 @@ def import_into(pkg_path, base_dir, on_progress=None, clear_first=False,
         # ① 元数据 + 封面
         conn = IL.open_meta(base_dir)
         cd = IL.cover_dir(base_dir)
-        try:
-            os.makedirs(cd, exist_ok=True)
-        except Exception:                                        # noqa: BLE001
-            pass
+        os.makedirs(cd, exist_ok=True)
         n_song = n_cover = n_skip = 0
         # ★ 2026-11-01：网格来自旧算法的首数（只警告，见 docstring）
         n_grid_stale = 0
@@ -458,15 +463,12 @@ def import_into(pkg_path, base_dir, on_progress=None, clear_first=False,
                 if _gv is not None and _gv != cur_grid:
                     n_grid_stale += 1
                 cp = ""
-                try:
-                    cb = src.cover(sid)
-                    if cb:
-                        cp = os.path.join(cd, "%d.jpg" % sid)
-                        with open(cp, "wb") as f:
-                            f.write(cb)
-                        n_cover += 1
-                except Exception:                                # noqa: BLE001
-                    cp = ""
+                cb = src.cover(sid)
+                if cb:
+                    cp = os.path.join(cd, "%d.jpg" % sid)
+                    with open(cp, "wb") as f:
+                        f.write(cb)
+                    n_cover += 1
                 if not cp:
                     # ★ 2026-11-18：新包没封面 ⇒ 清掉旧 sidecar，否则重导入后
                     #   还显示上一版封面。

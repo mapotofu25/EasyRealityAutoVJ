@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Easy Reality AutoVJ 软件入口"""
+from app_paths import storage_join
 import sys
 import os
 import tempfile
 import time
+from pathlib import Path
 
 # ⚠⚠ 必须在**任何模块 import numpy 之前**执行：numpy 用的是 scipy-openblas，
 # 默认按 **CPU 核数**开内部线程池。而这套程序里的矩阵运算全是小规模
@@ -33,9 +35,6 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QFont
 from PySide6.QtCore import Qt, QLockFile
 
-import config
-import theme
-from ui_main import MainWindow
 
 #: 保持打开状态（faulthandler / excepthook 写的就是它），**不能是局部变量**
 _CRASH_FP = None
@@ -58,7 +57,7 @@ def _install_crash_log():
         import traceback
         d = config.app_base_dir()
         os.makedirs(d, exist_ok=True)
-        _CRASH_FP = open(os.path.join(d, "crash.log"), "a", buffering=1,
+        _CRASH_FP = open(storage_join(d, "crash.log"), "a", buffering=1,
                          encoding="utf-8", errors="replace")
         _CRASH_FP.write("\n===== %s 启动 pid=%d =====\n"
                         % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
@@ -66,7 +65,7 @@ def _install_crash_log():
 
         def _hook(tp, val, tb):
             try:
-                with open(os.path.join(d, "error.log"), "a", encoding="utf-8",
+                with open(storage_join(d, "error.log"), "a", encoding="utf-8",
                           errors="replace") as f:
                     f.write("\n===== %s =====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
                     traceback.print_exception(tp, val, tb, file=f)
@@ -120,7 +119,7 @@ def _log_startup(rows):
       （同一个桌面快捷方式可能指向旧 dist），排障时只能靠猜。
     """
     try:
-        path = os.path.join(config.app_base_dir(), "startup_time.log")
+        path = storage_join(config.app_base_dir(), "startup_time.log")
         old = []
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -142,6 +141,7 @@ def _log_startup(rows):
 
 
 def main():
+    global config
     t_all = time.perf_counter()
     # ★ 2026-11-11（现场：主线程 150~600ms 停顿）：GIL 默认 5ms 切换一次。
     #   10 层 QPainter + 解码线程每帧大量短 Python/C 调用时，GUI 要等 5ms 的整数倍
@@ -151,7 +151,6 @@ def main():
     except Exception:                                          # noqa: BLE001
         pass
     marks = []
-    _install_crash_log()      # ★ 必须在最前面：后面任何 import/构造崩了才有栈可查
 
     def mark(label, t0):
         marks.append("%s %.2fs" % (label, time.perf_counter() - t0))
@@ -172,6 +171,36 @@ def main():
     app.setStyle("Fusion")
     font = QFont("Microsoft YaHei UI", 9)
     app.setFont(font)
+    from i18n import T, Tf
+
+    # Acquire before migration; two launch attempts must not migrate/write independently.
+    from app_paths import data_root
+    data_root().mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(data_root() / "application.lock"))
+    if not lock.tryLock(1000):
+        QMessageBox.information(None, "Easy Reality AutoVJ", T("已有实例正在使用此数据目录。"))
+        return
+    legacy_lock = None
+    if getattr(sys, "frozen", False):
+        legacy_lock = QLockFile(os.path.join(tempfile.gettempdir(), "EasyRealityAutoVJ.lock"))
+        if not legacy_lock.tryLock(1000):
+            QMessageBox.information(None, "Easy Reality AutoVJ", T("请先关闭正在运行的旧版本，再迁移数据。"))
+            return
+    try:
+        from startup_data import prepare_data
+        suite_lock = QLockFile(str(data_root() / "erlib.lock"))
+        if not suite_lock.tryLock(0):
+            raise ValueError(T("请先关闭 ERLIB 曲库工具，再管理数据。"))
+        try:
+            prepare_data(app, legacy_lock_held=True)
+        finally:
+            suite_lock.unlock()
+    except Exception as exc:
+        QMessageBox.critical(None, "Easy Reality AutoVJ", Tf("数据迁移失败，原始数据已保留。\n{}", exc))
+        raise SystemExit(1)
+    import config
+    import theme
+    _install_crash_log()
 
     # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，
     #   绝不影响启动（打包后从 _MEIPASS/assets 取，源码运行从项目根 assets/ 取）。
@@ -186,9 +215,25 @@ def main():
 
     # 主题（亮/暗），读用户上次选择
     t = time.perf_counter()
-    cfg = config.Config()
+    from state_store import StateStore
+    from project_lifecycle import recover_active_project
+    startup_store = StateStore(Path(config.app_base_dir()))
+    try:
+        cfg = recover_active_project(startup_store, startup_store.load())
+    except InterruptedError:
+        return
+    except Exception as exc:
+        QMessageBox.critical(None, T("工程不可用"), str(exc))
+        return
+    cfg.setdefault("theme", config.DEFAULTS["theme"])
     theme.apply(app, cfg["theme"])
     mark("配置", t)
+
+    from i18n import set_lang
+    from media_storage_ui import prepare_startup_library
+    set_lang(cfg.get("lang") or "zh")
+    if not prepare_startup_library(startup_store, cfg):
+        return
 
     # 预热 PyAV：第一次 import av 要 ~65ms，如果等到切到 alpha 素材时再导入，
     # 那一下就会卡在渲染线程上（切换卡顿）。启动时先付掉这个钱。
@@ -212,11 +257,7 @@ def main():
         splash = None
     mark("启动画面", t)
 
-    # 临时副本回收（防磁盘泄漏）：**必须在单实例锁之前**！否则「已有实例在跑」时
-    # 走到下面的 `sys.exit(0)` 会**直接跳过清扫** —— 实测因此遗留 13GB 孤儿副本
-    # （第二实例从不清理、第一实例早就跑过清扫点了）。
-    # 清理是**纯删过期文件**（TTL 外），无副作用、不需要任何独占；被占用/太新的副本
-    # 优雅跳过。失败静默、绝不影响启动。
+    # 获得数据根独占后回收本机过期临时副本；占用中的素材仍由清理器跳过。
     t = time.perf_counter()
     try:
         from media_manager import cleanup_stale_ascii_copies
@@ -226,33 +267,15 @@ def main():
         pass
     mark("临时副本清理", t)
 
-    # 单实例锁：启动加载模型需要十几秒，期间重复双击会开出一堆窗口。
-    # 上次被强杀/崩溃后锁文件可能残留 → 先试一次，失败就把**残留锁**删掉再试，
-    # 避免出现「有进程有锁、但永远起不来、也没有窗口」的死局。
-    t = time.perf_counter()
-    lock = QLockFile(os.path.join(tempfile.gettempdir(), "EasyRealityAutoVJ.lock"))
-    lock.setStaleLockTime(5000)
-    if not lock.tryLock(1000):
-        if lock.removeStaleLockFile() and lock.tryLock(1000):
-            pass
-        else:
-            if splash is not None:
-                splash.close()
-            QMessageBox.information(
-                None, "已在运行",
-                "Easy Reality AutoVJ 已经在运行中（启动加载需要一些时间，请看任务栏）。\n"
-                "如确认没有窗口，可在任务管理器结束 EasyRealityAutoVJ.exe 后重试。")
-            sys.exit(0)
-    mark("单实例锁", t)
-
     # 启动阶段任何异常都不能「悄悄退出」：写日志 + 弹窗，否则用户只看到
     # 「任务管理器里有进程，但没有窗口，过一会儿自己关了」。
     t = time.perf_counter()
     try:
+        from ui_main import MainWindow
         win = MainWindow()
     except Exception:
         import traceback
-        log = os.path.join(config.app_base_dir(), "startup_error.log")
+        log = storage_join(config.app_base_dir(), "startup_error.log")
         try:
             with open(log, "a", encoding="utf-8") as f:
                 f.write("[%s]\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -263,10 +286,8 @@ def main():
             splash.close()
         QMessageBox.critical(
             None, "启动失败",
-            "软件启动时出错，窗口无法打开。\n\n"
-            "错误详情已写入：\n%s\n\n"
-            "常见原因：素材库/配置数据异常。可以先把下面这个文件改名后重试：\n"
-            "%%LOCALAPPDATA%%\\AutoVJ\\config.json（会以默认设置启动）" % log)
+            Tf("软件启动时出错，窗口无法打开。\n错误日志：{}\n数据备份：{}",
+               log, data_root() / "backups"))
         sys.exit(1)
     mark("主窗口", t)
 
@@ -352,7 +373,12 @@ def main():
         _QT.singleShot(0, _do_open_out_window)
     mark("合计", t_all)
     _log_startup(marks)
-    sys.exit(app.exec())
+    code = app.exec()
+    request = getattr(win, "_data_request", None)
+    if request is not None:
+        from project_lifecycle import finish_request
+        finish_request(app, win, request, lock, legacy_lock)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

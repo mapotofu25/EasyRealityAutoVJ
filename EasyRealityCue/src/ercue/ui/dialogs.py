@@ -38,7 +38,7 @@ def report_text(report) -> str:
     if not lines:
         return "检查通过：没有发现缺素材 / 超长的问题。"
     if report.blocking:
-        lines.insert(0, "⚠ 发现会**阻止导出**的问题（缺素材）。")
+        lines.insert(0, "⚠ 发现会阻止导出的问题（缺素材）。")
     return "\n".join(lines)
 
 
@@ -100,7 +100,7 @@ class ExportCheckDialog(QDialog):
             txt.setStyleSheet("color:%s;" % theme.c("missing"))
         v.addWidget(txt)
 
-        embed_hint = QLabel("素材会一起打包进 .ercue（别人换机也能打开）。")
+        embed_hint = QLabel('素材将嵌入 .ercue 包。')
         embed_hint.setWordWrap(True)
         embed_hint.setStyleSheet("color:%s;" % theme.c("fg_dim"))
         v.addWidget(embed_hint)

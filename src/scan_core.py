@@ -23,6 +23,8 @@ r"""曲库扫描核心（**与 ERLIB 曲库分析逐字同口径**）。
 """
 
 from __future__ import annotations
+from app_paths import data_root
+from app_paths import storage_join
 
 import io
 import json
@@ -62,8 +64,7 @@ def seg_mode():
     m = (os.environ.get("ERLIB_SEG_MODE") or "").strip().lower()
     if not m:
         try:
-            sp = os.path.join(os.environ.get("LOCALAPPDATA") or "",
-                              "AutoVJ", "erlib_settings.json")
+            sp = storage_join(str(data_root()), "erlib_settings.json")
             with io.open(sp, "r", encoding="utf-8") as f:
                 m = str((json.load(f) or {}).get("seg_mode") or "").strip().lower()
         except Exception:                                        # noqa: BLE001

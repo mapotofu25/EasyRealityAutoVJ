@@ -773,7 +773,7 @@ def _read_json_text(path):
         return f.read(), None
 
 
-def load(path, media_dir=None, meta_only=False):
+def load(path, media_dir=None, meta_only=False, *, media_overrides=None):
     """读 `.ercue`（也接受裸 `cuesheet.json`）。
 
     返回 (sheet, info)：
@@ -800,6 +800,7 @@ def load(path, media_dir=None, meta_only=False):
         #   连 zip 名单都不再读一次；`sheet.thumbs` 保持 `{}`（= 没有缩略图）。
         return sheet, {"warnings": [], "missing_media": [], "present_media": {},
                        "embedded": bool(embed_dir and os.path.isdir(embed_dir))}
+    embedded_media = extract_media(path, embed_dir) if embed_dir and os.path.isdir(embed_dir) else {}
     # ★ 可选：包内 `thumbs/<clip_id>.png` ⇒ `<包路径>.thumbs/`（幂等，见 extract_thumbs）。
     #   任何异常（权限/坏包/磁盘满）都只意味着"没有缩略图"：`{}`，**绝不抛**。
     #   ⚠ 只有 zip 包才有内嵌目录这一约定；裸 `cuesheet.json` ⇒ 无缩略图。
@@ -811,43 +812,33 @@ def load(path, media_dir=None, meta_only=False):
     # ★ 搜索目录（优先级从高到低）：包内解出的 `<pkg>.media/` → 用户配置的 media_dir
     #   → 包所在目录。见 `check_media` 的说明（现场 `sub=3/1` 就是这条惹的）。
     _dirs = []
-    if embed_dir and os.path.isdir(embed_dir):
-        _dirs.append(embed_dir)
-    if media_dir and media_dir not in _dirs:
+    if media_dir and media_dir != embed_dir and media_dir not in _dirs:
         _dirs.append(media_dir)
     _pdir = os.path.dirname(os.path.abspath(path))
     if _pdir and _pdir not in _dirs:
         _dirs.append(_pdir)
     missing, present = check_media(sheet, _dirs or None)
+    for media in sheet.media:
+        if media.name in embedded_media:
+            present[media.clip_id] = embedded_media[media.name]
+            if media.name in missing:
+                missing.remove(media.name)
+    if media_overrides:
+        for media in sheet.media:
+            override = media_overrides.get(media.name)
+            if override and os.path.isfile(override):
+                present[media.clip_id] = override
+                if media.name in missing:
+                    missing.remove(media.name)
     warn, miss = capability_report(sheet, missing_media=missing)
     return sheet, {"warnings": warn, "missing_media": miss, "present_media": present,
                    "embedded": bool(embed_dir and os.path.isdir(embed_dir))}
 
 
 def extract_media(pkg_path, dest_dir):
-    """把包内 `media/` 解到 `dest_dir`，返回 {basename: path}。
-
-    ★ 幂等由**调用方**保证（目标目录已存在且非空 ⇒ 直接复用）——
-      与 Cue 端 `_extract_embedded_media` 同一约定。
-    """
-    out = {}
-    os.makedirs(dest_dir, exist_ok=True)
-    with zipfile.ZipFile(pkg_path) as z:
-        for n in z.namelist():
-            if not n.startswith(MEDIA_DIR + "/") or n.endswith("/"):
-                continue
-            base = os.path.basename(n)
-            if not base:
-                continue
-            dst = os.path.join(dest_dir, base)
-            with z.open(n) as src, open(dst, "wb") as f:
-                while True:
-                    b = src.read(1 << 20)
-                    if not b:
-                        break
-                    f.write(b)
-            out[base] = dst
-    return out
+    """Extract current embedded members, retaining only verified cache hits."""
+    from cue_media_cache import extract_cached
+    return extract_cached(pkg_path, dest_dir)
 
 
 #: 缩略图只接受这种扩展名（大小写不敏感）—— 包内混进 `a.jpg` 一律忽略

@@ -16,10 +16,11 @@
 
   而离线的 `beatgrid.analyze_bpm_only`（全频 onset + 两级细扫 + 网格集中度）
   在同一段音频上稳定给 **190.1**（连续 300 次一次没跳）。
-  ⇒ 让它当**锚点**，只用来驱动「素材播放倍速」，**不碰拍钟**。
+  ⇒ 让它当**锚点**驱动「素材播放倍速」。高于 200 BPM 的锚点经新鲜度与
+    谐波一致性检查后，也可纠正实时估计器的半速锁定和拍钟（见 audio_engine）。
 
 ★ 设计约束（用户 2026-11-02 追问性能/泄漏后定的）：
-  · **按需触发**，不是定时轮询：稳态（实时值跟得上）时一次都不跑；
+  · 启动使用有限的短窗确认，随后按需分析并保留长窗口及稳态兜底校准；
   · 单发：上一轮没跑完就跳过，绝不排队（避免 CPU 紧张时堆积）；
   · 任何异常只记账，**绝不退出线程**（一次失败 ≠ 永久失效）；
   · 采集线程只做一次 `mean` + 环形缓冲写（~几微秒），分析全在本线程；
@@ -55,11 +56,16 @@ class BpmAnchor(threading.Thread):
         self._buf = np.zeros(self._cap, dtype=np.float32)
         self._pos = 0
         self._filled = 0
+        self._epoch = state.analysis_epoch
+        self._preview_stage = 0
+        self._preview_sec = 0.0
+        self._full_done = False
         self._lk = threading.Lock()       # 只护「写」与「取快照」，持锁时间是微秒级
 
         self._stop = threading.Event()
         self._last_t = 0.0                # 上次成功分析的墙钟
         self._last_req = 0.0
+        self._follow_last_t = 0.0
         self.runs = 0                     # 成功次数（诊断）
         self.last_error = ""              # 最近一次异常（诊断）
         self.last_bpm = 0.0
@@ -76,6 +82,16 @@ class BpmAnchor(threading.Thread):
             if n <= 0:
                 return
             with self._lk:
+                epoch = self.state.analysis_epoch
+                if epoch != self._epoch:
+                    self._epoch = epoch
+                    self._pos = self._filled = 0
+                    self._last_t = self._last_req = 0.0
+                    self._follow_last_t = 0.0
+                    self._preview_stage = 0
+                    self._full_done = False
+                if self.state.silent_sec >= 3.0:
+                    return  # Do not fill a fresh playback window with stopped audio.
                 if n >= self._cap:
                     self._buf[:] = a[-self._cap:]
                     self._pos = 0
@@ -118,11 +134,23 @@ class BpmAnchor(threading.Thread):
 
     def _due(self, now_wall):
         st = self.state
+        if st.analysis_epoch != self._epoch or st.silent_sec >= 3.0:
+            return False, ""
         req = float(getattr(st, "anchor_req", 0.0) or 0.0)
         # ★ 必须接近满窗（95%）：短窗会算出另一个 BPM（实测 20s→152 / 30s→190）
         ready = self._filled >= int(self.win_sec * self.sr * 0.95)
         if not ready:
+            stages = (8.0, 12.0, 20.0)
+            if (self._preview_stage < len(stages)
+                    and stages[self._preview_stage] < self.win_sec
+                    and self._filled >= stages[self._preview_stage] * self.sr
+                    and (self._last_t <= 0 or now_wall - self._last_t >= self.min_gap)):
+                self._preview_sec = stages[self._preview_stage]
+                self._preview_stage += 1
+                return True, "preview"
             return False, ""
+        if not self._full_done and (self._last_t <= 0 or now_wall - self._last_t >= self.min_gap):
+            return True, "full"
         if req > self._last_req:
             if (now_wall - self._last_t) < self.min_gap:
                 return False, ""           # 防抖：刚跑过就等一等
@@ -135,33 +163,90 @@ class BpmAnchor(threading.Thread):
         return False, ""
 
     # ------------------------------------------------------------------ 分析
-    def analyze_once(self):
+    def follow_due(self, now_wall):
+        st = self.state
+        return (st.analysis_epoch == self._epoch and st.bpm_locked and st.silent_sec < 3
+                and self._filled >= 6*self.sr
+                and (now_wall < self._follow_last_t or now_wall-self._follow_last_t >= 2.0)
+                and time.perf_counter()-st.tempo_pulse_at > 2.5)
+
+    def follow_once(self):
+        """A bounded local scan in this worker; never run in the capture thread."""
+        import beatgrid as BG
+        from tempo_follow import grid_tempo
+
+        self._follow_last_t = time.time()
+        st, epoch = self.state, self._epoch
+        sid = st.recognized_song_id
+        if epoch != st.analysis_epoch or not st.bpm_locked or st.silent_sec >= 3:
+            return 0.0
+        snap = self._snapshot(int(6*self.sr))
+        if len(snap) < int(6*self.sr):
+            return 0.0
+        mono, _ = BG.resample(snap, self.sr, BG.SR_TARGET)
+        bpm = grid_tempo(BG.features(mono, BG.SR_TARGET), st.bpm)
+        if not st.lock.acquire(timeout=.2):
+            self.last_error = "follow_publish_lock_timeout"
+            return 0.0
+        try:
+            if (self._stop.is_set() or epoch != st.analysis_epoch
+                    or sid != st.recognized_song_id or not st.bpm_locked):
+                return 0.0
+            st.tempo_observation = (bpm, time.perf_counter())
+        finally:
+            st.lock.release()
+        return bpm
+
+    def analyze_once(self, *, preview=False):
         """跑一次（同步，供测试直接调用）。返回 bpm 或 0。"""
         import beatgrid as BG
 
-        snap = self._snapshot(int(self.win_sec * self.sr))
+        song_id = getattr(self.state, "recognized_song_id", -1)
+        epoch = self._epoch
+        if epoch != self.state.analysis_epoch:
+            self.last_error = "analysis_cancelled"
+            return 0.0
+        window_sec = self._preview_sec if preview else self.win_sec
+        snap = self._snapshot(int(window_sec * self.sr))
         # ★ 同上：窗口不足 90% 一律不算（宁可不给，也不给一个窗口不够的错值）
-        if len(snap) < int(self.win_sec * self.sr * 0.9):
+        if window_sec <= 0 or len(snap) < int(window_sec * self.sr * 0.9):
             self.last_error = "window_short: %.1fs" % (len(snap) / float(self.sr))
             return 0.0
         m22, _sr = BG.resample(snap, self.sr, BG.SR_TARGET)       # ⚠ 返回元组
-        bpm = float(BG.analyze_bpm_only(m22, BG.SR_TARGET) or 0.0)
+        if preview:
+            # Short windows only publish independently supported fast pulses;
+            # the known ambiguous 190 BPM case still needs the full window.
+            f = BG.features(m22, BG.SR_TARGET)
+            peaks = BG.scan_bpm(f, BG.onset_env(f, "mix"), topk=8)
+            bpm = float(BG.fast_feature_bpm(f, peaks) or 0.0)
+        else:
+            bpm = float(BG.analyze_bpm_only(m22, BG.SR_TARGET) or 0.0)
         now = time.time()
-        if not (55.0 <= bpm <= 225.0):
+        if not (BG.BPM_MIN <= bpm <= BG.BPM_MAX):
             self.last_error = "out_of_range: %.1f" % bpm
             return 0.0
         try:
             live = float(getattr(self.state, "bpm", 0.0) or 0.0)
         except (TypeError, ValueError):
             live = 0.0
-        self.last_bpm = bpm
-        self.runs += 1
-        self._last_t = now
+        if not self.state.lock.acquire(timeout=.2):
+            self.last_error = "publish_lock_timeout"
+            return 0.0
         try:
+            if (self._stop.is_set() or epoch != self.state.analysis_epoch
+                    or song_id != getattr(self.state, "recognized_song_id", -1)):
+                self.last_error = "analysis_cancelled"
+                return 0.0
             self.state.bpm_anchor = bpm
             self.state.bpm_anchor_t = now
-        except Exception as e:                                    # noqa: BLE001
-            self.last_error = "publish: %s" % e
+        finally:
+            self.state.lock.release()
+        self.last_bpm = bpm
+        if not preview:
+            self._full_done = True
+        self.runs += 1
+        self._last_t = now
+        self.last_error = ""
         # 取证一行（现场可 grep；失败绝不影响主流程）
         try:
             from energy_log import log_capture_event
@@ -187,10 +272,12 @@ class BpmAnchor(threading.Thread):
             pass
         while not self._stop.wait(self.tick):
             try:
+                if self.follow_due(time.time()):
+                    self.follow_once()
                 good, why = self._due(time.time())
                 if not good:
                     continue
-                self.analyze_once()
+                self.analyze_once(preview=(why == "preview"))
             except Exception as e:                                # noqa: BLE001
                 # ★ 绝不能退出：一次失败只是这一轮没更新（铁律 0）
                 self.last_error = "%s: %s" % (type(e).__name__, e)

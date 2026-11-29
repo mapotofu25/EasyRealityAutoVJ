@@ -179,7 +179,7 @@ class PropsPanel(QWidget):
 
         # ★★ 入点 / 出点（旧实现从未做出的功能）
         self.sp_src_in = _dspin(0, 100000, 2, 0.1, " 秒")
-        self.sp_src_in.setToolTip("素材从第几秒开始用（旧实现从未做出的功能）")
+        self.sp_src_in.setToolTip("素材从第几秒开始用")
         self.sp_src_in.valueChanged.connect(self._on_edit)
         add("入点", self.sp_src_in)
 
@@ -341,7 +341,7 @@ class PropsPanel(QWidget):
         self.le_run = ro("段落")
         self.le_item_id = ro("片段 ID")
         self.le_run.setToolTip(
-            "相邻且**渲染设置完全相同**的片段会自动连成一段：\n"
+            "相邻且渲染设置完全相同的片段会自动连成一段：\n"
             "段内不淡入不淡出（硬接），只有段首淡入、段尾淡出。\n"
             "想让两段之间真的切一次，改其中一个属性（混合/大小/变速…）即可断开。")
 

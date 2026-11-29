@@ -1,10 +1,19 @@
 # -*- coding: utf-8 -*-
 """素材导入与管理：扫描、缩略图缓存、视频/GIF/图片播放器"""
+from app_paths import storage_join
 import os
 import time
 import random
 import threading
 import _thread
+import logging
+import uuid
+from frame_sampling import FrameSampler
+from thumbnail_generation import (ALPHA_PIXFMT_MARKS as _ALPHA_PIXFMT_MARKS,
+                                  ALPHA_SCAN_FRAMES as _ALPHA_SCAN_FRAMES,
+                                  ALPHA_SCAN_STEP as _ALPHA_SCAN_STEP,
+                                  sample_fractions, save_video_thumbnail)
+from thumbnail_jobs import generate_thumbnails
 import numpy as np
 
 from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer
@@ -73,19 +82,6 @@ def set_decode_fps_cap(fps):
         pass
 
 
-def _pace_fps(src_fps):
-    """解码节拍 = min(素材 fps, 全局上限)。上限为 0 时逐值同改前。"""
-    try:
-        f = float(src_fps or 0.0)
-    except (TypeError, ValueError):
-        f = 30.0
-    cap = float(DECODE_FPS_CAP or 0.0)
-    if cap > 0.0:
-        f = min(f, cap)
-    return max(1.0, f)
-
-
-
 def _qimage_owned(arr, w, h, qfmt):
     """用 numpy 像素缓冲区建 QImage，**不再整幅 copy**。
 
@@ -126,7 +122,7 @@ def premultiply_for_compose(img):
 
 
 from config import app_base_dir
-THUMB_DIR = os.path.join(app_base_dir(), "thumbs")
+THUMB_DIR = storage_join(app_base_dir(), "thumbs")
 os.makedirs(THUMB_DIR, exist_ok=True)
 
 
@@ -568,18 +564,17 @@ class MediaItem:
         return out
 
     def _thumb_path(self, ext=None):
-        import hashlib
-        h = hashlib.md5(f"{self.path}|{int(self.mtime)}".encode("utf-8")).hexdigest()[:16]
+        from thumbnail_cache import cache_path
         if ext is None:
             # 图片/GIF 用 PNG 以保留透明通道（预览区要画棋盘格）
             ext = ".png" if self.kind in ("image", "gif") else ".jpg"
-        return os.path.join(THUMB_DIR, h + ext)
+        return str(cache_path(self.path, self.mtime, THUMB_DIR, ext))
 
     def ensure_thumbnail(self):
         """取中间帧，避免黑帧；已缓存则直接返回。
         带 alpha 的视频用 PyAV 取帧存 PNG（保留透明，预览画棋盘格）；
         旧版生成的 JPG 缩略图丢 alpha，探测到 alpha 后会被自动替换。
-        图片用 Qt 读取（支持中文路径），视频走 OpenCV（非 ASCII 路径先复制临时副本）。
+        图片用 Qt 读取，视频直接用 PyAV 读取中文路径；OpenCV 仅作失败兜底。
 
         ⚠⚠ **主线程上只准读缓存，不准生成、也不准探测 alpha**（2026-09-26 现场卡死的根因）：
         本函数会被 `icon()` / `pixmap()` 调用，而图层行填充与素材墙都在**主线程**走这条路。
@@ -589,6 +584,21 @@ class MediaItem:
         主线程先返回现有缓存或空串，等后台完成后由 `refresh_grid` 刷新。
         """
         on_main = threading.current_thread() is threading.main_thread()
+        if not on_main:
+            try:
+                self.resolve_thumb(validate=True)
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Cannot repair thumbnail cache for %s: %s", self.path, exc)
+                return ""
+        if (self.kind == "video" and not on_main and not getattr(self, "_thumbnail_companion_checked", False)
+                and not os.path.exists(self.thumb) and not os.path.exists(self._thumb_path(".png"))):
+            from thumbnail_cache import restore_companion
+            self._thumbnail_companion_checked = True
+            restored = restore_companion(self.path, app_base_dir())
+            if restored:
+                self.thumb = str(restored)
+                self._av_no_alpha = restored.suffix == ".jpg"
+                return self.thumb
         if self.kind == "video":
             png = self._thumb_path(".png")
             if os.path.exists(png):          # PNG 优先：alpha 视频的正确缩略图
@@ -640,21 +650,27 @@ class MediaItem:
                         img = img.scaledToWidth(320, Qt.SmoothTransformation)
                     img.save(self.thumb, "PNG")
                 return self.thumb if os.path.exists(self.thumb) else ""
-            src = _ascii_safe_path(self.path)
             if self.kind == "video":
-                avmod, has = _av_probe_alpha(self.path)
-                if has:
-                    if self._make_av_thumb(avmod, png):
-                        self.thumb = png
-                        return self.thumb
+                try:
+                    self.thumb, self.duration, has = save_video_thumbnail(
+                        self.path, self.thumb, png, has_alpha=self._has_alpha)
+                    self._has_alpha = has
+                    self._av_no_alpha = not has
+                    return self.thumb
+                except Exception:
+                    logging.getLogger(__name__).exception("PyAV thumbnail failed for %s", self.path)
+                    if self._has_alpha:
+                        return ""  # Never replace a known transparent thumbnail with an opaque JPEG.
+                src = _ascii_safe_path(self.path)
                 self._av_no_alpha = True
                 cap = cv2.VideoCapture(src)
-                self.duration = cap.get(cv2.CAP_PROP_FRAME_COUNT) / max(cap.get(cv2.CAP_PROP_FPS), 1)
-                n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                frame = self._pick_video_frame(cap, n)
-                cap.release()
+                try:
+                    self.duration = cap.get(cv2.CAP_PROP_FRAME_COUNT) / max(cap.get(cv2.CAP_PROP_FPS), 1)
+                    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    frame = self._pick_video_frame(cap, n)
+                finally:
+                    cap.release()
                 if frame is not None:
-                    frame = cv2.resize(frame, (320, 180)) if frame.shape[1] > 320 else frame
                     cv2.imwrite(self.thumb, frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
         except Exception as e:
             print("thumb fail", self.path, e)
@@ -667,115 +683,36 @@ class MediaItem:
         全被过滤时回退选 std 最大的一帧。"""
         if n <= 0:
             return None
-        if n <= 12:
-            positions = list(range(n))
-        else:
-            step = n / 12.0
-            positions = [int(step * (k + 0.5)) for k in range(12)]
         best, best_score, fallback, fb_score = None, -1.0, None, -1.0
-        for idx in positions:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, idx))
-            ok, f = cap.read()
-            if not ok or f is None:
-                continue
-            mean = float(f.mean())
-            std = float(f.std())
-            if std > fb_score:
-                fb_score, fallback = std, f
-            if mean < 4 or mean > 251:          # 纯黑/纯白帧跳过
-                continue
-            score = std + min(mean, 255.0 - mean) * 0.4
-            if score > best_score:
-                best_score, best = score, f
+        for fractions in sample_fractions():
+            for idx in dict.fromkeys(min(n - 1, int(n * part)) for part in fractions):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, idx))
+                ok, f = cap.read()
+                if not ok or f is None:
+                    continue
+                if f.shape[1] > 320:
+                    f = cv2.resize(f, (320, max(1, round(f.shape[0] * 320 / f.shape[1]))))
+                mean = float(f.mean())
+                std = float(f.std())
+                if std > fb_score:
+                    fb_score, fallback = std, f
+                if mean < 4 or mean > 251:
+                    continue
+                score = std + min(mean, 255.0 - mean) * 0.4
+                if score > best_score:
+                    best_score, best = score, f
+            if best is not None and fb_score > 2:
+                break
         return best if best is not None else fallback
 
-    def _eval_alpha_frame(self, arr, best, best_score):
-        """对一帧 bgra ndarray 打分，返回 (best, best_score)。抽成方法便于两处复用。"""
-        alpha = arr[..., 3]
-        al = float((alpha > 16).mean())          # 非透明像素占比
-        if al > 0:
-            std = float(arr[..., :3].std())      # RGB 内容丰富度
-            score = al * 100.0 + std             # alpha 覆盖率优先 + 内容
-            if score > best_score:
-                return np.ascontiguousarray(arr), score
-        return best, best_score
-
     def _make_av_thumb(self, avmod, png_path):
-        """带 alpha 视频：采样多个时间点，选 alpha 内容最丰富的一帧存 PNG（保留透明）。
-
-        ⚠⚠ **核心修复（qtrle alpha 误判根因）**：
-        1) PyAV 18.1.0 对 **qtrle** 素材在 `c.seek(..., any_frame=True)` 后解码会抛
-           `[Errno 1094995529] Invalid data found ... avcodec_send_packet()`（实测 12/12 采样点全废）。
-           故 seek 改 **`any_frame=False`**（实测 OK）。`any_frame=True` 会依赖「最近可解帧」
-           的近似 seek，对只含关键帧的 qtrle 会落到不可解位置。
-        2) **兜底**：若 seek 后取帧仍抛异常，**回退到「从头顺序解码到目标帧号」**
-           （实测 25/75/125 帧都能正常取到 bgra 带 alpha），而不是 `continue` 跳过整个采样点
-           —— 原来 12 个点全废导致整体返回 False、PNG 缩略图从未生成。
-           顺序解码**有上限**：最多推进到**最后一个采样点**就停，绝不把整片解完（大素材会慢）。
-           每个采样点顺序解码间**复用同一容器位置**（已过帧不再回头 seek），整体线性一遍。
-        """
-        from fractions import Fraction
-        c = avmod.open(self.path, metadata_errors="replace")
+        """Legacy alpha migration uses the same bounded sampler as new imports."""
         try:
-            st = c.streams.video[0]
-            n = int(st.frames or 0)
-            fps = max(float(st.average_rate or 30.0), 1.0)
-            self.duration = n / fps
-            step = max(1.0, n / 12.0)
-            mids = [int(step * (k + 0.5)) for k in range(12)]
-            last_mid = mids[-1] if mids else 0
-            best, best_score = None, -1.0
-            # 顺序解码游标：记录「已经解到的帧号 + 容器当前是否停在可续解位置」。
-            seq_next = 0        # 下一次顺序解码应从第几帧开始
-            for mid in mids:
-                got = False
-                # (A) 首选：seek 到采样点（any_frame=False，qtrle 可解）
-                try:
-                    pts = int(Fraction(mid, 1) / Fraction(st.average_rate) / Fraction(st.time_base))
-                    c.seek(pts, stream=st, any_frame=False)
-                    for f in c.decode(video=0):
-                        arr = f.to_ndarray(format="bgra")
-                        best, best_score = self._eval_alpha_frame(arr, best, best_score)
-                        got = True
-                        break                    # 每个采样点只取一帧
-                except Exception:
-                    got = False
-                if got:
-                    continue
-                # (B) 兜底：从头（或上次顺序位置）顺序解码到目标帧号，最多推进到最后一个采样点。
-                try:
-                    if seq_next == 0:
-                        c.seek(0, stream=st)     # 回到开头再顺序推进
-                    k = seq_next
-                    for f in c.decode(video=0):
-                        if k >= mid:
-                            arr = f.to_ndarray(format="bgra")
-                            best, best_score = self._eval_alpha_frame(arr, best, best_score)
-                            k += 1
-                            break
-                        k += 1
-                        if k > last_mid:         # 已到最后采样点，别再解完整个片子
-                            break
-                    seq_next = k
-                except Exception:
-                    seq_next = mid + 1           # 兜底也失败 → 标记已过该点，避免死循环
-                    continue
-            if best is None:
-                return False
-            h, w = best.shape[:2]
-            img = QImage(best.data, w, h, 4 * w, QImage.Format_ARGB32).copy()
-            if img.width() > 320:
-                img = img.scaledToWidth(320, Qt.SmoothTransformation)
-            img.save(png_path, "PNG")
-            return os.path.exists(png_path)
-        except Exception as e:
-            print("av thumb fail", self.path, e)
+            _, self.duration, _ = save_video_thumbnail(self.path, self.thumb, png_path, has_alpha=True)
+            return True
+        except Exception:
+            logging.getLogger(__name__).exception("Alpha thumbnail failed for %s", self.path)
             return False
-        finally:
-            try:
-                c.close()
-            except Exception:
-                pass
 
     #: 缩略图存在性缓存：path -> (ts, 结果)。每次点选屏会查上百次，
     #: 缓存 5 秒足够（转码完成后的新缩略图最多 5 秒内可见）。
@@ -796,7 +733,7 @@ class MediaItem:
         MediaItem._THUMB_CACHE[path] = (now, ok)
         return ok
 
-    def resolve_thumb(self):
+    def resolve_thumb(self, *, validate=False):
         """返回**磁盘上确实存在**的缩略图路径（没有则 None），并顺手修正 self.thumb。
 
         ⚠ 不能只信 `self.thumb`：实例刚建时它是按默认扩展名猜的
@@ -805,15 +742,24 @@ class MediaItem:
         指着 `xxx.jpg` → 「文件不存在」→ 格子里只有文字没有图。
         实测用户素材库：164 个里 49 个 alpha .mov 就是这种情况（用户报「部分素材的图不见了」）。
         """
-        t = self.thumb
-        if t and self._exists_cached(t):
-            return t
-        for ext in (".png", ".jpg"):
-            p = self._thumb_path(ext)
-            if self._exists_cached(p):
-                self.thumb = p
-                return p
-        return None
+        # Workers validate actual pixels; GUI callers only look up existing cache files.
+        found = None
+        for path in dict.fromkeys((self.thumb, self._thumb_path(".png"), self._thumb_path(".jpg"))):
+            if not path or not (os.path.isfile(path) if validate else self._exists_cached(path)):
+                continue
+            if validate and QImage(path).isNull():
+                os.remove(path)  # Only derived thumbnail cache files, never source media.
+                self._THUMB_CACHE.pop(path, None)
+                self._thumbnail_companion_checked = False
+                logging.getLogger(__name__).warning("Removed unreadable thumbnail %s for %s", path, self.path)
+                continue
+            if not validate:
+                self.thumb = path
+                return path
+            found = found or path
+        if found:
+            self.thumb = found
+        return found
 
     def icon(self, w=0, h=0) -> QIcon:
         """缩略图图标（带进程内缓存）：同一尺寸只读盘/缩放一次"""
@@ -830,7 +776,8 @@ class MediaItem:
             ic = QIcon(path) if path else QIcon()
         if len(self._icons) >= self._CACHE_MAX:      # 见 `_CACHE_MAX` 的注释
             self._icons.clear()
-        self._icons[key] = ic
+        if not ic.isNull():
+            self._icons[key] = ic
         return ic
 
     def pixmap(self, w, h):
@@ -856,7 +803,8 @@ class MediaItem:
                 pm = scaled
         if len(self._pix) >= self._CACHE_MAX:
             self._pix.clear()
-        self._pix[key] = pm
+        if not pm.isNull():
+            self._pix[key] = pm
         return pm
 
     def icon_cached(self, w=0, h=0) -> QIcon:
@@ -894,107 +842,26 @@ class MediaItem:
         ic = QIcon(pm) if not pm.isNull() else QIcon()
         if len(self._icons) >= self._CACHE_MAX:
             self._icons.clear()
-        self._icons[key] = ic
+        if not ic.isNull():
+            self._icons[key] = ic
         return ic
 
     def drop_icon_cache(self):
-        """缩略图文件被清理后调用：丢弃内存缓存，下次访问重新生成"""
+        """缩略图生成、替换或清理后，同时丢弃图标与路径存在性缓存。"""
         self._icons.clear()
         self._pix.clear()
+        for path in (self.thumb, self._thumb_path(".png"), self._thumb_path(".jpg")):
+            self._THUMB_CACHE.pop(path, None)
 
 
-# ---------------- 后台导入 ----------------
-class ImportWorker(QThread):
-    """后台导入：扫描文件夹 →（复制/移动落盘）→ 建 MediaItem，分批回传给 GUI。
-
-    以前整条链路都在 GUI 线程里跑（os.walk 全盘扫描 + 逐个建条目 + 主线程解码缩略图），
-    导入上百 GB / 上千个素材时界面直接卡死、甚至被系统杀掉。
-    现在扫描与建条目都在这个线程里，按批（200 个）emit 给界面；
-    界面只做「往列表里插一批图标」这种轻活，缩略图照旧交给 ThumbWorker。
-    """
-
-    scanned = Signal(int)        # 已扫描到的素材数（增量）
-    batch = Signal(list)         # 一批 MediaItem
-    done = Signal(int, int)      # (新增数, 跳过数)
-    failed = Signal(str)
-
-    BATCH = 200
-
-    def __init__(self, paths, strategy="link", lib_dir="", existing=None, copy_fn=None):
-        super().__init__()
-        self.paths = list(paths)
-        self.strategy = strategy
-        self.lib_dir = lib_dir
-        self.existing = set(existing or ())   # 只读快照，避免跨线程读主线程 dict
-        self.copy_fn = copy_fn
-        self._stop = False
-
-    def stop(self):
-        self._stop = True
-
-    def run(self):
-        try:
-            found = []
-            if self.lib_dir:
-                try:
-                    os.makedirs(self.lib_dir, exist_ok=True)
-                except Exception:
-                    pass
-            n = 0
-            for p in self.paths:
-                if self._stop:
-                    return
-                if os.path.isdir(p):
-                    for root, _dirs, files in os.walk(p):
-                        for f in files:
-                            q = os.path.join(root, f)
-                            if kind_of(q) and not _is_proxy_path(q):
-                                found.append(q)
-                                n += 1
-                                if n % self.BATCH == 0:
-                                    self.scanned.emit(n)
-                elif kind_of(p) and not _is_proxy_path(p):
-                    found.append(p)
-                    n += 1
-            self.scanned.emit(n)
-
-            items, new_n, skip_n, seen = [], 0, 0, set()
-            for src in found:
-                if self._stop:
-                    break
-                dst = src
-                if self.strategy in ("copy", "move") and self.copy_fn is not None:
-                    dst = self.copy_fn(src, self.lib_dir, self.strategy == "move")
-                    if not dst:
-                        skip_n += 1
-                        continue
-                if dst in self.existing or dst in seen:
-                    skip_n += 1
-                    continue
-                seen.add(dst)
-                try:
-                    it = MediaItem(dst)
-                    if not it.kind:
-                        skip_n += 1
-                        continue
-                    items.append(it)
-                    new_n += 1
-                except Exception:
-                    skip_n += 1
-                if len(items) >= self.BATCH:
-                    self.batch.emit(items)
-                    items = []
-                    self.msleep(1)      # 给 GUI 线程一点喘息，避免队列堆积
-            if items:
-                self.batch.emit(items)
-            self.done.emit(new_n, skip_n)
-        except Exception as e:
-            self.failed.emit(str(e))
+# Keep the public import location used by the UI and older tools.
+from media_import import ImportWorker
 
 
 # ---------------- 缩略图后台生成 ----------------
 class ThumbWorker(QThread):
     progress = Signal(int, int)   # done, total
+    ready = Signal(str)
     done = Signal()
 
     def __init__(self, items):
@@ -1002,13 +869,14 @@ class ThumbWorker(QThread):
         self.items = items
 
     def run(self):
-        total = len(self.items)
-        for i, it in enumerate(self.items):
+        for i, (it, success) in enumerate(generate_thumbnails(self.items, self.isInterruptionRequested)):
             if self.isInterruptionRequested():
                 return
-            it.ensure_thumbnail()
-            self.progress.emit(i + 1, total)
-        self.done.emit()
+            if success:
+                self.ready.emit(it.path)
+            self.progress.emit(i + 1, len(self.items))
+        if not self.isInterruptionRequested():
+            self.done.emit()
 
 
 class ThumbBackfillWorker(QThread):
@@ -1018,14 +886,17 @@ class ThumbBackfillWorker(QThread):
     没有再「谁要看就现场解码」的兜底了 —— 于是凡是没有缩略图文件的素材
     （导入中途崩溃、清过缓存、手动拷进来的库）就**永远显示不出图**，
     界面上只剩一串标签文字（用户反馈「部分素材的图不见了」）。
-    这里补上统一的后台补扫链路：先筛出缺图的，再逐个生成。
+    这里补上统一的后台补扫链路：先筛出缺图的，再有界并发生成。
     """
     progress = Signal(int, int)   # done, total（total 是「缺图数」，不是素材总数）
+    ready = Signal(str)
     done = Signal(int)            # 实际补生成的数量
 
-    def __init__(self, items):
+    def __init__(self, items, should_pause=None):
         super().__init__()
         self.items = list(items)
+        self.completed_paths = []
+        self.should_pause = should_pause
 
     def run(self):
         todo = []
@@ -1033,22 +904,31 @@ class ThumbBackfillWorker(QThread):
             if self.isInterruptionRequested():
                 return
             try:
-                if it.resolve_thumb():      # 认 .jpg 也认 .png
+                if it.resolve_thumb(validate=True):  # 损坏的缓存也需要补图
+                    continue
+                from app_paths import data_root
+                from thumbnail_cache import restore_legacy_cache
+                restored = restore_legacy_cache(it.path, it.mtime, app_base_dir(), data_root() / "thumbs")
+                if restored:
+                    it.thumb = str(restored)
+                    self.completed_paths.append(it.path)
+                    self.ready.emit(it.path)
                     continue
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("Cannot inspect thumbnail for %s", it.path)
             todo.append(it)
         total = len(todo)
         self.progress.emit(0, total)
-        for i, it in enumerate(todo):
+        jobs = generate_thumbnails(todo, self.isInterruptionRequested, paused=self.should_pause)
+        for i, (it, success) in enumerate(jobs):
             if self.isInterruptionRequested():
                 return
-            try:
-                it.ensure_thumbnail()
-            except Exception:
-                pass
+            if success:
+                self.completed_paths.append(it.path)
+                self.ready.emit(it.path)
             self.progress.emit(i + 1, total)
-        self.done.emit(total)
+        if not self.isInterruptionRequested():
+            self.done.emit(len(self.completed_paths))
 
 
 def _start_decoder_thread(target, name=None):
@@ -1140,6 +1020,7 @@ class _DecoderHealth:
         a = bool(a)
         if a and not getattr(self, "_active", False):
             self._active_since = time.perf_counter()
+            self._sample_reset = True
         self._active = a
 
     def stalled(self, secs=_STALL_SECS):
@@ -1189,6 +1070,15 @@ class _DecoderHealth:
         self._active_since = 0.0            # 最近一次"变活跃"（False→True）的时刻
         self._ended = False                 # 解码循环已彻底退出（★ 比 _dead 准确）
         self.gave_up_reason = ""
+        self._sampler = FrameSampler()
+        self._sample_reset = True
+
+    def _should_present(self):
+        if self._sample_reset:
+            self._sampler.reset()
+            self._sample_reset = False
+        return self._sampler.present(max(1.0, self.fps), DECODE_FPS_CAP,
+                                     max(0.1, float(self.speed)))
 
 
 class _Pacer:
@@ -1356,7 +1246,8 @@ class VideoPlayer(_DecoderHealth):
             if self._dead:                 # 打开期间就被关掉了
                 self._release()
                 return
-            interval = 1.0 / _pace_fps(self.fps)
+            interval = 1.0 / self.fps
+            self._sample_reset = True
             # ★ 绝对时间表节拍器（见 `_Pacer`）—— 旧写法每轮白丢 ~1.7% 速率
             pacer = _Pacer()
             pacer.reset()
@@ -1372,16 +1263,23 @@ class VideoPlayer(_DecoderHealth):
                     req = self._seek_req
                     if req is not None:
                         self._seek_req = None
+                        self._sample_reset = True
                         try:
                             self.cap.set(cv2.CAP_PROP_POS_MSEC, float(req) * 1000.0)
                         except Exception:                      # noqa: BLE001
                             pass
                     t0 = time.perf_counter()
-                    ok, frame = self.cap.read()
+                    present = self._should_present()
+                    ok = self.cap.grab()
+                    if ok and not present:
+                        pacer.wait(interval, self.speed)
+                        continue
+                    ok, frame = self.cap.retrieve() if ok else (False, None)
                     if not ok or frame is None:
                         fail += 1
                         try:
                             self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # 片尾回卷
+                            self._sample_reset = True
                         except Exception:                      # noqa: BLE001
                             pass
                         ok, frame = self.cap.read()
@@ -1469,10 +1367,7 @@ except Exception:
 # OpenCV 的 FFmpeg 后端不支持 rgba 输出（DXV/ProRes4444 等 alpha 编码会被压成 3 通道），
 # 带 alpha 的视频改用 PyAV 解码；普通视频仍走 OpenCV。
 
-_ALPHA_PIXFMT_MARKS = ("rgba", "bgra", "yuva", "argb", "abgr", "ya8", "pal8")
 # deep 探测的采样范围：顺序解码最多 24 帧、每 4 帧查一次 alpha（命中即判定，不必解完）
-_ALPHA_SCAN_FRAMES = 24
-_ALPHA_SCAN_STEP = 4
 
 
 def _av_probe_alpha(path, deep=True):
@@ -1630,6 +1525,7 @@ class AvAlphaPlayer(_DecoderHealth):
                 _log_decoder_giveup(self.path, "Alpha 连续 %d 趟无帧" % empty)
                 return
             # 循环：回到开头（seek 失败则重开容器）
+            self._sample_reset = True
             try:
                 self.c.seek(0)
             except Exception:
@@ -1680,7 +1576,8 @@ class AvAlphaPlayer(_DecoderHealth):
                     pass
                 self.c = None
                 return
-            interval = 1.0 / _pace_fps(self.fps)
+            interval = 1.0 / self.fps
+            self._sample_reset = True
             # ★ 绝对时间表节拍器（见 `_Pacer`）—— 旧写法每轮白丢 ~1.7% 速率
             pacer = _Pacer()
             pacer.reset()
@@ -1696,6 +1593,7 @@ class AvAlphaPlayer(_DecoderHealth):
                 req = self._seek_req
                 if req is not None:
                     self._seek_req = None
+                    self._sample_reset = True
                     try:
                         tb = float(self.st.time_base)
                         # ★★ 2026-11-17（用户：码表在 1:50 没画面）——**必须带 `stream`**：
@@ -1734,6 +1632,9 @@ class AvAlphaPlayer(_DecoderHealth):
                     if fsec < self._skip_until - 1e-6:
                         continue                            # 还没到目标帧：丢弃、继续解
                     self._skip_until = None
+                if not self._should_present():
+                    pacer.wait(interval, self.speed)
+                    continue
                 ok = False
                 try:
                     arr = frame.to_ndarray(format="bgra")   # BGRA，与 engine._np_view 一致
@@ -2171,6 +2072,11 @@ class GpuDxvPlayer(_DecoderHealth):
         self._src_w = 0
         self._src_h = 0
         self._fmt = 0
+        self._bc_frame = None
+        self._bc_source = uuid.uuid4().hex
+        self._bc_epoch = 0
+        self._bc_seq = 0
+        self._gpu_consumer_until = 0.0
         # cue（码表）需要与其它播放器一致的定位/读数接口。GPU 路径直接从
         # demux 包的 pts 取时间；软解路径从解码帧的 pts 取。
         self._pts = None
@@ -2230,6 +2136,8 @@ class GpuDxvPlayer(_DecoderHealth):
         if req is None:
             return False
         self._seek_req = None
+        self._bc_epoch += 1
+        self._sample_reset = True
         try:
             tb = float(self.st.time_base)
             # ★ 2026-11-17：同 `AvAlphaPlayer` —— `Container.seek` 不给 `stream=`
@@ -2243,7 +2151,13 @@ class GpuDxvPlayer(_DecoderHealth):
         return True
 
     def current(self) -> QImage:
+        self._gpu_consumer_until = 0.0
         return self._img
+
+    def current_gpu(self):
+        # A short lease expires on renderer fallback/stop without GUI callbacks.
+        self._gpu_consumer_until = time.perf_counter() + 0.6
+        return self._bc_frame or self._img
 
     def close(self):
         """只置退出标志，解码线程（daemon）自行释放；**不 join**（渲染线程里调用会卡 10~100ms）。"""
@@ -2328,10 +2242,19 @@ class GpuDxvPlayer(_DecoderHealth):
             if fmt not in (1, 5):
                 self.reason = "BC 格式 %d 不受支持" % fmt
                 return False
+            self._fmt = fmt
+            if time.perf_counter() < self._gpu_consumer_until:
+                self.gpu_want = True
+                self.gpu = True
+                self.reason = "DXV BC blocks → render process"
+                return True
             px = self._src_w * self._src_h
             if fmt == 1 and px < _gpu_dxt1_min_px():
                 self.reason = "DXT1 且尺寸偏小（%.1f Mpx，回读成本大于解压收益）" % (px / 1e6)
                 return False
+            # Keep the recovery generator selected while .gpu temporarily
+            # becomes False; otherwise _loop replaces it with permanent soft decode.
+            self.gpu_want = True
             glctx.preinit()
             # ★ 不再为每个播放器建 GL 上下文（那会带来运行期的 glfwCreateWindow/DestroyWindow
             #   → 撞上 NVIDIA 驱动偶发挂死）。改为向**进程唯一**的 GL 工作线程申请：
@@ -2384,6 +2307,8 @@ class GpuDxvPlayer(_DecoderHealth):
     # ---------------- 两条取帧生成器（各自无限循环） ----------------
     def _rewind(self):
         """回到片头；seek 失败则重开容器。False = 无法继续（生成器收尾）。"""
+        self._bc_epoch += 1
+        self._sample_reset = True
         try:
             self.c.seek(0)
             return True
@@ -2418,7 +2343,8 @@ class GpuDxvPlayer(_DecoderHealth):
         worker = glctx.GLWorker.get()
         empty = 0
         while True:
-            if not worker.available():
+            if (time.perf_counter() >= getattr(self, '_gpu_consumer_until', 0.0)
+                    and not worker.available()):
                 self.reason = worker.last_message() or "GL 工作线程不可用，已切软解"
                 self.gpu = False
                 # 软解 + 周期重探：用 `yield from` 委托迭代（同时取回生成器的返回值）——
@@ -2454,21 +2380,43 @@ class GpuDxvPlayer(_DecoderHealth):
                         continue
                     if self._skip_until is not None and pts is not None:
                         self._skip_until = None
+                    if not self._should_present():
+                        yield None
+                        continue
                     r = dxvnative.frame_blocks(bytes(pkt), self._src_w, self._src_h)
                     if r is None:
                         continue
                     fmt, blk = r
                     dw, dh = self._dst_size()
+                    if time.perf_counter() < getattr(self, '_gpu_consumer_until', 0.0):
+                        from gpu_frames import BcFrame
+                        self.gpu = True
+                        self.reason = 'DXV BC blocks → render process'
+                        self._bc_seq += 1
+                        produced += 1
+                        self._pts = pts
+                        # Native unpack owns a reusable TLS buffer: publish an
+                        # immutable snapshot before the next unpack overwrites it.
+                        yield BcFrame(self._bc_source, self._bc_epoch, self._bc_seq,
+                                      pts, self._src_w, self._src_h, fmt, bytes(blk),
+                                      dw, dh, self.out_alpha)
+                        continue
                     arr = worker.decode(blk, self._src_w, self._src_h, fmt, dw, dh,
                                         bgra=True,
                                         priority=(int(getattr(self, "_frames", 0) or 0) == 0))
                     if arr is None:
                         if not worker.available():
+                            if self._pts is not None and self._seek_req is None:
+                                self._seek_req = self._pts
                             gone = True
                             break
                         continue
                     produced += 1
                     self._pts = pts
+                    if not self.out_alpha:
+                        # RGB32 promises opaque bytes; a BC3 source can still
+                        # contain alpha even when the user chose to discard it.
+                        arr[:, :, 3] = 255
                     # ⚠ GPU 回读缓冲是 **worker 内部复用**的（glctx._buf，下一帧会原地覆盖），
                     #   必须整幅 copy；不能像软解那样借缓冲。
                     yield self._finish(QImage(arr.data, dw, dh, 4 * dw, self._qfmt).copy())
@@ -2509,6 +2457,8 @@ class GpuDxvPlayer(_DecoderHealth):
                     for img in self._cv_frames():
                         got += 1
                         yield img
+                        if time.perf_counter() < getattr(self, '_gpu_consumer_until', 0.0):
+                            return True
                         now = time.perf_counter()
                         if now >= next_probe:
                             next_probe = now + self._GPU_REPROBE_SECS
@@ -2535,6 +2485,9 @@ class GpuDxvPlayer(_DecoderHealth):
                         self._consume_seek()
                         seeked = True
                         break
+                    if not self._should_present():
+                        yield None
+                        continue
                     try:
                         arr = frame.to_ndarray(format="bgra")
                     except Exception:
@@ -2556,6 +2509,10 @@ class GpuDxvPlayer(_DecoderHealth):
                     except Exception:
                         self._pts = None
                     yield self._finish(_qimage_owned(arr, w, h, self._qfmt))
+                    # Direct BC consumers do not depend on the legacy decoder
+                    # GL worker. They must recover even if it never initialized.
+                    if time.perf_counter() < getattr(self, '_gpu_consumer_until', 0.0):
+                        return True
                     now = time.perf_counter()
                     if now >= next_probe:
                         next_probe = now + self._GPU_REPROBE_SECS
@@ -2600,6 +2557,9 @@ class GpuDxvPlayer(_DecoderHealth):
                         self._consume_seek()
                         seeked = True
                         break
+                    if not self._should_present():
+                        yield None
+                        continue
                     try:
                         arr = frame.to_ndarray(format="bgra")
                     except Exception:                              # noqa: BLE001
@@ -2681,6 +2641,7 @@ class GpuDxvPlayer(_DecoderHealth):
                 req = self._seek_req
                 if req is not None:
                     self._seek_req = None
+                    self._sample_reset = True
                     try:
                         self._cap.set(cv2.CAP_PROP_POS_MSEC, float(req) * 1000.0)
                         self._skip_until = float(req)
@@ -2703,6 +2664,9 @@ class GpuDxvPlayer(_DecoderHealth):
                     continue
                 if self._skip_until is not None and pts is not None:
                     self._skip_until = None
+                if not self._should_present():
+                    yield None
+                    continue
                 if self._max_w and self._max_h:
                     s = min(self._max_w / w, self._max_h / h)
                     if s < 1.0:
@@ -2726,6 +2690,7 @@ class GpuDxvPlayer(_DecoderHealth):
                 return
             # 到片尾 ⇒ 回卷到片头（循环播放）
             try:
+                self._sample_reset = True
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             except Exception:                                      # noqa: BLE001
                 return
@@ -2756,7 +2721,8 @@ class GpuDxvPlayer(_DecoderHealth):
                 continue
             if self._dead:                 # 打开期间就被关掉了
                 break
-            interval = 1.0 / _pace_fps(self.fps)
+            interval = 1.0 / self.fps
+            self._sample_reset = True
             # ★ 绝对时间表节拍器（见 `_Pacer`）—— 旧写法每轮白丢 ~1.7% 速率
             pacer = _Pacer()
             pacer.reset()
@@ -2790,7 +2756,12 @@ class GpuDxvPlayer(_DecoderHealth):
                     time.sleep(0.02)
                     continue
                 if img is not None:
-                    self._img = img
+                    from gpu_frames import BcFrame
+                    if isinstance(img, BcFrame):
+                        self._bc_frame = img
+                    else:
+                        self._img = img
+                        self._bc_frame = None
                     produced = True
                     fail = 0
                     self._mark_frame()             # ★ 看门狗心跳

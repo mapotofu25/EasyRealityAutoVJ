@@ -13,6 +13,8 @@ gpu_stage 只负责“按描述画四边形 + LUT”。
 from __future__ import annotations
 
 import time
+from dataclasses import replace
+from gpu_frames import BcFrame, current_for_gpu
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
@@ -21,7 +23,7 @@ _SUPPORTED_BLENDS = {"normal", "sourceover", "add", "plus", "screen",
                      "multiply", "lighten", "darken", "subtract"}
 
 
-def collect(engine, layers, snap, W, H, cue_view=None):
+def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
     """返回场景描述（从上到下）；不支持时返回 None。
 
     `cue_view`：码表画布在输出画布里的 contain 区域 `(w, h, ox, oy)`。
@@ -108,6 +110,8 @@ def collect(engine, layers, snap, W, H, cue_view=None):
                 return img
             if getattr(lay, "use_alpha", True) or not img.hasAlphaChannel():
                 return img
+            if isinstance(img, BcFrame):
+                return replace(img, flatten=True)
             try:
                 key = img.cacheKey()
                 if (getattr(lay, "_alpha_key", None) != key
@@ -125,13 +129,17 @@ def collect(engine, layers, snap, W, H, cue_view=None):
         def guard(lay, blend, op, img):
             """GPU 无法精确复刻的组合 ⇒ 整帧回退 CPU。"""
             if blend not in _SUPPORTED_BLENDS:
+                if diagnostics is not None:
+                    diagnostics.append("layer=%s blend=%s unsupported" %
+                                       (getattr(lay, "lid", "?"), blend))
                 return False
-            # lighten/darken 用 GL_MAX/MIN，只有「不透明实底 + 满不透明度」与 Qt 等价
-            if blend in ("lighten", "darken"):
-                if op < 0.999 or (img is not None and img.hasAlphaChannel()):
-                    return False
-            # subtract 在 CPU 侧对半透明图层会二次叠不透明度；满不透明度才等价
-            if blend == "subtract" and op < 0.999:
+            # CPU subtract is deferred until ALL ordinary layers are painted,
+            # preserving destination alpha. Per-layer GL reverse-subtract cannot
+            # reproduce either its ordering or its opacity rules.
+            if blend == "subtract":
+                if diagnostics is not None:
+                    diagnostics.append("layer=%s subtract opacity=%s" %
+                                       (getattr(lay, "lid", "?"), op))
                 return False
             return True
 
@@ -161,7 +169,7 @@ def collect(engine, layers, snap, W, H, cue_view=None):
                           * float(getattr(ps, "alpha", 1.0) or 0.0))
                     if op <= 0.002:
                         continue
-                    img = engine._cue_frame(lay, ps)
+                    img = engine._cue_frame(lay, ps, gpu=True)
                     if img is None or img.isNull():
                         continue
                     item = engine._cue_item(lay, ps.clip_path, ps.xform)
@@ -179,8 +187,11 @@ def collect(engine, layers, snap, W, H, cue_view=None):
                             cx, cy, cw, ch = [int(round(float(v))) for v in crop]
                             if cw > 0 and ch > 0:
                                 img = img.copy(cx, cy, cw, ch)
-                        except Exception:                  # noqa: BLE001
-                            pass
+                        except ValueError:
+                            if isinstance(img, BcFrame):
+                                if diagnostics is not None:
+                                    diagnostics.append('BC crop requires CPU padding')
+                                return None
                     slot = "C:%s:%s" % (getattr(lay, "lid", "") or id(lay),
                                         ps.clip_path)
                     # 码表子层不做能量脉冲（CPU `_draw_cuesheet_layer` 传 1.0）
@@ -217,17 +228,17 @@ def collect(engine, layers, snap, W, H, cue_view=None):
             p = getattr(lay, "player", None)
             if p is None:
                 continue
-            img = p.current() or getattr(lay, "_last_frame", None)
+            img = current_for_gpu(p) or getattr(lay, "_last_gpu_frame", None)
             if img is None or img.isNull():
                 continue
-            lay._last_frame = img
+            lay._last_gpu_frame = img
             img = flatten(img, lay)
             idx = lay.cur if 0 <= lay.cur < len(getattr(lay, "clips", [])) else -1
             item = lay.clips[idx] if idx >= 0 else None
             xf = xf_of(lay, idx)
-            op = float(getattr(lay, "opacity", 1.0) or 1.0)
+            op = float(getattr(lay, "opacity", 1.0))
             if is_kv:
-                op *= max(0.0, min(1.0, float(getattr(lay, "kv_on", 1.0) or 1.0)))
+                op *= max(0.0, min(1.0, float(getattr(lay, "kv_on", 1.0))))
             op = max(0.0, min(1.0, op))
             lpulse = 1.0 if (is_kv or getattr(lay, "lock_motion", False)) else pulse
             blend = str(getattr(lay, "blend", "normal") or "normal")
@@ -236,7 +247,7 @@ def collect(engine, layers, snap, W, H, cue_view=None):
 
             if getattr(lay, "trans_active", False):
                 prev = getattr(lay, "prev_player", None)
-                pimg = prev.current() if prev is not None else None
+                pimg = current_for_gpu(prev) if prev is not None else None
                 if pimg is not None and not pimg.isNull():
                     pimg = flatten(pimg, lay)
                     try:
@@ -309,5 +320,7 @@ def collect(engine, layers, snap, W, H, cue_view=None):
                 d["blend"] = blend
                 out.append(d)
         return out
-    except Exception:                                          # noqa: BLE001
+    except Exception as exc:                                   # noqa: BLE001
+        if diagnostics is not None:
+            diagnostics.append("%s: %s" % (type(exc).__name__, exc))
         return None

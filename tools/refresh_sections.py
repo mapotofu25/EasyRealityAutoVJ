@@ -24,7 +24,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(_HERE)
 sys.path.insert(0, os.path.join(_ROOT, "src"))
 
-BASE = os.path.join(os.environ["LOCALAPPDATA"], "AutoVJ")
+from tool_data import path, load_state, save_state, require_offline
 
 
 def _recompute(path, grid, manual=None):
@@ -58,8 +58,7 @@ def _backup(path):
 
 def do_config(dry):
     import beatgrid as bg
-    p = os.path.join(BASE, "config.json")
-    cfg = json.load(open(p, encoding="utf-8"))
+    cfg = load_state()
     mm = cfg.get("music_meta") or {}
     # ⚠⚠ `sections_auto is False` = **用户手改过段落**（`music_detail.py:908` 写的），
     #   重算会把手动结果冲掉 ⇒ 必须整条跳过。这是"自动产物可重算、人工数据不可覆盖"的分界。
@@ -77,8 +76,7 @@ def do_config(dry):
             print("   ", os.path.basename(k))
         print("   …（dry-run 不写）")
         return 0
-    bak = _backup(p)
-    print("   已备份:", os.path.basename(bak))
+    # Split-state writes retain the prior immutable snapshot automatically.
     t0 = time.perf_counter()
     changed = same = fail = 0
     for k, v in todo:
@@ -100,7 +98,7 @@ def do_config(dry):
         except Exception as ex:                                # noqa: BLE001
             fail += 1
             print("   !! %-44s %s" % (os.path.basename(k)[:44], str(ex)[:60]))
-    json.dump(cfg, open(p, "w", encoding="utf-8"), ensure_ascii=False)
+    save_state(cfg)
     print("   改 %d 首 / 未变 %d / 失败 %d，%.0fs" % (changed, same, fail,
                                                      time.perf_counter() - t0))
     return changed
@@ -133,7 +131,7 @@ def do_sqlite(db_path, table, dry, tag):
         #   **工作库** `erlib_scan.eravjlib` 按 `song_id` 借（两边是同一批文件、同一个 id 算法）。
         try:
             w = sqlite3.connect("file:%s?mode=ro"
-                                % os.path.join(BASE, "erlib_scan.eravjlib").replace("\\", "/"),
+                                % path("erlib_scan.eravjlib").replace("\\", "/"),
                                 uri=True)
             for sid, sp in w.execute("SELECT song_id, src_path FROM songs"):
                 if sp and os.path.isfile(sp) and int(sid) not in paths:
@@ -142,8 +140,7 @@ def do_sqlite(db_path, table, dry, tag):
         except Exception:                                      # noqa: BLE001
             pass
         try:
-            lib = json.load(open(os.path.join(BASE, "config.json"),
-                                 encoding="utf-8")).get("music_library") or []
+            lib = load_state().get("music_library") or []
             byname = {os.path.basename(x).lower(): x for x in lib if os.path.isfile(x)}
         except Exception:                                      # noqa: BLE001
             byname = {}
@@ -210,6 +207,8 @@ def do_sqlite(db_path, table, dry, tag):
 
 def main():
     dry = "--dry" in sys.argv
+    if not dry:
+        require_offline()
     allf = "--all" in sys.argv
     do_cfg = allf or "--config" in sys.argv
     do_er = allf or "--erlib" in sys.argv
@@ -224,9 +223,9 @@ def main():
     if do_cfg:
         n += do_config(dry)
     if do_er:
-        n += do_sqlite(os.path.join(BASE, "erlib_scan.eravjlib"), "songs", dry, "erlib")
+        n += do_sqlite(path("erlib_scan.eravjlib"), "songs", dry, "erlib")
     if do_im:
-        n += do_sqlite(os.path.join(BASE, "imported_meta.db"), "songs", dry, "imported")
+        n += do_sqlite(path("imported_meta.db"), "songs", dry, "imported")
     print("\n合计改动 %d 处" % n)
     return 0
 

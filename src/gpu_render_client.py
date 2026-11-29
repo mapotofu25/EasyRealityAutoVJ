@@ -2,16 +2,19 @@
 """GPU 合成进程的引擎侧客户端（共享内存帧通道）。
 
 引擎进程只做：
-  · 解码 → QImage；
-  · 把每层像素写进 SharedMemory（三重缓冲）；
+  · DXV 解包 → BC 块，其余解码 → QImage；
+  · 写入有界 SharedMemory，消费确认前禁止复用；
   · 把“场景描述”（小 dict）投给渲染进程；
   · 从共享内存读回 480×270 预览。
 
 渲染进程（gpu_render_proc.py）拥有 GL 上下文、原生窗口、Spout，不受 GUI GIL 影响。
 """
 from __future__ import annotations
+from app_paths import data_root
+from app_paths import storage_join
 
 import hashlib
+import queue
 import multiprocessing as mp
 import os
 import struct
@@ -21,9 +24,10 @@ from multiprocessing import shared_memory
 
 import numpy as np
 from PySide6.QtGui import QImage
+from gpu_frames import BcFrame
+from gpu_frame_transport import InputBuffers
 
 _PREVIEW_W, _PREVIEW_H = 480, 270
-_SLOT_BUFS = 3
 _SINK_HDR = 32
 
 
@@ -50,7 +54,11 @@ class GpuRenderClient:
         self._preview = None
         self._preview_seq = None
         self._preview_last = 0
-        self._slots = {}
+        self._inputs = InputBuffers()
+        self._acks = None
+        self._pending = set()
+        self._job_seq = 0
+        self._last_ack_at = time.monotonic()
         self._sinks = {}
         self._thumbs = {}
         self._gen = 0
@@ -69,12 +77,12 @@ class GpuRenderClient:
                 name="avj_prev_%s" % self._run)
             self._preview_seq = self._ctx.Value("q", 0)
             self._q = self._ctx.Queue(maxsize=2)
+            self._acks = self._ctx.Queue(maxsize=4)
             from gpu_render_proc import render_main
             self._proc = self._ctx.Process(
                 target=render_main,
                 args=(self._q, self._preview.name, self._preview_seq,
-                      os.path.join(os.environ.get("LOCALAPPDATA", ""),
-                                   "AutoVJ", "gpu_render.log")),
+                      storage_join(str(data_root()), "gpu_render.log"), self._acks),
                 name=self._name, daemon=True)
             self._proc.start()
             self._started = True
@@ -104,22 +112,19 @@ class GpuRenderClient:
                 try:
                     if self._proc.is_alive():
                         self._proc.terminate()
+                        self._proc.join(timeout=0.5)
                 except Exception:                              # noqa: BLE001
                     pass
             self._proc = None
         except Exception:                                      # noqa: BLE001
             pass
-        for st in list(self._slots.values()):
-            for shm in st.get("bufs") or []:
-                try:
-                    shm.close()
-                except Exception:                              # noqa: BLE001
-                    pass
-                try:
-                    shm.unlink()
-                except Exception:                              # noqa: BLE001
-                    pass
-        self._slots.clear()
+        self._inputs.close()
+        self._pending.clear()
+        for channel in (self._q, self._acks):
+            if channel is not None:
+                channel.cancel_join_thread()
+                channel.close()
+        self._q = self._acks = None
         for st in list(self._sinks.values()):
             try:
                 st["shm"].close()
@@ -144,87 +149,39 @@ class GpuRenderClient:
         self._started = False
 
     # ------------------------------------------------------------------ 共享内存槽
-    def _ensure_slot(self, key, w, h):
-        need = int(w) * int(h) * 4
-        st = self._slots.get(key)
-        if st is not None and st.get("size", 0) >= need:
-            return st
-        # 尺寸变化/首次：关旧建新（渲染进程按新名字 attach；旧名字由它自己 close）
-        if st is not None:
-            for shm in st.get("bufs") or []:
-                try:
-                    shm.close()
-                    shm.unlink()
-                except Exception:                          # noqa: BLE001
-                    pass
-        bufs = []
-        self._gen = int(getattr(self, "_gen", 0)) + 1
-        gen = self._gen
-        tag = hashlib.sha1(str(key).encode("utf-8", "ignore")).hexdigest()[:10]
-        for i in range(_SLOT_BUFS):
-            nm = "avj_%s_%s_g%d_%d" % (self._run, tag, gen, i)
+    def _drain_acks(self):
+        if self._acks is None:
+            return
+        while True:
             try:
-                shm = shared_memory.SharedMemory(create=True, size=need,
-                                                 name=nm)
-            except FileExistsError:
-                shm = shared_memory.SharedMemory(name=nm)
-            bufs.append(shm)
-        st = {"w": int(w), "h": int(h), "size": need, "bufs": bufs,
-              "gen": gen, "turn": 0, "ver": 0, "last_key": None, "desc": None}
-        self._slots[key] = st
-        return st
+                job = self._acks.get_nowait()
+            except queue.Empty:
+                return
+            if job in self._pending:
+                self._inputs.release(job)
+                self._pending.remove(job)
+                self._last_ack_at = time.monotonic()
 
-    def _write(self, key, img):
+    def _write(self, key, img, job):
         if img is None or img.isNull():
             return None
+        if isinstance(img, BcFrame):
+            meta = dict(kind='bc', source=img.source, epoch=img.epoch, seq=img.seq,
+                        pts=img.pts, tex_w=img.source_w, tex_h=img.source_h,
+                        bc_fmt=img.fmt, display_w=img.display_w, display_h=img.display_h,
+                        source_alpha=img.alpha, crop=img.crop, flatten=img.flatten)
+            return self._inputs.write(key, img.key, img.data, meta, job)
         bgra, premul = _fmt_of(img)
         if bgra is None:
             img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
             bgra, premul = 1, 0
-        w, h = int(img.width()), int(img.height())
-        if w <= 0 or h <= 0:
-            return None
-        st = self._ensure_slot(key, w, h)
-        if st is None:
-            return None
-        # 静态图：同一对象/同一内容不重复搬
-        try:
-            ck = int(img.cacheKey())
-        except Exception:                                      # noqa: BLE001
-            ck = id(img)
-        if (st.get("desc") is not None and st.get("last_key") == (ck, w, h)
-                and st.get("w") == w and st.get("h") == h):
-            return st["desc"]
-        st["turn"] = (int(st.get("turn", 0)) + 1) % _SLOT_BUFS
-        shm = st["bufs"][st["turn"]]
-        need = w * 4
-        try:
-            arr = np.frombuffer(shm.buf, dtype=np.uint8, count=w * h * 4)
-            bpl = int(img.bytesPerLine())
-            if bpl == need:
-                src = np.frombuffer(img.constBits(), dtype=np.uint8,
-                                    count=w * h * 4)
-                np.copyto(arr, src)
-            else:
-                mv = memoryview(img.constBits())
-                for y in range(h):
-                    s = y * bpl
-                    arr[y * need:(y + 1) * need] = np.frombuffer(
-                        mv[s:s + need], dtype=np.uint8)
-        except Exception as e:                                 # noqa: BLE001
-            self._log("共享内存写帧失败 %s：%s" % (key, e))
-            return None
-        st["ver"] = int(st.get("ver", 0)) + 1
-        st["w"], st["h"] = w, h
-        st["last_key"] = (ck, w, h)
-        # ⚠ 不能把纹理尺寸叫 w/h：`submit()` 会把本 desc 合并进图层描述，
-        #   而图层的 w/h 是**画布上的目标四边形尺寸**（用户缩放/cover 后的
-        #   结果）。同名会把它覆盖成源图尺寸 ⇒ 大小/位置调整全部失效。
-        desc = {"buf": shm.name, "tex_w": w, "tex_h": h,
-                "bgra": int(bgra), "premul": int(premul),
-                "version": int(st["ver"])}
-        st["desc"] = desc
-        return desc
+        w, h = img.width(), img.height()
+        payload = img.constBits()
+        if img.bytesPerLine() != w * 4:
+            payload = np.frombuffer(payload, np.uint8).reshape(h, img.bytesPerLine())[:, :w*4].copy().data.cast('B')
+        return self._inputs.write(key, ('image', int(img.cacheKey()), w, h), payload,
+                                  dict(kind='image', tex_w=w, tex_h=h,
+                                       bgra=bgra, premul=premul), job)
 
     # ------------------------------------------------------------------ 路由成品帧
     def _ensure_sink(self, sid, w, h):
@@ -335,7 +292,7 @@ class GpuRenderClient:
     # ------------------------------------------------------------------ 提交
     def submit(self, screens):
         """screens: [{'sid','w','h','alpha','display','spout','layers',
-        'lut','blackout'}], layers 的 img 为 QImage。"""
+        'lut','blackout'}], layers 的 img 为 QImage 或 BcFrame。"""
         if not self.alive():
             try:
                 self._log("提交失败：渲染进程不存活 started=%s exitcode=%s"
@@ -344,16 +301,27 @@ class GpuRenderClient:
             except Exception:                                  # noqa: BLE001
                 pass
             return False
+        self._drain_acks()
+        if not screens:
+            return True
+        if self._pending and time.monotonic() - self._last_ack_at > 4.0:
+            self._log('GPU input acknowledgement timed out; falling back to CPU')
+            return False
+        if len(self._pending) >= 3:
+            return True  # bounded backpressure: retain the last complete output
+        self._job_seq += 1
+        job_id = self._job_seq
+        used = set()
         try:
             out = []
             for sc in screens:
                 layers = []
                 for lay in (sc.get("layers") or []):
-                    desc = self._write(
-                        str(lay.get("slot") or ("L:%d" % id(lay.get("img")))),
-                        lay.get("img"))
+                    slot = str(lay.get("slot") or ("L:%d" % id(lay.get("img"))))
+                    used.add(slot)
+                    desc = self._write(slot, lay.get("img"), job_id)
                     if desc is None:
-                        continue
+                        raise RuntimeError("input buffer unavailable: %s" % slot)
                     d = dict(lay)
                     d.pop("img", None)
                     d.update(desc)
@@ -361,7 +329,9 @@ class GpuRenderClient:
                 lut = None
                 li = sc.get("lut")
                 if li is not None and not li.isNull():
-                    ld = self._write("LUT:%s" % sc.get("sid"), li)
+                    lut_slot = "LUT:%s" % sc.get("sid")
+                    used.add(lut_slot)
+                    ld = self._write(lut_slot, li, job_id)
                     if ld is not None:
                         lut = ld
                 sid = str(sc.get("sid") or "")
@@ -373,8 +343,10 @@ class GpuRenderClient:
                 if sc.get("ndi") or sc.get("capture"):
                     _s = self._ensure_sink(sid, ow, oh)
                     sink = {"name": _s["name"], "w": ow, "h": oh}
-                _t = self._ensure_thumb(sid)
-                thumb = {"name": _t["name"], "w": 320, "h": 180}
+                thumb = None
+                if sc.get("thumbnail", True):
+                    _t = self._ensure_thumb(sid)
+                    thumb = {"name": _t["name"], "w": 320, "h": 180}
                 out.append({"sid": sid,
                             "w": w, "h": h,
                             "out_w": ow, "out_h": oh,
@@ -388,25 +360,23 @@ class GpuRenderClient:
                             "ndi": bool(sc.get("ndi")),
                             "sink": sink,
                             "thumb": thumb,
+                            "postfx": sc.get("postfx"),
                             "layers": layers, "lut": lut,
                             "blackout": bool(sc.get("blackout"))})
-            job = {"seq": int(time.time() * 1000) & 0x7FFFFFFF,
-                   "screens": out}
-            self._last_job = job["seq"]
+            job = {"seq": job_id, "screens": out}
+            if not self._pending:
+                self._last_ack_at = time.monotonic()
             try:
                 self._q.put_nowait(job)
-            except Exception as e1:
-                try:
-                    self._q.get_nowait()
-                except Exception:                              # noqa: BLE001
-                    pass
-                try:
-                    self._q.put_nowait(job)
-                except Exception as e2:
-                    self._log("提交队列满，丢弃本帧：%s / %s" % (e1, e2))
-                    return True          # 丢一帧不算故障，绝不能因此回退 CPU
+            except queue.Full:
+                self._inputs.release(job_id)
+                return True
+            self._pending.add(job_id)
+            self._inputs.retain_slots(used)
+            self._last_job = job_id
             return True
         except Exception as e:                                 # noqa: BLE001
+            self._inputs.release(job_id)
             self._log("GPU 渲染提交失败：%s" % e)
             return False
 

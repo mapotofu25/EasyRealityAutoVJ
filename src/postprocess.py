@@ -343,18 +343,12 @@ def postfx_effects_bgr(canvas, bgr, postfx_cfg, seed=0, mods=None, spectrum=None
         fx_trails(None, 0.0, reset=True, key=trail_key)
     if not postfx_cfg or not postfx_cfg.get("enabled", True):
         return bgr, False
-    effects = effects_override if effects_override is not None else (postfx_cfg.get("effects") or {})
-    mods = mods or {}
-    active = [(n, e) for n, e in effects.items()
-              if e.get("on") and _level01(e) > 0 and n in _FX]
+    active = effect_strengths(postfx_cfg, mods, effects_override)
     if not active:
         return bgr, False
     if bgr is None:
         bgr = _np_view_bgr(canvas)
-    for name, e in active:
-        strength = _level01(e) * max(0.0, min(1.0, mods.get(name, 1.0)))
-        if strength <= 0:
-            continue
+    for name, strength in active:
         fn = _FX[name]
         try:
             if name in ("glitch", "grain"):
@@ -370,6 +364,22 @@ def postfx_effects_bgr(canvas, bgr, postfx_cfg, seed=0, mods=None, spectrum=None
         except Exception:
             continue
     return bgr, True
+
+
+def effect_strengths(postfx_cfg, mods=None, effects_override=None):
+    """The ordered, normalized pixel operations shared by CPU and GPU backends."""
+    if not postfx_cfg or not postfx_cfg.get("enabled", True):
+        return []
+    effects = effects_override if effects_override is not None else (postfx_cfg.get("effects") or {})
+    mods = mods or {}
+    result = []
+    for name, effect in effects.items():
+        if name not in _FX or not effect.get("on"):
+            continue
+        strength = _level01(effect) * max(0.0, min(1.0, mods.get(name, 1.0)))
+        if strength > 0:
+            result.append((name, strength))
+    return result
 
 
 def apply_postfx(canvas, postfx_cfg, seed=0, mods=None, spectrum=None, reset_trails=False,

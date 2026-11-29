@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """快捷键：局部（窗口激活时）+ 全局（Windows RegisterHotKey，默认关闭）"""
-from PySide6.QtCore import QObject, Signal, QAbstractNativeEventFilter, Qt
+from PySide6.QtCore import QObject, Signal, QAbstractNativeEventFilter, Qt, QEvent
 from PySide6.QtGui import QShortcut, QKeySequence
+from PySide6.QtWidgets import (QApplication, QLineEdit, QTextEdit, QPlainTextEdit,
+                               QAbstractSpinBox, QKeySequenceEdit)
 
 import ctypes
 import ctypes.wintypes as wt
@@ -109,12 +111,14 @@ class GlobalHotkeys(QObject):
         from PySide6.QtCore import QAbstractEventDispatcher
         QAbstractEventDispatcher.instance().installNativeEventFilter(self._filter)
 
-    def register(self, key_seq: str, cb) -> bool:
+    def register(self, key_seq: str, cb, repeat=True) -> bool:
         ks = QKeySequence(key_seq)
         if not ks.count():
             return False
         # 走字符串解析（ks.toString() 规范化成 "Ctrl+Right"），不碰 Qt 枚举 —— 见 _parse_key_string
         mods, vk = _parse_key_string(ks.toString())
+        if not repeat:
+            mods |= 0x4000  # MOD_NOREPEAT: holding sync must not keep resetting the beat.
         if not vk:
             return False
         hid = self._next_id
@@ -134,7 +138,7 @@ class HotkeyManager(QObject):
     """统一管理：局部 QShortcut + 全局 RegisterHotKey，含冲突检测"""
 
     def __init__(self, window, actions, config, parent=None):
-        super().__init__(parent)
+        super().__init__(parent or window)
         self.win = window
         self.actions = actions      # dict name -> callable
         self.cfg = config
@@ -147,6 +151,22 @@ class HotkeyManager(QObject):
         self.interactive = False
         self.apply()
         self.interactive = True
+        QApplication.instance().installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.ShortcutOverride:
+            spec = self.cfg["hotkeys"].get("tap_bpm", {})
+            if spec.get("enabled", True) and spec.get("key"):
+                sequence = QKeySequence(spec["key"])
+                focus = QApplication.focusWidget()
+                while focus is not None:
+                    editing = (isinstance(focus, (QLineEdit, QTextEdit, QPlainTextEdit)) and not focus.isReadOnly()
+                               or isinstance(focus, (QAbstractSpinBox, QKeySequenceEdit)))
+                    if editing and sequence.count() == 1 and sequence[0] == event.keyCombination():
+                        event.accept()
+                        return True
+                    focus = focus.parentWidget()
+        return super().eventFilter(obj, event)
 
     def apply(self):
         # 清理旧绑定
@@ -178,12 +198,13 @@ class HotkeyManager(QObject):
                 continue
             sc = QShortcut(QKeySequence(key), self.win)
             sc.setContext(Qt.WindowShortcut)
+            sc.setAutoRepeat(name not in ("sync_beat", "tap_bpm"))
             sc.activated.connect(cb)
             self.shortcuts.append(sc)
             if spec.get("global"):
                 # 注册失败要能看见：全局热键会被其它程序抢占（尤其无修饰键的字母/方向键），
                 # 静默失败会让人以为「按了没反应」—— 设置面板会据此弹提示。
-                if not self.global_hk.register(key, cb):
+                if not self.global_hk.register(key, cb, repeat=name not in ("sync_beat", "tap_bpm")):
                     self.global_failed.append(name)
         if conflicts and self.interactive:
             self._warn_conflicts(conflicts)

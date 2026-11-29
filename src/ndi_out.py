@@ -12,6 +12,8 @@ PyInstaller 会把它一起打进包（实测本机 `Program Files` 下从未安
 Runtime 未安装时：import 成功但 Sender.open() 会失败 → 静默禁用，不影响其余功能。
 视频从引擎线程喂帧，音频从采集线程喂 PCM（内部加锁）。
 """
+from app_paths import data_root
+from app_paths import storage_join
 import ctypes
 import os
 import threading
@@ -47,8 +49,7 @@ def _health_path():
     而 `engine._output_health_write` 早就把视频侧失败写进了这个文件 ——
     NDI 音频侧却从来没写进去过。这里补上，让两条链共用同一份取证日志。
     """
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ",
-                        "output_health.log")
+    return storage_join(str(data_root()), "output_health.log")
 
 
 def _health_write(line):

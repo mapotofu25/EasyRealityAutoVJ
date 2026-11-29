@@ -7,15 +7,16 @@
   discogs 曲风表、曲风映射编辑器一并删除。
 
 现在选材只剩三条硬判据（全部来自确定性检测，见 `tags_def`）：
-  ① **角色**：素材在某图层角色下有勾选（`m.roles[role]`），且未被"排除自动匹配"；
+  ① **角色**：仅视频，素材在某图层角色下有勾选（`m.roles[role]`），且未被"排除自动匹配"；
   ② **动态档**：低 / 中 / 高（+ 频闪），按当前能量或段落档位过滤/前置；
-  ③ **能量**：<0.40 只要低动态（绝不闪）、0.40~0.75 中动态优先、≥0.75 高动态/频闪优先。
-候选用完再逐级兜底（同角色任意素材），绝不返回空表让图层黑掉。
+  ③ **能量**：按 `sections.TIER_LO/TIER_HI` 分档，低/中/高动态逐级匹配。
+候选用完再逐级兜底（同角色可用视频），无合格视频时返回空表。
 """
 
 import random
 
 import sections
+from auto_pool import is_auto_candidate
 from tags_def import DYNAMIC_HIGH, DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_FLICKER
 
 # ★★★ 2026-11-06：**直接引用 `sections` 的常量**，不再各存一份。
@@ -72,7 +73,7 @@ def score_of(m):
     return 0.5
 
 
-def _by_score(group, target, jitter=0.25):
+def _by_score(group, target, jitter=0.25, exclude_paths=()):
     """组内按「动态分离目标多近」排序，带随机抖动。
 
     ★ 2026-10-30 用户：「给素材也打分…roll 素材池时优先挑选贴近的数字」。
@@ -85,26 +86,22 @@ def _by_score(group, target, jitter=0.25):
     if not group:
         return group
 
-    return sorted(group, key=lambda m: abs(score_of(m) - target)
-                  + random.random() * jitter)
+    return sorted(group, key=lambda m: (str(m.path) in exclude_paths,
+                  abs(score_of(m) - target) + random.random() * jitter))
 
 
-def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None):
+def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None,
+                is_available=None):
     """从素材库挑素材（按动态档 + 能量，不再看曲风）。
 
     :param n: 最多返回几个；``None``/``<=0`` = 返回该档全部候选。
     :param exclude_paths: 刚进过池/刚播过的素材路径；优先避开，数量不够时才回填。
+    :param is_available: 后台文件可用性快照；缺失项连兜底也不能回填。
     """
-    all_cands = [m for m in library.values()
-                 if getattr(m, "roles", {}).get(role)
-                 and not getattr(m, "excluded", False)]
-    if not all_cands:
+    cands = [m for m in library.values() if is_auto_candidate(m, role, is_available)]
+    if not cands:
         return []
     _ex = {str(p) for p in (exclude_paths or ()) if p}
-    cands = [m for m in all_cands if str(getattr(m, "path", "")) not in _ex]
-    excluded = [m for m in all_cands if str(getattr(m, "path", "")) in _ex]
-    if not cands:                     # 全被排除：只能回填，绝不返回空池
-        cands, excluded = excluded, []
 
     eff = tier if tier in ("low", "mid", "high") else (
         "high" if energy >= TIER_HI else ("low" if energy < TIER_LO else "mid"))
@@ -120,38 +117,33 @@ def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None):
     if eff == "high":
         hi = [m for m in cands if _is_hi(_tags(m))]
         rest = [m for m in cands if m not in hi]
-        picked = _by_score(hi, target) + _by_score(rest, target)
+        picked = (_by_score(hi, target, exclude_paths=_ex)
+                  + _by_score(rest, target, exclude_paths=_ex))
     elif eff == "low":
         # 缓和段：低动态优先 → 中动态兜底 → 全池（**绝不主动选高动态/频闪**）
         lo = [m for m in cands if DYNAMIC_LOW in _tags(m)]
         mid = [m for m in cands if DYNAMIC_MID in _tags(m)]
-        picked = _by_score(lo, target) + _by_score(mid, target)
+        picked = (_by_score(lo, target, exclude_paths=_ex)
+                  + _by_score(mid, target, exclude_paths=_ex))
         if not picked:
-            picked = list(cands)
+            picked = _by_score(cands, target, exclude_paths=_ex)
     else:
         # 中段：中动态优先 → 低动态随后 → 未标兜底；高动态/频闪不进中档池
         mid = [m for m in cands if DYNAMIC_MID in _tags(m)]
         lo = [m for m in cands if DYNAMIC_LOW in _tags(m)]
         rest = [m for m in cands if not _is_hi(_tags(m))
                 and DYNAMIC_MID not in _tags(m) and DYNAMIC_LOW not in _tags(m)]
-        picked = (_by_score(mid, target) + _by_score(lo, target)
-                  + _by_score(rest, target))
+        picked = (_by_score(mid, target, exclude_paths=_ex)
+                  + _by_score(lo, target, exclude_paths=_ex)
+                  + _by_score(rest, target, exclude_paths=_ex))
         if not picked:
-            picked = list(cands)
+            picked = _by_score(cands, target, exclude_paths=_ex)
 
-    # 频闪只在能量高(≥0.75)放行；中低能量一律从池里剔除（用户：低中不要频闪）。
+    # 频闪沿用 TIER_HI 能量门槛，优先从中低能量候选中剔除。
     if energy < TIER_HI:
         no_flash = [m for m in picked if DYNAMIC_FLICKER not in _tags(m)]
         picked = no_flash or picked
 
     if n is None or int(n) <= 0:
         return picked
-    lim = int(n)
-    out = picked[:lim]
-    if len(out) < lim:
-        for m in excluded:
-            if len(out) >= lim:
-                break
-            if m not in out:
-                out.append(m)
-    return out
+    return picked[:int(n)]

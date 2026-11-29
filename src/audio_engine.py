@@ -11,6 +11,8 @@ soundcard 库导入时会在【当前线程】一次性 CoInitializeEx(MTA)，�
 绝不能在 GUI 主线程触碰 soundcard，否则 Qt OleInitialize 失败（0x80010106），
 系统文件对话框（IFileDialog 需要 COM STA）会直接卡死。
 """
+from app_paths import data_root
+from app_paths import storage_join
 import math
 import io
 import os          # `_rec_diag` 写 cue_health.log 用（本模块原先没有，漏了会 NameError）
@@ -19,6 +21,10 @@ import queue
 import threading
 from collections import deque
 import numpy as np
+from live_section import LiveSectionEstimator, SectionEstimate
+from tempo import BPM_MAX, fast_kick_bpm, kick_bpm, vote_bpm
+from tempo_follow import TempoFollower, recent_rate, retime_beat
+from beat_sync import PlaybackStart
 
 # ★ 局域网音频（自研轻量协议）：放在模块级 import —— `_run_lan` 与 `_capture_loop`
 #   都要用；放函数内每块 import 会走一次 sys.modules 查找（热路径，不划算）。
@@ -821,6 +827,10 @@ class RateEstimator:
             r_win = (_num / _den) if _den > 1e-9 else self.rate
         else:
             r_win = (off - o0) / span
+        # Clean recent offsets can follow a fader; noisy/quantized ones keep the long fit.
+        short_rate = recent_rate(self._hist)
+        if short_rate is not None:
+            r_win = short_rate
         if not (self.MIN_R <= r_win <= self.MAX_R):
             return self.rate
         # ★ 离群闸门：单次偏离不采信，**连续 OUT_N 次**才认定是真变速（绝不死锁）
@@ -869,6 +879,10 @@ class AudioState:
         #   所以「显示」与「驱动拍钟」必须解耦：这个字段只给界面看，不参与任何节奏计算。
         self.bpm_display = 0.0
         self.bpm_locked = False     # bpm_display 是否已是锁定值（界面据此加「≈」前缀）
+        self.bpm_following = False  # confirmed short-window tempo, not song playback rate
+        self.tempo_observation = (0.0, 0.0)  # latest worker BPM and monotonic timestamp
+        self.tempo_pulse_at = 0.0
+        self.analysis_epoch = 0     # 静音/重开音源后，后台结果只可发布到同一轮播放
         # ★★ 2026-10-28（用户报「本地分析 185 / 实时 182~183」）：
         #   实时 BPM 是「自相关找鼓点周期 + 60s 1BPM 直方图众数 + 指数平滑」，
         #   fps≈86 时 1 帧 = 3.6 BPM，靠抛物线插值细化也只能到 ±1 帧量级；
@@ -880,6 +894,8 @@ class AudioState:
         self.lib_bpm = 0.0
         self.beat_phase = 0.0       # 0..1 拍内相位
         self.beat_count = 0         # 总拍数
+        self.beat_sync_request = 0.0  # GUI -> capture: latest monotonic timestamp only
+        self.beat_sync = (0.0, False)  # capture -> engine: (monotonic seconds, manual)
         self.bar_count = 0          # 4/4 小节数（按识别出的小节头起算）
         self.downbeat_off = 0       # 小节头相位：4/4 里第 1 拍是 beat_count%4 的哪一相
         self.downbeat_conf = 0.0    # 小节头识别置信度 0..1（0=证据不足，沿用旧相位）
@@ -913,6 +929,7 @@ class AudioState:
         self.energy_trend = 0.0     # 能量趋势 -1..1（上升为正）
         self.vocalness = 0.0        # 人声占比估计 0..1（中频主导度）
         self.segment = "none"       # none/quiet/build/drop/peak/outro
+        self.display_section = SectionEstimate()  # UI only; segment keeps its scheduling semantics.
         self.silent_sec = 0.0       # 连续静音秒数
         self.lv_db = -80.0          # 当前 RMS 电平（dBFS），供 Kv 主视觉图层的静音判定使用
         self.recognized_song_id = -1  # 指纹识别确认的歌 id（-1=无/待机）
@@ -948,10 +965,12 @@ class AudioState:
                 "high": self.high, "energy": self.energy, "bpm": self.bpm,
                 "input_peak": self.input_peak, "input_clip": self.input_clip,
                 "bpm_display": self.bpm_display, "bpm_locked": self.bpm_locked,
+                "bpm_following": self.bpm_following,
                 "lib_bpm": self.lib_bpm,
                 # ★ 2026-11-02：离线 BPM 锚点（素材倍速优先用它）
                 "bpm_anchor": self.bpm_anchor,
                 "beat_phase": self.beat_phase, "beat_count": self.beat_count,
+                "beat_sync": self.beat_sync,
                 "bar_count": self.bar_count, "downbeat_off": self.downbeat_off,
                 "downbeat_conf": self.downbeat_conf, "drop": self.drop,
                 "is_beat": self.is_beat, "is_bar": self.is_bar,
@@ -960,8 +979,11 @@ class AudioState:
                 "beat_clarity": self.beat_clarity, "spec_complex": self.spec_complex,
                 "energy_trend": self.energy_trend, "vocalness": self.vocalness,
                 "segment": self.segment,
+                "display_section": {"label": self.display_section.label,
+                                    "updated_at": self.display_section.updated_at},
                 "spectrum": list(self.spectrum),
                 "silent_sec": self.silent_sec, "running": self.running,
+                "analysis_epoch": self.analysis_epoch,
                 "lv_db": self.lv_db,
                 "error": self.error, "device_desc": self.device_desc,
                 # ASIO 低延迟输入状态（界面显示"当前是不是真在用 ASIO、延迟多少"，
@@ -1081,6 +1103,7 @@ class _Analyzer:
         self.bpm_smooth = 0.0
         self.bpm_display = 0.0               # 显示用（未锁定也可有值），不参与拍钟
         self._bpm_votes = deque(maxlen=60)   # 60s 投票窗口，众数取 BPM（换歌静音清空）
+        self._tempo_follow = TempoFollower()
 
         self._bpm_lock = False               # 锁定建立标志（主段稳定后锁定，breakdown 不扰动）
         # ★ 2026-11-02：离线锚点的请求节流状态
@@ -1101,7 +1124,11 @@ class _Analyzer:
         self.beat_interval = 0.5
         self.beat_count = 0
         self.last_beat_t = 0.0
+        self._playback_start = PlaybackStart()
+        self._sync_request_seen = 0.0
         self.last_strong_t = 0.0
+        self._pll_kick_active = False
+        self._pll_last_onset = 0.0
         self.last_onset_t = 0.0
         self.last_drop_t = 0.0
         self.smooth = {"bass": 0.0, "mid": 0.0, "high": 0.0, "energy": 0.0}
@@ -1140,6 +1167,7 @@ class _Analyzer:
         self.fluct_peak = 0.0                  # 低频「起伏变化量」1s 累计的全曲慢峰（只升不降）
         self.prev_bass_e = None                # 上一块的低频能量（起伏差分用）
         self.kick_peak = 0.0                   # 低频通量 1s 累计的慢峰（只升不降，换歌重置）
+        self._kick_confirm_peak = 0.0         # 独立保留确认前的峰，避免滚动分位回落制造假突增
         self._peak_confirmed = False           # peak 可信度：是否被「显著更高的 kick」验证过
         self._peak_age = 0.0                   # 换歌/启动起未确认的秒数（90s 超时强制确认）
         self.bpm_samples = deque(maxlen=12)
@@ -1175,6 +1203,19 @@ class _Analyzer:
         self.seg_state = {"quiet_since": None, "build_since": None, "last_drop": 0.0,
                           "was_high": False, "high_since": None, "label": "none",
                           "seg_until": 0.0, "prev_e": 0.0}
+        self._display_section = LiveSectionEstimator()
+        self._idle_reset = False
+        self._last_feed_at = None
+        self._pulse_votes = deque(maxlen=3)
+
+    def _reset_playback_analysis(self):
+        # Reuse initialization so no feature history or energy reference survives.
+        # Keep the public beat counter monotonic and do not replay a manual sync.
+        kept = {key: getattr(self, key) for key in
+                ("blk", "energy_scale", "beat_count", "_downbeat_off", "_sync_request_seen")}
+        self.__init__(self.sr, self.block)
+        self.__dict__.update(kept)
+        self._idle_reset = True
 
     def _maybe_request_anchor(self, st, now):
         """判断要不要请 `BpmAnchor` 重算一次离线 BPM（**只打时间戳，不做分析**）。
@@ -1298,6 +1339,16 @@ class _Analyzer:
     def feed(self, data, st):
         """分析一个采集块并更新共享状态。任何异常由调用方兜底，不影响线程存活。"""
         now = time.perf_counter()
+        sig = np.mean(data, axis=1) if data.shape[1] > 1 else data[:, 0]
+        rms = float(np.sqrt(np.mean(sig ** 2)))
+        capture_gap = self._last_feed_at is not None and now - self._last_feed_at >= 3.0
+        session_reset = (capture_gap or (rms < 1e-4
+                         and st.silent_sec + self.block_sec >= 3.0 and not self._idle_reset))
+        if session_reset:
+            self._reset_playback_analysis()
+        elif rms >= 1e-4:
+            self._idle_reset = False
+        self._last_feed_at = now
         # ★ 2026-11-02：块计数（给能量 CSV 用）。放在最前面 —— 只要本块喂进来了就计，
         #   哪怕下面某一步抛异常（那种情况能量本来也会失真，正好能从 CSV 里看出来）。
         try:
@@ -1318,13 +1369,19 @@ class _Analyzer:
         except Exception:                                     # noqa: BLE001
             pass
         sid = getattr(st, "recognized_song_id", -1)
-        if sid is not None and sid >= 0 and sid != self._bpm_song:
+        song_changed = sid is not None and sid >= 0 and sid != self._bpm_song
+        if song_changed:
             self._bpm_song = sid
+            self._tempo_follow = TempoFollower()
             self._bpm_votes.clear()
             self._bpm_lock = False
             self._bpm_far_sec = 0.0
-        sig = np.mean(data, axis=1) if data.shape[1] > 1 else data[:, 0]
-        rms = float(np.sqrt(np.mean(sig ** 2)))
+        started = self._playback_start.update(now, rms, self.beat_interval)
+        request = float(st.beat_sync_request)
+        manual_sync = request > self._sync_request_seen
+        self._sync_request_seen = request
+        sync_at = (max(now - self.block_sec, min(now, request)) if manual_sync
+                   else now if started else 0.0)
 
         # ---- FFT ----
         # ★ 频带边界 / 24 段频谱的边界 / BPM 判定周期**只算一次**（见 _fft_plan）：
@@ -1404,6 +1461,8 @@ class _Analyzer:
 
         # ---- BPM 估计 v6（每 ~1s）：kick 节奏优先 + 谐波梳状 + 60s 投票众数 ----
         if self.flux_i % bpm_period == 0:
+            previous_bpm = self.bpm_smooth
+            was_locked = self._bpm_lock
             fps = self.sr / self.block
             bh = self.bass_flux_hist.copy()
             fh = self.flux_hist.copy()
@@ -1498,43 +1557,53 @@ class _Analyzer:
                     denom = acn[lag - 1] - 2 * acn[lag] + acn[lag + 1]
                     if abs(denom) > 1e-9:
                         delta = max(-0.5, min(0.5, 0.5 * (acn[lag - 1] - acn[lag + 1]) / denom))
-                # ★★ 2026-10-27（Round7 定案）：**钳位只用于"锁定/显示"，不用于"一致性校验"**。
-                #   现场问题：128BPM 的歌被估成双倍 256，再被 min(220) 压成 219.5
-                #   ⇒ 比值 1.72 既不是真值也不是整数倍 ⇒ BPM 校验把 97% 命中的正确匹配判成误识别。
-                #   但钳位不能直接去掉：`_bpm_votes` 的直方图/锁定判据都按 ≤220 设计，
-                #   放进来 256 会让 `bpm_smooth` 建立不了 ⇒ 拍钟/踩拍全停（功能倒退）。
-                #   ⇒ 另开一条**不钳位的原始值** `bpm_raw`，只供 BPM 一致性校验用（保谐波关系）。
+                # Keep the autocorrelation's legacy harmonic fold: a 256 BPM
+                # peak alone cannot distinguish 128 BPM offbeats from fast kicks.
                 _bpm_raw = 60.0 / ((lag + delta) / fps)
                 _bpm_raw = float(max(60.0, min(400.0, _bpm_raw)))
-                # ★★★ 2026-10-31（用户「实时分析的 bpm 怎么一直 219」）：
-                #   **先折半再钳位**。`min(220)` 把 350（=175×2）压成 219.5 这种非法值，
-                #   会让拍钟、BPM 校验、锁定众数三处同时错（详见 `fold_bpm_to_range`）。
-                bpm = fold_bpm_to_range(_bpm_raw, 60.0, 220.0)
+                # Only measured kick spacing may bypass the legacy harmonic fold.
+                fast_bpm = fast_kick_bpm(bh, 1.0 / fps)
+                # A clean new pulse train can settle before the 60s vote fills.
+                direct_bpm = kick_bpm(bh, 1.0 / fps)
+                self._pulse_votes.append(direct_bpm)
+                pulse_ready = (len(self._pulse_votes) == 3 and min(self._pulse_votes) > 0
+                               and max(self._pulse_votes) - min(self._pulse_votes) < 1.0)
+                if not self._bpm_lock and pulse_ready:
+                    self.bpm_smooth = float(np.median(self._pulse_votes))
+                    self._bpm_lock = True
+                anchor = float(getattr(st, "bpm_anchor", 0.0) or 0.0)
+                anchor_age = time.time() - float(getattr(st, "bpm_anchor_t", 0.0) or 0.0)
+                anchor_ok = (not song_changed and 199.5 <= anchor <= BPM_MAX and 0 <= anchor_age <= 60
+                             and any(abs(_bpm_raw * k - anchor) <= anchor * .04
+                                     for k in (1, 2, 3)))
+                if (anchor_ok and (not self._tempo_follow.active(now)
+                                   or abs(anchor - previous_bpm) > previous_bpm * .2)):
+                    # The existing background worker confirms dense mixes; no scan here.
+                    fast_bpm = anchor
+                    if abs(self.bpm_smooth - anchor) > 8:
+                        self._bpm_votes.clear()
+                    self.bpm_smooth = self.bpm_display = anchor
+                    self._bpm_lock = True
+                bpm = fast_bpm or direct_bpm or fold_bpm_to_range(_bpm_raw, 60.0, 220.0)
                 # ★★★ 同一轮：**撞顶区的票在已锁定后直接丢弃**。
                 #   实测 175 那批歌（`Edge -intro-` / `熾熱迴路` / `Deep Sleep`）在 drop/intro
                 #   仍会零星产出 218~220 的值 —— 那是"估计器抓错周期"的残余，不是真值：
                 #   · 丢掉它，`bpm_display`/`bpm_smooth` 都不再被它带跑（实测 smooth 偏差
                 #     从 44.5 降到 0.5，拍钟始终按 175 走）；
                 #   · 未锁定时**不丢**（冷启动只有这些票，丢了就永远锁不上）。
-                _rail_hit = bpm >= BPM_RAIL
+                _rail_hit = not fast_bpm and bpm >= BPM_RAIL
                 if _rail_hit and self._bpm_lock:
                     pass                     # 已锁定 + 撞顶 ⇒ 假值，不投票、不改显示
                 else:
                     self._bpm_votes.append(bpm)
                 vals = np.array(self._bpm_votes, dtype=np.float32)
                 if len(vals) >= 6:
-                    bins = np.arange(60.0, 221.0, 1.0)
-                    hist, edges = np.histogram(vals, bins=bins)
-                    peak = int(np.argmax(hist))
-                    mode = float(edges[peak] + 0.5)
-                    conf = float(hist[peak]) / len(vals)
+                    mode, conf = vote_bpm(vals)
                     if not self._bpm_lock:
-                        # 锁定建立：舞曲常见区间 [70,220] + 众数集中 + 票数足。
-                        # 下界 70：覆盖慢歌（用户会放 80 BPM 的场）。上界 220：Frenchcore/Uptempo
-                        #   190~220 BPM（2026-10-27 高 BPM 支持）。
+                        # Measured fast-kick evidence extends the lock to 300 BPM.
                         # intro 的半速值（64=128/2、73=146/2）：64 被下界 70 排除；73 这类
                         #   稀疏 intro 因半速修正找不到 146 的峰而保持 73——此为窄边界已知限制。
-                        if 70 <= mode <= 220 and conf >= 0.45 and len(vals) >= 20:
+                        if 70 <= mode <= BPM_MAX and conf >= 0.45 and len(vals) >= 20:
                             self.bpm_smooth = mode
                             self._bpm_lock = True
                         elif conf >= 0.4 and self.bpm_smooth > 0:
@@ -1558,12 +1627,12 @@ class _Analyzer:
                                 self._bpm_far_sec = 0.0
                     # ---- 显示用 BPM（**不参与拍钟/切换节奏**）----
                     # 门控只影响「锁不锁」，但界面显示不该被门控连坐：慢歌、极快曲、
-                    # 被估成半速的歌都要能看到一个数字。票数≥10 且 conf≥0.40 就发布，
+                    # 被估成半速的歌都要能看到一个数字。票数≥6 且 conf≥0.60 就发布，
                     # 并在未锁定时记 bpm_locked=False（界面显示成「≈ N」，与锁定值区分）。
-                    if len(vals) >= 10 and conf >= 0.40:
+                    if len(vals) >= 6 and conf >= 0.60:
                         if self._bpm_lock:
                             self.bpm_display = self.bpm_smooth
-                        elif mode >= BPM_RAIL and self.bpm_display > 0:
+                        elif not fast_bpm and mode >= BPM_RAIL and self.bpm_display > 0:
                             # ★ 2026-10-31：撞顶区的众数 = 被压平的双倍假值，不携带信息。
                             #   已有显示值时**不拿它盖掉**（实测 `Edge -intro-` / `熾熱迴路`
                             #   就在这种时段把 175.5 闪成 219.5）。
@@ -1571,14 +1640,39 @@ class _Analyzer:
                         else:
                             self.bpm_display = mode
 
+            if was_locked and self._bpm_lock:
+                # Preserve explicit harmonic corrections from the background worker.
+                reference = (self.bpm_smooth if abs(self.bpm_smooth - previous_bpm) > previous_bpm * .2
+                             else previous_bpm)
+                if reference != previous_bpm:
+                    self._tempo_follow = TempoFollower()
+                followed = self._tempo_follow.update(bh, 1.0 / fps, reference, now,
+                                                      st.tempo_observation)
+                if not followed and self._tempo_follow.active(now):
+                    followed = self._tempo_follow.bpm
+                if followed:
+                    self.bpm_smooth = self.bpm_display = followed
+                    self._bpm_far_sec = 0.0
+                    # Old votes must not drag the clock backwards when kicks disappear.
+                    self._bpm_votes.clear()
+                    self._bpm_votes.append(followed)
+                    self.last_beat_t = retime_beat(self.last_beat_t, now, previous_bpm, followed)
+            else:
+                self._tempo_follow = TempoFollower()
+
         # ---- 节拍相位 / 踩拍 / 鼓点活动 ----
         if self.bpm_smooth > 0:
-            self.beat_interval = max(0.25, min(1.2, 60.0 / self.bpm_smooth))
+            self.beat_interval = max(60.0 / BPM_MAX, min(1.2, 60.0 / self.bpm_smooth))
         strong = flux > max(1e-4, self.flux_ref * 0.55)
         # 低频 kick 强拍：bflux（20-200Hz 通量）超过其慢基准。人声/旋律的高频瞬态
         # 会产生全频 flux（strong）但几乎不产生低频通量——打击感必须用 kick_strong 计数，
         # 否则人声段 strike_density 虚高、能量降不下来（In The Atmosphere 教训）。
         kick_strong = bflux > max(1e-4, self.bflux_ref * 0.55)
+        pll_onset = (kick_strong and not self._pll_kick_active
+                     and now - self._pll_last_onset >= self.beat_interval * .6)
+        self._pll_kick_active = kick_strong
+        if pll_onset:
+            self._pll_last_onset = now
         if flux > max(3e-4, self.flux_ref * 0.35):
             self.last_onset_t = now
         beat_active = (now - self.last_onset_t) < 2.0
@@ -1591,21 +1685,29 @@ class _Analyzer:
         # 这样 beat_count 稳定对应音乐拍数，「切换点就近对齐 4 拍小节线」才能真正落到小节上。
         gap = now - self.last_beat_t
         is_beat = False
-        if self.bpm_smooth > 0 and self.last_beat_t > 0.0 and gap <= self.beat_interval * 3.0:
+        if sync_at:
+            self.last_beat_t = sync_at
+            self._downbeat_off = self.beat_count % 4
+            self._downbeat_reset()
+            self._db_change_beat = self.beat_count
+            self._pll_last_onset = now
+            is_beat = True
+        elif self.bpm_smooth > 0 and self.last_beat_t > 0.0 and gap <= self.beat_interval * 3.0:
             # 匀速推进（一次可能跨多拍，逐拍补齐 beat_count）
             while now - self.last_beat_t >= self.beat_interval:
                 self.last_beat_t += self.beat_interval
                 self.beat_count += 1
                 is_beat = True
             # 强拍锁相：把拍钟朝 onset 拉一点（小步，防抖）
-            if strong:
+            # One kick may span many blocks; repeated pulls can stall the clock.
+            if pll_onset:
                 ph = (now - self.last_beat_t) / self.beat_interval
                 err = ph if ph <= 0.5 else ph - 1.0     # -0.5~0.5：强拍相对最近拍点的相位偏差
                 if abs(err) < 0.3:
                     self.last_beat_t += err * self.beat_interval * 0.35
                 # 拍间隔微调：仅在 gap 接近当前间隔(0.8~1.3 倍)时吸收，防 offbeat 带偏
                 if 0 < gap < 4.0 and self.beat_interval * 0.8 <= gap <= self.beat_interval * 1.3:
-                    self.beat_interval = max(0.25, min(1.2, 0.85 * self.beat_interval + 0.15 * gap))
+                    self.beat_interval = max(60.0 / BPM_MAX, min(1.2, 0.85 * self.beat_interval + 0.15 * gap))
         else:
             # BPM 未建立 / 断档（静默、换歌、大间隙）：宽松自由推进（旧行为兜底，重置拍钟）
             if gap >= self.beat_interval and rms > 1e-4:
@@ -1690,7 +1792,13 @@ class _Analyzer:
         # 一旦真 drop 到来（kick 暴涨）或超时，立即确认，能量恢复满血。正常从头播的歌
         # 第一个 drop 就会确认，几乎不受影响（比时间一刀切的观察期精准）。
         self._peak_age += self.block_sec
-        if not self._peak_confirmed and (kick_density > self.kick_peak * 1.18 or self._peak_age > 90.0):
+        # Compare before updating the peak: current density can never exceed
+        # max(current density, reference). Observe several 1s windows first,
+        # so startup accumulation is not mistaken for an arriving Drop.
+        kick_increased = (self._peak_age > 4.0 and self._kick_confirm_peak > 1e-6
+                          and kick_density > self._kick_confirm_peak * 1.18)
+        self._kick_confirm_peak = max(self._kick_confirm_peak, kick_density)
+        if not self._peak_confirmed and (kick_increased or self._peak_age > 90.0):
             self._peak_confirmed = True
         # ★ 2026-10-27 修「连续 drop 能量 0.4~0.5」：原「确认标志」一刀切——开场即连续 drop 的
         #   歌 kick_density 平稳、从不超 kick_peak×1.18 ⇒ 卡在 1.54 因子 90 秒，kick_rel 被压到
@@ -1879,8 +1987,27 @@ class _Analyzer:
             s["label"] = label
             s["seg_until"] = now + 1.5
 
+        # Display estimates stay independent of segment, energy and beat scheduling.
+        display_bands = self.smooth["bass"] + self.smooth["mid"] + self.smooth["high"] + 1e-9
+        display_section = self._display_section.update(now, energy=E,
+            bass_share=self.smooth["bass"] / display_bands, kick_rate=strike_density,
+            kick_impact=kick_density / max(rms, 1e-6),
+            brightness=self.smooth["high"] / display_bands, rms=rms)
+
         # ---- 写共享状态 ----
         with st.lock:
+            if session_reset:
+                st.analysis_epoch += 1
+                st.bpm_anchor = st.bpm_anchor_t = st.anchor_req = 0.0
+                st.tempo_observation = (0.0, 0.0)
+                st.lib_bpm = 0.0
+                st.recognized_song_id, st.recognized_offset = -1, -1.0
+                st.recognized_rate, st.recognized_votes = 1.0, 0
+            if sync_at:
+                st.beat_sync = (sync_at, manual_sync)
+            if song_changed:
+                st.bpm_anchor = st.bpm_anchor_t = 0.0
+                st.tempo_observation = (0.0, 0.0)
             # 电平表用 dB 刻度（-30dBFS→0、-6dBFS→满），与耳朵/系统音量表的起伏一致。
             # 旧版 rms*6 线性放大：现代母带 RMS 0.15~0.3 乘 6 即满格，电平表 90% 时间爆红。
             lv_db = 20.0 * float(np.log10(max(rms, 1e-5)))
@@ -1891,8 +2018,13 @@ class _Analyzer:
             st.high = min(1.0, self.smooth["high"] * 16)
             st.energy = E
             st.bpm = self.bpm_smooth
+            if self._bpm_lock:
+                self.bpm_display = self.bpm_smooth
             st.bpm_display = self.bpm_display
             st.bpm_locked = self._bpm_lock
+            st.bpm_following = self._bpm_lock and self._tempo_follow.active(now)
+            st.tempo_pulse_at = (self._tempo_follow.updated_at
+                                 if self._tempo_follow.source == "pulse" else 0.0)
             st.beat_phase = min(1.0, max(0.0, phase))
             st.beat_count = self.beat_count
             # 小节数按识别出的小节头起算（相位未知时 downbeat_off=0，等价于旧行为）
@@ -1914,6 +2046,7 @@ class _Analyzer:
             st.energy_trend = energy_trend
             st.vocalness = vocalness
             st.segment = self.seg_state["label"] if now < self.seg_state["seg_until"] else "none"
+            st.display_section = display_section
             # 短静音后重新有声 = 大概率换歌：重置能量分析状态（wdb_base/bass_peak 等残留
             # 上一首歌的基线/慢峰，会导致新歌能量失真——用户反馈切歌后能量一直 0.5+）。
             # 3s 阈值（电子乐很少 3s 全静音；搓碟/EQ 短暂静音 <3s 不会误触发）。
@@ -1921,6 +2054,7 @@ class _Analyzer:
                 self.wdb_base = -60.0          # 重新冷启动锚定
                 self.bass_peak = 0.0
                 self._peak_confirmed = False   # 新歌 peak 重新观察（锚定保护重启）
+                self._kick_confirm_peak = 0.0
                 self._peak_age = 0.0
                 self._kick_e_smooth = 0.0      # 持续打击平滑重置
                 self.lv_smooth = 0.0           # 绝对响度线性 RMS 平滑重置（换歌后重新积累）
@@ -2407,15 +2541,33 @@ class AudioEngine:
         导致新任务永远排队、设备切不过去（一直采集最初选的设备）。"""
         self._gen += 1                      # 让当前采集失效
         gen = self._gen
+        anchor = getattr(self, "_anchor", None)
+        if anchor is not None:
+            anchor.stop()
         with self.state.lock:
             self.state.running = False
+            self.state.analysis_epoch += 1
             # ★★ 2026-10-08：每次重开音源都从干净状态起步。
+            self.state.display_section = SectionEstimate()
+            self.state.beat_sync_request = 0.0
+            self.state.beat_sync = (0.0, False)
+            self.state.bpm_anchor = self.state.bpm_anchor_t = 0.0
+            self.state.tempo_observation = (0.0, 0.0)
+            self.state.tempo_pulse_at = 0.0
+            self.state.bpm_following = False
             #   局域网音源的失败/状态文案若不清，会跨"切换设备"残留 ——
             #   用户从「局域网音频」切到系统声音再切回来，界面会先闪一下旧错误。
             self.state.lan_failed = ""
             self.state.lan_info = ""
         self._submit(lambda sc: self._run(sc, source_type, device_name, mono, sr, gen,
                                           ch0, ch1))
+
+    def sync_beat(self):
+        """Post one latest request; only the capture thread mutates its beat clock."""
+        if not self.state.running:
+            return False
+        self.state.beat_sync_request = time.perf_counter()
+        return True
 
     def stop(self):
         self._gen += 1                      # 当前采集在下次检查时退出
@@ -2458,7 +2610,7 @@ class AudioEngine:
             try:
                 import bandfeat as _bf
                 self._band = _bf.BandStore(
-                    os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ"), cache=8)
+                    str(data_root()), cache=8)
                 self._band_ready = self._band.ready()
             except Exception:                                    # noqa: BLE001
                 self._band_ready = False
@@ -2759,8 +2911,7 @@ class AudioEngine:
                     str(getattr(self, "_cold_why", "-")))
             except Exception:                                    # noqa: BLE001
                 pass
-            path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ",
-                                "cue_health.log")
+            path = storage_join(str(data_root()), "cue_health.log")
             _d = os.path.dirname(path)
             if _d and not os.path.isdir(_d):
                 os.makedirs(_d, exist_ok=True)      # 兜底：目录不在也能写（不在热路径，每 2s 一次）
@@ -2822,6 +2973,7 @@ class AudioEngine:
         import numpy as _np
         from charge_engine import FpResult
         _boost_current_thread()
+        recognition_epoch = self.state.analysis_epoch
         while not self._rec_stop.is_set():
             # ★ 2026-10-19 排查：每轮实际耗时 + 缓冲样本数（判断'循环慢'还是'采集停'）
             try:
@@ -2829,7 +2981,7 @@ class AudioEngine:
                 _prevp = float(getattr(self, '_loop_t_prev', 0.0) or 0.0)
                 self._loop_t_prev = _nowp
                 if _prevp > 0.0 and _nowp > 0.0:
-                    _lp2 = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'AutoVJ', 'loop_timing.log')
+                    _lp2 = storage_join(str(data_root()), 'loop_timing.log')
                     _n2 = int(getattr(self._fp_buf, 'filled', 0) or 0)
                     with io.open(_lp2, 'a', encoding='utf-8') as _f2:
                         _f2.write('%.3f' % _nowp + ' ' + '%.3f' % (_nowp - _prevp) + ' ' + '%d' % _n2 + chr(10))
@@ -2870,7 +3022,9 @@ class AudioEngine:
             # 静音超时 → 回待机（清空识别）
             with self.state.lock:
                 silent = self.state.silent_sec
-            if silent > 10.0:
+                current_epoch = self.state.analysis_epoch
+            if silent >= 3.0 or current_epoch != recognition_epoch:
+                recognition_epoch = current_epoch
                 eng.reset()
                 self._rate_est.reset()
                 with self.state.lock:
@@ -2882,7 +3036,7 @@ class AudioEngine:
             # ★★ 2026-11-12（静音待机 CPU）：缓冲里可能还留着上一次的声音，
             #   但当前采集电平已经是 0 —— 继续跑指纹/谱图只会反复匹配旧窗口，
             #   既白烧 CPU（实测 ~0.18 核），又可能在静音间隙把码表带到旧位置。
-            #   10s 以上的静音已在上面重置；这里只挡 0.5~10s 的纯数字静音。
+            #   3s 以上的静音已在上面重置；这里只挡 0.5~3s 的纯数字静音。
             try:
                 with self.state.lock:
                     _lvl_now = float(getattr(self.state, "level", 0.0) or 0.0)
@@ -3347,10 +3501,15 @@ class AudioEngine:
                         sid, _sid_conf, self._bpm_ok_flag,
                         getattr(fp_db, "last_hit_rate", 0.0), _tot,
                         lead=_fp_lead(fp_db))
-                    if _ok_pub and _lbpm > 0:
-                        self.state.lib_bpm = float(_lbpm)
-                    else:
-                        self.state.lib_bpm = 0.0
+                    if not self.state.lock.acquire(timeout=.05):
+                        self._last_gate = "state_lock_timeout"
+                        continue
+                    try:
+                        if recognition_epoch != self.state.analysis_epoch:
+                            continue
+                        self.state.lib_bpm = float(_lbpm) if _ok_pub and _lbpm > 0 else 0.0
+                    finally:
+                        self.state.lock.release()
                 except Exception:                            # noqa: BLE001
                     pass
 
@@ -3435,7 +3594,7 @@ class AudioEngine:
                     _prev_cur = int(getattr(self, "_lock_evt_sid", -2))
                     if int(cur) != _prev_cur and os.environ.get('AUTOVJ_REC_PROBE'):
                         self._lock_evt_sid = int(cur)
-                        _lp = os.path.join(os.environ.get("LOCALAPPDATA", ""), "AutoVJ", "lock_events.log")
+                        _lp = storage_join(str(data_root()), "lock_events.log")
                         # ★ 2026-10-27：把「放行判据」一起记下来。C 组误锁排查时
                         #   `[R]` 节流抓不到"刚好通过的那一窗"，事后只能靠猜是 strict/warp/
                         #   recode/streak 哪一条放的行；这里一次性落盘，判据 + 证据数字都在。
@@ -3451,6 +3610,8 @@ class AudioEngine:
                                    int(getattr(eng, "cand_bar", 0)),
                                    int(getattr(eng, "cand_hits", 0)))
                 with self.state.lock:
+                    if recognition_epoch != self.state.analysis_epoch:
+                        continue
                     self.state.recognized_song_id = cur
                     if cur >= 0 and sid == cur and votes > 0:
                         # 估计输入播放速率 r（同一首歌连续识别时累计；Δoff/Δt 即 r）
@@ -3664,8 +3825,7 @@ class AudioEngine:
                     t2 = time.perf_counter()
                     if t2 - float(getattr(self, "_rec_err_t", 0.0) or 0.0) >= 10.0:
                         self._rec_err_t = t2
-                        _p = os.path.join(os.environ.get("LOCALAPPDATA", ""),
-                                          "AutoVJ", "cue_health.log")
+                        _p = storage_join(str(data_root()), "cue_health.log")
                         _d = os.path.dirname(_p)
                         if _d and not os.path.isdir(_d):
                             os.makedirs(_d, exist_ok=True)
@@ -4051,15 +4211,11 @@ class AudioEngine:
         #   用错采样率会让重采样比例偏，锚点直接算错。sr 变了（换设备/换采样率）就重建。
         try:
             _old = self._anchor
-            if _old is None or int(getattr(_old, "sr", 0) or 0) != int(sr):
-                if _old is not None:
-                    try:
-                        _old.stop()
-                    except Exception:                             # noqa: BLE001
-                        pass
-                from bpm_anchor import BpmAnchor
-                self._anchor = BpmAnchor(self.state, sr=int(sr))
-                self._anchor.start()
+            if _old is not None:
+                _old.stop()
+            from bpm_anchor import BpmAnchor
+            self._anchor = BpmAnchor(self.state, sr=int(sr))
+            self._anchor.start()
         except Exception:                                        # noqa: BLE001
             self._anchor = None
         with mic.recorder(samplerate=sr, channels=2) as rec:

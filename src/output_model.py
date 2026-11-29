@@ -373,6 +373,29 @@ def config_by_id(data, cid):
     return None
 
 
+def consumed_sources(cfg, shown=(), preview="", thumbnails=False):
+    """Sources needed by preview, windows, thumbnails or configured network routes."""
+    screens = (cfg or {}).get("screens") or []
+    by_id = {str(s.get("id") or ""): s for s in screens}
+    needed = {str(s.get("id") or "") for s in screens if s.get("type") == "main"}
+    selected = set(shown) | {str(preview or "")}
+    network = bool((cfg or {}).get("ndi_enabled") or (cfg or {}).get("spout_enabled"))
+    for screen in screens:
+        sid = str(screen.get("id") or "")
+        if not (thumbnails or network or sid in selected or screen.get("ndi")
+                or screen.get("spout") or _as_int(screen.get("display"), -2) >= 0):
+            continue
+        seen = set()
+        while sid and sid not in seen:
+            seen.add(sid)
+            source = by_id.get(sid, {})
+            if source.get("type") in ("main", "independent"):
+                needed.add(sid)
+                break
+            sid = str(source.get("source_id") or "")
+    return needed
+
+
 def main_screen(cfg):
     for s in (cfg or {}).get("screens") or []:
         if s.get("type") == "main":
