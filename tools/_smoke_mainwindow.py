@@ -572,6 +572,9 @@ def main():
     ck("图层栈有行（layers_panel.rows 非空）",
        len(getattr(w.layers_panel, "rows", []) or []) >= 0,
        len(getattr(w.layers_panel, "rows", []) or []))
+    ck("单屏冷启动：完整显示输出控件", all(not control.isHidden() for control in (
+        w.output_panel.resolution, w.output_panel.btn_show_out, w.output_panel.chk_aspect,
+        w.output_panel.chk_border, w.output_panel.chk_top, w.output_panel.btn_reset_win)))
 
     if os.environ.get("AUTOVJ_UI_COPY_ONLY") == "1":
         check_ui_copy(w)
@@ -604,6 +607,9 @@ def main():
            and getattr(w, "_multi_col_right", None) is not None)
         st = getattr(w, "output_studio", None)
         ck("打开多屏：预览工作区已建", st is not None and st.preview is not None)
+        ck("多屏输出：无可拖动窗口选项", -1 not in [
+            w.output_panel.screen_combo.itemData(i)
+            for i in range(w.output_panel.screen_combo.count())])
         # 直接踢一次自动分配（外层吞异常 ⇒ 必须直接调才能验出 BUG-1 这类问题）
         w._auto_size_blocks_split(force=True)
         ck("块区高度自动分配：调用未抛异常", True)
@@ -615,8 +621,20 @@ def main():
         traceback.print_exc()
 
     try:
+        # Simulate a remembered physical monitor, including monitor index zero.
+        # Merely changing workspaces before VJ starts must not activate it.
+        import output_model as om
+        plan = om.active_config(w.cfg.data)
+        om.main_screen(plan)["display"] = 0
+        w.cfg["output"]["screen"] = 0
+        ck("模式切换测试：尚未开始 VJ", not w.engine.running)
         w.btn_multi_out.setChecked(False)
         pump(8)
+        from PySide6.QtTest import QTest
+        QTest.qWait(350)  # include the deferred apply_output_screen callback
+        ck("未开始 VJ 切回单屏：输出保持关闭", w.cfg["output"]["screen"] == -2
+           and not w.out_win.isVisible()
+           and all(not win.isVisible() for win in w.out_wins.values()))
         ck("关闭多屏：回到普通演出台无异常", True)
         ck("关闭多屏：图层栈回到单屏左列",
            w._stage_left_split.indexOf(w.layers_panel) >= 0)
@@ -663,6 +681,8 @@ def main():
 
     w.close()
     pump(4)
+    ck("退出：全部 Qt 输出窗口已释放", w.out_win is None and not w.out_wins)
+    ck("退出：引擎线程已停止", not w.engine_thread.isRunning())
 
     bad = len(_results) - sum(1 for x in _results if x)
     print("\n通过 %d / 失败 %d" % (len(_results) - bad, bad), flush=True)

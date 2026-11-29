@@ -69,6 +69,8 @@ def test_mainwindow_workflow_delegates_match_controller_signatures():
 def test_mainwindow_partial_instance_lazy_controller_delegation():
     """绕过 __init__ 的半初始化 MainWindow 实例也能懒创建控制器并正确转发调用。"""
     mw = MainWindow.__new__(MainWindow)
+    from PySide6.QtWidgets import QMainWindow
+    QMainWindow.__init__(mw)
     mw.library = {
         "a.mp4": SimpleNamespace(path="a.mp4", kind="video", tags=[]),
         "b.mp4": SimpleNamespace(path="b.mp4", kind="video", tags=["高能"]),

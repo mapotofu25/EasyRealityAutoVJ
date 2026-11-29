@@ -1,6 +1,16 @@
 """Update live automatic pools without restarting the picture already on air."""
 
 
+AUTO_POOL_SIZE = 4
+
+
+def is_auto_candidate(clip, role, is_available=None):
+    return (getattr(clip, "kind", None) == "video"
+            and not getattr(clip, "excluded", False)
+            and getattr(clip, "roles", {}).get(role, False)
+            and (is_available is None or is_available(clip)))
+
+
 def request_pool_refresh(window):
     engine = getattr(window, "engine", None)
     request = getattr(engine, "request_auto_pool_refresh", None)
@@ -30,18 +40,22 @@ def record_auto_play(layer, clip):
 def update_live_pool(layer, picked, is_available):
     old = list(layer.clips)
     def eligible(clip):
-        return (is_available(clip) and not clip.excluded
-                and clip.roles.get(layer.role, False))
+        return is_auto_candidate(clip, layer.role, is_available)
 
     # Keep index-based playback controls attached to their original media.
     anchors = [layer.cur, layer.fixed]
     if layer.trans_active:
         anchors.append(layer.prev_idx)
     anchors.extend(layer.pair or ())
-    keep = {clip.path for clip in picked}
+    selected = []
     for index in anchors:
-        if 0 <= index < len(old) and eligible(old[index]):
-            keep.add(old[index].path)
+        if (0 <= index < len(old) and eligible(old[index])
+                and old[index].path not in selected and len(selected) < AUTO_POOL_SIZE):
+            selected.append(old[index].path)
+    for clip in picked:
+        if eligible(clip) and clip.path not in selected and len(selected) < AUTO_POOL_SIZE:
+            selected.append(clip.path)
+    keep = set(selected)
     clips, seen = [], set()
     for clip in old:
         if clip.path in keep and eligible(clip):
@@ -49,7 +63,7 @@ def update_live_pool(layer, picked, is_available):
                 clips.append(clip)
                 seen.add(clip.path)
     for clip in picked:
-        if clip.path not in seen:
+        if clip.path in keep and clip.path not in seen:
             clips.append(clip)
             seen.add(clip.path)
     if [c.path for c in old] == [c.path for c in clips]:

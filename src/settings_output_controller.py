@@ -932,13 +932,17 @@ class SettingsOutputController:
             pass
 
     def set_output_screen(self, i):
-        """输出显示器（S2 #14）：下拉索引 0=关闭(-2) / 1=窗口模式(-1) / 2..=显示器 0.."""
+        """Read the stable display identifier; multi-output has no windowed option."""
         _mw = self._mw
+        display = _mw.output_panel.screen_combo.itemData(i)
+        if display is None:
+            return
+        display = int(display)
         _mw._user_output_changed = True
         # U2：多路 + 绑定屏 ⇒ 存到该屏（切屏读自己的）
         _sc = _mw._bound_screen_for_output()
         if _sc is not None:
-            _new_disp = int(i) - 2
+            _new_disp = display
             _other = _mw._screen_using_display(_new_disp, _sc)
             if _other is not None:
                 _msgbox().warning(
@@ -963,7 +967,7 @@ class SettingsOutputController:
             except Exception:                                  # noqa: BLE001
                 pass
             return
-        _mw.cfg["output"]["screen"] = int(i) - 2
+        _mw.cfg["output"]["screen"] = display
         _mw.cfg.save()
         # ★ 2026-11-11：**始终立即生效**，不再只在 engine.running 时应用。
         #   旧逻辑在停止状态下只写配置 ⇒ 用户在「多屏输出（单路）」里选
@@ -1334,6 +1338,8 @@ class SettingsOutputController:
     def _on_display_windows_tick(self):
         """把引擎为每屏复制的最新帧送到各自的输出窗口。"""
         _mw = self._mw
+        if getattr(_mw, "_closing", False):
+            return
         # GPU 合成器的原生 GLFW 窗已经接管主屏显示。Qt 输出窗若还 Visible，
         # 会继续在 GUI 定时器里上传 1080p，把 engine 的 GPU 合成拖到 10fps。
         try:
@@ -1562,6 +1568,8 @@ class SettingsOutputController:
     def _on_native_display_changed(self, on):
         """GPU 合成器接管/释放原生主屏输出窗时，同步 Qt 输出窗。"""
         _mw = self._mw
+        if getattr(_mw, "_closing", False):
+            return
         try:
             if on:
                 # 原生 GLFW 窗已经是主屏输出；Qt 窗必须彻底隐藏，否则它仍在
@@ -1593,6 +1601,8 @@ class SettingsOutputController:
         同一个窗口搬到新显示器。现在主屏继续用 `out_win`，其余屏各建一个窗口。
         """
         _mw = self._mw
+        if getattr(_mw, "_closing", False):
+            return
         try:
             import output_model as _om
             cfg = _om.active_config(_mw.cfg.data)
@@ -1607,17 +1617,11 @@ class SettingsOutputController:
         # （两个窗口会互相遮挡，而且 Qt 窗口的 GL 上传正是慢帧来源）。
         try:
             _native_main = bool(_mw.engine.gpu_native_display())
+            _native_render = bool(getattr(_mw.engine, "render_process_active", lambda: False)())
         except Exception:                                      # noqa: BLE001
             _native_main = False
+            _native_render = False
         qscreens = QGuiApplication.screens()
-        # ★ 2026-11-26：窗口模式(-1)的**非主屏**只有在该屏被选中时才有监视窗。
-        #   旧行为是后台每块屏也常驻一个 1080p 窗口，和主屏抢同一个 GUI 定时器，
-        #   主屏实际只剩 17~21 帧。Spout/NDI 仍按 30fps 发送，不受影响。
-        try:
-            _sel_sid = str((getattr(_mw.output_panel, "_screen", None) or {})
-                           .get("id") or "")
-        except Exception:                                      # noqa: BLE001
-            _sel_sid = ""
         wanted = {}
         used_disp = {}
         for s in screens:
@@ -1628,17 +1632,20 @@ class SettingsOutputController:
                 disp = int(s.get("display", -2))
             except (TypeError, ValueError):
                 disp = -2
-            if disp == -2:
+            if disp < 0 or disp >= len(qscreens):
                 continue
             if _native_main and str(s.get("type") or "") == "main":
                 continue
-            if (disp == -1 and str(s.get("type") or "") != "main"
-                    and sid != _sel_sid):
+            # Each physical main/independent screen has its own GLFW renderer.
+            # Opening another Qt window on that monitor causes duplicate uploads
+            # and competing fullscreen windows, even if the main screen is off.
+            if (_native_render and disp >= 0
+                    and s.get("type") in ("main", "independent")):
                 continue
-            # 防御旧脏配置：同一台物理显示器只允许一块屏；后来的退回窗口模式。
+            # Legacy windowed or duplicate routes stay closed in multi-output.
             if disp >= 0:
                 if disp in used_disp:
-                    disp = -1
+                    continue
                 else:
                     used_disp[disp] = sid
             wanted[sid] = (s, disp)
@@ -1711,30 +1718,19 @@ class SettingsOutputController:
             # ★ 2026-11-17：状态没变就**不要**再 showFullScreen / show_windowed。
             #   这两个调用会触发 Windows 窗口激活/几何重排；多屏时每切一次屏
             #   都把全部窗口重新全屏一遍 ⇒ 用户看到 UI 按键要等几秒。
-            _target = None
-            if disp == -1:
-                _state = ("window",)
-            elif 0 <= disp < len(qscreens):
-                _state = ("full", disp)
-                _target = qscreens[disp]
-            else:
-                # 显示器索引已不存在（拔掉屏/换机器）⇒ 退回窗口模式，别让画面消失
-                _state = ("window",)
+            _state = ("full", disp)
+            _target = qscreens[disp]
             _same = False
             try:
                 _same = (_mw._out_win_state.get(sid) == _state
                          and win.isVisible()
-                         and (win.isFullScreen() if _state[0] == "full"
-                              else not win.isFullScreen())
-                         and (_state[0] != "full" or win.screen() == _target))
+                         and win.is_output_fullscreen()
+                         and win.screen() == _target)
             except Exception:                                  # noqa: BLE001
                 _same = False
             if not _same:
-                if _state[0] == "window":
-                    win.show_windowed()
-                else:
-                    # show_fullscreen_on 内部会 showFullScreen；不要先 show() 再加一次激活。
-                    win.show_fullscreen_on(_target)
+                # Borderless full-screen uses WindowNoState, not Qt.FullScreen.
+                win.show_fullscreen_on(_target)
                 _mw._out_win_state[sid] = _state
         # 清掉已经不在 wanted 里的旧状态
         for sid in list(_mw._out_win_state.keys()):
@@ -1752,6 +1748,8 @@ class SettingsOutputController:
         #   Qt 输出窗仍应正常显示；以前只判断 render_process_active()，
         #   单屏/窗口模式下会把输出窗一起藏掉，表现为“打不开显示器输出”。
         _mw = self._mw
+        if getattr(_mw, "_closing", False):
+            return
         try:
             if bool(getattr(_mw.engine, "gpu_native_display", lambda: False)()):
                 try:
@@ -1789,7 +1787,7 @@ class SettingsOutputController:
         _mw._hide_extra_output_windows()
         idx = int(_mw.cfg["output"].get("screen", -2))
         screens = QGuiApplication.screens()
-        if idx <= -2:
+        if idx <= -2 or (_mw._multi_ui_active() and idx < 0):
             # ★ S2 #14：「关闭」⇒ 不弹输出窗口（默认行为）。引擎照常合成，
             #   Spout/NDI 发送不受影响（它们不走显示器窗口）。
             try:
@@ -1807,8 +1805,9 @@ class SettingsOutputController:
                 pass
             return
         if 0 <= idx < len(screens):
-            _mw.out_win.show()
-            _mw.out_win.show_fullscreen_on(screens[idx])
+            if not (_mw.out_win.isVisible() and _mw.out_win.is_output_fullscreen()
+                    and _mw.out_win.screen() == screens[idx]):
+                _mw.out_win.show_fullscreen_on(screens[idx])
         else:
             _mw.out_win.show_windowed()
         try:
@@ -2017,7 +2016,7 @@ class SettingsOutputController:
             _cb = _mw.output_panel.screen_combo
             _cb.blockSignals(True)
             try:
-                _cb.setCurrentIndex(int(o.get("screen", -2)) + 2)
+                _cb.setCurrentIndex(max(0, _cb.findData(int(o.get("screen", -2)))))
             finally:
                 _cb.blockSignals(False)
         except Exception:                                      # noqa: BLE001
@@ -2032,7 +2031,8 @@ class SettingsOutputController:
         try:
             import output_model as _om0
             _c0 = _om0.active_config(_mw.cfg.data)
-            _mw.output_panel.set_mode(str((_c0 or {}).get("mode", "multi")))
+            _mw.output_panel.set_mode(str((_c0 or {}).get("mode", "multi"))
+                                      if _mw._multi_ui_active() else "stage")
         except Exception:                                        # noqa: BLE001
             pass
         _mw.output_panel.chk_spout.setChecked(o.get("spout_enabled", False))

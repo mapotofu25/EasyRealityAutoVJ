@@ -353,8 +353,9 @@ class OutputWindow(QWidget):
 
     # ---------- 窗口行为 ----------
     def mousePressEvent(self, e):
-        # 无边框窗口：左键按住可拖拽移动（避免挡住对话框时无法移开）
-        if e.button() == Qt.LeftButton and (self.windowFlags() & Qt.FramelessWindowHint):
+        # Only windowed previews may be dragged; monitor output stays anchored.
+        if (e.button() == Qt.LeftButton and not self.is_output_fullscreen()
+                and (self.windowFlags() & Qt.FramelessWindowHint)):
             self._drag_pos = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
             e.accept()
             return
@@ -633,13 +634,15 @@ class OutputWindow(QWidget):
         以前关闭窗口会把窗口实际大小写回去，于是用户选的分辨率被悄悄改掉
         （选 1080p → 窗口被拖小 → 下次启动变回小尺寸）。
         """
-        g = None
+        geo = None
         if not self.is_output_fullscreen():
             g = self.geometry()
+            geo = [g.x(), g.y(), g.width(), g.height()]
         elif getattr(self, "_win_geom", None):
-            g = self._win_geom
-        if g is not None:
-            self.cfg["output"]["geometry"] = [g.x(), g.y(), g.width(), g.height()]
+            # show_fullscreen_on remembers window geometry as four integers.
+            geo = list(self._win_geom)
+        if geo is not None:
+            self.cfg["output"]["geometry"] = geo
         self.cfg.save()
         super().closeEvent(ev)
 

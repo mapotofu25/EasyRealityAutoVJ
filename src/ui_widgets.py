@@ -872,7 +872,8 @@ class OutputPanel(QWidget):
         for i, sc in enumerate(self._screens):
             tag = "（主）" if sc == QGuiApplication.primaryScreen() else ""
             items.append(f"显示器 {i + 1} 全屏{tag}  {sc.geometry().width()}x{sc.geometry().height()}")
-        self.screen_combo.addItems(items)
+        for i, text in enumerate(items):
+            self.screen_combo.addItem(text, i - 2)
         self.screen_combo.setToolTip(
             "关闭 = 不弹出输出窗口（默认；开始 VJ 时仍会自动显示，可在这里关掉）\n"
             "窗口模式 = 可拖动的独立窗口；显示器 N = 全屏到该显示器（适合双屏演出）")
@@ -984,11 +985,11 @@ class OutputPanel(QWidget):
         if combo is None:
             return
         occupied = {}
+        _multi_on = False
         try:
             import output_model as _om
             cfg = _om.active_config(self.main.cfg.data)
             sid = str((screen or {}).get("id") or "")
-            _multi_on = False
             try:
                 _multi_on = bool(self.main._multi_ui_active())
             except Exception:                                  # noqa: BLE001
@@ -1006,24 +1007,25 @@ class OutputPanel(QWidget):
         except Exception:                                          # noqa: BLE001
             occupied = {}
         try:
-            _old_idx = combo.currentIndex()
+            _old_display = combo.currentData()
         except Exception:                                          # noqa: BLE001
-            _old_idx = 0
+            _old_display = -2
         try:
             combo.blockSignals(True)
             combo.clear()
-            combo.addItem(T("关闭（不弹出输出窗口）"))
-            combo.addItem(T("窗口模式（可拖动）"))
+            combo.addItem(T("关闭（不弹出输出窗口）"), -2)
+            if not _multi_on:
+                combo.addItem(T("窗口模式（可拖动）"), -1)
             self._screens = QGuiApplication.screens()
             for i, sc in enumerate(self._screens):
-                tag = "（主）" if sc == QGuiApplication.primaryScreen() else ""
-                txt = "显示器 %d 全屏%s  %dx%d" % (
+                tag = T("（主）") if sc == QGuiApplication.primaryScreen() else ""
+                txt = Tf("显示器 {} 全屏{}  {}x{}",
                     i + 1, tag, sc.geometry().width(), sc.geometry().height())
                 if i in occupied:
                     txt += Tf("　·　已占用（{}）", occupied[i])
-                combo.addItem(txt)
+                combo.addItem(txt, i)
                 try:
-                    item = combo.model().item(i + 2)
+                    item = combo.model().item(combo.findData(i))
                     if item is not None:
                         item.setEnabled(i not in occupied)
                         if i in occupied:
@@ -1034,8 +1036,7 @@ class OutputPanel(QWidget):
             # 重建后恢复原选择（否则启动回填会被打回「关闭」）
             try:
                 if combo.count() > 0:
-                    combo.setCurrentIndex(
-                        max(0, min(combo.count() - 1, int(_old_idx))))
+                    combo.setCurrentIndex(max(0, combo.findData(_old_display)))
             except Exception:                                      # noqa: BLE001
                 pass
         except Exception:                                          # noqa: BLE001
@@ -1056,6 +1057,7 @@ class OutputPanel(QWidget):
           无边框 / 窗口置顶 / 重置窗口大小（用户第 14 条）。
         """
         single = str(mode) == "single"
+        stage = str(mode) == "stage"
         _prev_mode = getattr(self, "_last_mode", None)
         self._last_mode = str(mode)
         # (控件, 单路是否显示, 多路是否显示)
@@ -1072,7 +1074,7 @@ class OutputPanel(QWidget):
             if w is None:
                 continue
             try:
-                w.setVisible(in_single if single else in_multi)
+                w.setVisible(stage or (in_single if single else in_multi))
             except Exception:                                     # noqa: BLE001
                 pass
         # 下面 4 项两种模式都显示（单路时就是"独立一块"的全部内容）
@@ -1102,6 +1104,7 @@ class OutputPanel(QWidget):
         单路下 `screen=None` ⇒ 退回原来的全局一份。
         """
         self._screen = screen
+        self.set_mode(mode if self.main._multi_ui_active() else "stage")
         self._rebuild_screen_combo(screen)
         # ★★ V6（用户第 8 条，真根因）：这两个标签以前**写死常量**、从不按屏更新 ⇒
         #    用户改屏名成 898 之后，标签还显示 EasyRealityAutoVJ（他看的是标签）。
@@ -1157,8 +1160,7 @@ class OutputPanel(QWidget):
                 self.resolution.setEditText("%d x %d" % (w, h))
             # 切分/复制屏尺寸由 UV/源屏推导，输出面板里的分辨率不可直接改
             self.resolution.setEnabled(_type not in ("split", "copy"))
-            self.screen_combo.setCurrentIndex(
-                max(0, min(self.screen_combo.count() - 1, 0 if disp is None else disp + 2)))
+            self.screen_combo.setCurrentIndex(max(0, self.screen_combo.findData(disp)))
             self.chk_spout.setChecked(sp)
             self.chk_ndi.setChecked(nd)
             self.chk_alpha.setChecked(al)
@@ -1286,17 +1288,7 @@ class OutputPanel(QWidget):
 
     def retranslate(self):
         """语言切换：重建含显示器名/分辨率的下拉项（这些项是动态拼出来的）"""
-        cur = self.screen_combo.currentIndex()
-        self.screen_combo.blockSignals(True)
-        self.screen_combo.clear()
-        items = [T("关闭（不弹出输出窗口）"), T("窗口模式（可拖动）")]
-        for i, sc in enumerate(self._screens):
-            tag = T("（主）") if sc == QGuiApplication.primaryScreen() else ""
-            items.append(Tf("显示器 {} 全屏{}  {}x{}", i + 1, tag,
-                            sc.geometry().width(), sc.geometry().height()))
-        self.screen_combo.addItems(items)
-        self.screen_combo.setCurrentIndex(max(0, min(cur, len(items) - 1)))
-        self.screen_combo.blockSignals(False)
+        self._rebuild_screen_combo(getattr(self, "_screen", None))
 
 
 class HotkeyDialog(I18nDialog):
@@ -2032,7 +2024,7 @@ class _FloatingLibraryWindow(QWidget):
     """素材库浮动窗口：可拖动、可缩放，关闭=隐藏（不销毁）。"""
 
     def __init__(self, main):
-        super().__init__(None, Qt.Tool | Qt.Window)
+        super().__init__(main, Qt.Window)
         self.main = main
         self.setWindowTitle("素材库")
         self.setAttribute(Qt.WA_DeleteOnClose, False)

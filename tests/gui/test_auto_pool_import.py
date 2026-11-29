@@ -104,7 +104,7 @@ def test_folder_import_updates_preexisting_auto_rows_and_keeps_real_frames(
             return all(str(path) in [grid.item(i).data(Qt.UserRole).path
                 for i in range(grid.count())] for path, (_, grid) in zip(sources, panel.rows))
         qtbot.waitUntil(rows_synced, timeout=5000)
-        assert all(len(layer.clips) == (7 if existing else 1) for layer in engine.layers)
+        assert all(len(layer.clips) == (4 if existing else 1) for layer in engine.layers)
         assert all(grid.count() == len(layer.clips)
                    for layer, (_, grid) in zip(engine.layers, panel.rows))
         assert all(not grid.item(i).icon().isNull()

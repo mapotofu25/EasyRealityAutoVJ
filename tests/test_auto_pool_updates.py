@@ -63,7 +63,7 @@ def test_new_media_enters_live_pool_and_preserves_playback_and_fixed(pool, tmp_p
     layer.last_switch_t = 123.0
     new = add_clip(host, tmp_path)
     assert new in layer.clips and new in layer.auto_clips
-    assert len(layer.clips) == 5
+    assert len(layer.clips) == 4
     assert layer.clips[layer.cur] is clips[2]
     assert layer.player is player and not player.closed
     assert layer.clip_xforms[layer.cur]["x"] == .31
@@ -102,8 +102,26 @@ def test_pool_index_controls_survive_active_transition_and_beat_pair(pool, tmp_p
     assert layer.clips[layer.prev_idx] is clips[1]
     assert [layer.clips[i] for i in layer.pair] == [clips[2], clips[3]]
     assert new in layer.clips
-    assert layer.clips[layer.pre_idx] is clips[0]
+    assert len(layer.clips) == 4
+    assert layer.pre_idx == -1 and not layer.warm_pend
     assert layer.trans_active and layer.trans_start == 91.0 and layer.beat_sec == "drop"
+
+
+def test_import_waits_for_space_when_all_four_slots_have_playback_controls(pool, tmp_path):
+    host, layer, clips, _ = pool
+    layer.fixed, layer.prev_idx = 0, 1
+    layer.trans_active = True
+    layer.pair = (2, 3)
+    new = add_clip(host, tmp_path)
+    assert len(layer.clips) == 4 and new not in layer.clips
+    assert layer.clips[layer.fixed] is clips[0]
+    assert layer.clips[layer.prev_idx] is clips[1]
+    assert [layer.clips[i] for i in layer.pair] == [clips[2], clips[3]]
+    layer.trans_active, layer.pair = False, None
+    host.request_auto_pool_refresh()
+    host._media_watch_at = 0
+    host._refresh_auto_layers({"energy": .5})
+    assert new in layer.clips and len(layer.clips) == 4
 
 
 def test_later_role_analysis_and_exclusion_refresh_without_path_change(pool, tmp_path):

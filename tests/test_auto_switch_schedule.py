@@ -51,7 +51,8 @@ def test_scheduler_keeps_switching_with_or_without_a_locked_live_tempo(monkeypat
     assert len(times) >= int(120 / expected_seconds) - 1
     assert all(b - a == pytest.approx(expected_seconds, abs=.06)
                for a, b in zip(times, times[1:]))
-    assert len(set(played[:len(clips)])) == len(clips)
+    assert len(layer.clips) == 4
+    assert len(set(played[:4])) == 4
     assert all(a != b for a, b in zip(played, played[1:]))
     layer.close_all()
 

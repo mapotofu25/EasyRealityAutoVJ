@@ -32,7 +32,7 @@ from PySide6.QtGui import QImage, QPainter, QColor
 
 from media_manager import make_player, _STALL_SECS
 from match_engine import match_clips
-from auto_pool import least_recent_clips, record_auto_play
+from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
 from tap_tempo import PerformanceTempo, TempoRequest
@@ -2249,23 +2249,29 @@ class AutoVJEngine(QObject):
                         _xf_keep[_p] = dict(_x)
             except Exception:                                  # noqa: BLE001
                 _xf_keep = {}
-            # Full eligible references; decoder creation stays lazy and LRU-bounded.
-            picked = list(match_clips(energy, self.library, role=lay.role, n=None,
+            # Match energy first, then prefer videos outside the recent four-clip batches.
+            excluded = set(getattr(lay, "_pool_history", ()) or ())
+            excluded.update(c.path for c in lay.clips)
+            picked = list(match_clips(energy, self.library, role=lay.role, n=AUTO_POOL_SIZE,
                                       tier=force_tier,
+                                      exclude_paths=excluded,
                                       is_available=self._media_available))
             lay._auto_played = {path: order for path, order in getattr(lay, "_auto_played", {}).items()
                                 if path in self.library}
-            if (pool_changed and force_tier is None and not force
-                    and lay.player is not None and old_item is not None
-                    and self._media_available(old_item) and not old_item.excluded
-                    and old_item.roles.get(lay.role, False)):
+            healthy_fixed = (0 <= lay.fixed < len(lay.clips)
+                             and is_auto_candidate(lay.clips[lay.fixed], lay.role,
+                                                   self._media_available))
+            if (lay.player is not None and old_item is not None
+                    and is_auto_candidate(old_item, lay.role, self._media_available)
+                    and (healthy_fixed or (pool_changed and force_tier is None and not force))):
                 from auto_pool import update_live_pool
                 if update_live_pool(lay, picked, self._media_available):
                     changed.append(self.layers.index(lay))
                 continue
             # ★ 2026-11-26：换池时记住刚换下来的当前素材；面板会把它作为
             #   “上一段（已换下）”的缩略图留在自动层素材池末尾。
-            lay._prev_pool_clip = old_item
+            lay._prev_pool_clip = (old_item if old_item is not None
+                                   and old_item.kind == "video" else None)
             lay.clips = list(picked)
             lay.clip_xforms = [
                 dict(_xf_keep[_p]) if (_p := str(getattr(_m, "path", "") or ""))
@@ -2312,7 +2318,8 @@ class AutoVJEngine(QObject):
                 changed.append(self.layers.index(lay))
                 continue
             if (force_tier is not None or lay.player is None or lay.cur < 0
-                    or (old_item is not None and not self._media_available(old_item))):
+                    or (old_item is not None and not is_auto_candidate(
+                        old_item, lay.role, self._media_available))):
                 # ★★★ 2026-11-07（用户：「The Songbird 来回放，素材固定在那几个」）：
                 #   这里原来**永远挑新池的第 0 个**（`_switch_layer_to(lay, 0)`）。
                 #   段落边界每次都走 `force_tier` ⇒ 每次都切到池里的第 0 个；
@@ -2808,14 +2815,14 @@ class AutoVJEngine(QObject):
                         lay.pre_idx = _ci
                         warmed = 1
                 else:
-                    # Shortlist up to four warming options; the live pool stays complete.
+                    # Use the same four-video matching policy as the next section's pool.
                     _hist = [str(p) for p in
                              (getattr(lay, "_pool_history", None) or []) if p]
                     _old = [str(getattr(c, "path", "") or "")
                             for c in (lay.clips or [])]
                     _ex = {p for p in (_hist + _old) if p}
                     picked = list(match_clips(energy, self.library, role=lay.role,
-                                              n=4, tier=tier,
+                                              n=AUTO_POOL_SIZE, tier=tier,
                                               exclude_paths=_ex,
                                               is_available=self._media_available))
                     if picked:
@@ -5076,7 +5083,9 @@ class AutoVJEngine(QObject):
         _a = self._auto_for(lay)          # ★ U7：按该层所属屏的 auto 参数
         cooldown = float(_a.get("cooldown_sec", 20))
         now = time.perf_counter()
-        idxs = [i for i, c in enumerate(lay.clips) if self._media_available(c)]
+        idxs = [i for i, c in enumerate(lay.clips)
+                if (is_auto_candidate(c, lay.role, self._media_available)
+                    if lay.auto_mode else self._media_available(c))]
         prefer = []
         fallback = None   # 缓和段二级兜底：避开高动态/频闪（用中动态/未标动态兜底）
         if _a.get("energy_map", True):
@@ -5096,7 +5105,7 @@ class AutoVJEngine(QObject):
                 # 未标动态：不分类（低能量不选）
             # ★ 用目标能量判偏好：否则段落选了 drop、候选却还按实测低能量挑低动态素材
             _E_sel = self._energy_for_switch(snap)
-            # Automatic selection uses the same thresholds as full-pool matching.
+            # Automatic selection uses the same thresholds as pool matching.
             hi_cut = sections.TIER_HI if lay.auto_mode else 0.80
             lo_cut = sections.TIER_LO if lay.auto_mode else 0.40
             if (tier == "high" or (tier is None and _E_sel >= hi_cut)) and hi:
@@ -5779,7 +5788,8 @@ class AutoVJEngine(QObject):
         #      2026-09-30「12 核 / 磁盘 750MB/s」事故的根因之一。
         if getattr(lay, "is_cuesheet", False):
             return self._cue_get_player(lay, clip)
-        if getattr(lay, "auto_mode", False) and not self._media_available(clip):
+        if (getattr(lay, "auto_mode", False)
+                and not is_auto_candidate(clip, lay.role, self._media_available)):
             return None                       # 包括旧池、预热和看门狗的直达调用
         # 解码缩放上限：默认画布 1.0x（720p 输出不再把 1080p 源整帧搬来搬去）；
         # 有放大/旋转/码表时仍用 1.5x 留余量。见 `_decode_limit`。
@@ -7910,7 +7920,9 @@ class AutoVJEngine(QObject):
                 self._beat_show(lay, lay.pair_turn, bc)
 
     def _new_pair(self, lay, bc, prev_second):
-        idxs = [i for i, c in enumerate(lay.clips) if self._media_available(c)]
+        idxs = [i for i, c in enumerate(lay.clips)
+                if (is_auto_candidate(c, lay.role, self._media_available)
+                    if lay.auto_mode else self._media_available(c))]
         n = len(idxs)
         if n < 2:
             return None
@@ -10175,7 +10187,13 @@ class AutoVJEngine(QObject):
         for s in screens:
             if s.get("include", True) is False:
                 continue
-            if s.get("spout") or s.get("ndi"):
+            try:
+                physical = int(s.get("display", -2)) >= 0
+            except (TypeError, ValueError):
+                physical = False
+            # Native GLFW outputs are not registered as Qt display routes.
+            # A covered GUI must still keep their composition/decoding alive.
+            if physical or s.get("spout") or s.get("ndi"):
                 sid = str(s.get("id") or "")
                 if sid:
                     shown.add(sid)
@@ -12137,6 +12155,15 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             pass
 
+    @Slot()
+    def shutdown(self):
+        """Release native render resources on the engine's owning thread."""
+        from PySide6.QtCore import QThread
+        try:
+            self.close()
+        finally:
+            QThread.currentThread().quit()
+
     @_locked
     def close(self):
         # ★ 必须在关图层/停 timer **之前**卸表：否则码表解码器线程/句柄会留到进程退出
@@ -12151,6 +12178,13 @@ class AutoVJEngine(QObject):
             self._close_render_client("engine close")
         except Exception:                                      # noqa: BLE001
             pass
+        stage = getattr(self, "_gpu_stage", None)
+        self._gpu_stage = None
+        if stage is not None:
+            try:
+                stage.close()
+            except Exception as exc:
+                self._gpu_log("关闭 GPU 输出失败：%s" % exc)
         # ★ 多屏输出：先关各路由发送端（NDI/Spout 发送线程）
         try:
             self._close_all_route_senders()

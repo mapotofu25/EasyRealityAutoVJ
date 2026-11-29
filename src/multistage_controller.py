@@ -2244,6 +2244,8 @@ class MultiStageController:
             pass
         try:
             if on:
+                if not _mw.engine.running:
+                    _mw._force_all_displays_closed()
                 # ★ 先置状态：output_studio.reload/sync_engine 里会读 multi_enabled，
                 #   顺序反了会被“多屏未启用”的守卫误拦。
                 _mw.cfg.data.setdefault("output", {})["multi_enabled"] = True
@@ -2308,10 +2310,12 @@ class MultiStageController:
                 _mw._pending_sel = ""
                 # ★ 先关状态：随后的面板搬回/信号不能让多屏块重建逻辑再压缩普通图层栈
                 _mw.cfg.data.setdefault("output", {})["multi_enabled"] = False
+                if not _mw.engine.running:
+                    _mw._force_all_displays_closed()
                 _mw._host_top_bar(False)      # ★ 控制条搬回输出页（普通演出台不显示多屏控件）
                 _mw._restore_stage_panels()
                 try:
-                    _mw.output_panel.set_screen(None)
+                    _mw.output_panel.set_screen(None, mode="stage")
                     # 普通演出台恢复完整输出设置（多屏/单路曾隐藏过分辨率等）
                     for _w in (_mw.output_panel.lbl_resolution, _mw.output_panel.resolution,
                                _mw.output_panel.btn_show_out, _mw.output_panel.chk_aspect,

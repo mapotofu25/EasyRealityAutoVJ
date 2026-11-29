@@ -244,13 +244,10 @@ class SceneStage:
                     if _mon is not None:
                         _px, _py = glfw.get_monitor_pos(_mon)
                         glfw.set_window_pos(self._window, int(_px), int(_py))
-                        # 真机 150% DPI：无边框窗只拿到 1280x720 的工作区，
-                        # 画面缩在左上角。直接切到显示器全屏模式，强制 1920x1080。
-                        _vm2 = glfw.get_video_mode(_mon)
-                        glfw.set_window_monitor(
-                            self._window, _mon, 0, 0,
-                            int(_vm2.size.width), int(_vm2.size.height),
-                            int(_vm2.refresh_rate or 0))
+                        # Keep a borderless window at the monitor's pixel size.
+                        # Exclusive fullscreen auto-iconifies on operator focus
+                        # changes and interrupts scanout with display mode switches.
+                        glfw.set_window_size(self._window, _mw, _mh)
                 except Exception:                          # noqa: BLE001
                     pass
                 glfw.make_context_current(self._window)
@@ -884,10 +881,12 @@ class SceneStage:
                 "parts": dict(getattr(self, "_parts", {}) or {})}
 
     def close(self):
-        if self._bc_textures is not None:
-            self._bc_textures.close()
-            self._bc_textures = None
         try:
+            if self._window is not None:
+                glfw.make_context_current(self._window)
+            if self._bc_textures is not None:
+                self._bc_textures.close()
+                self._bc_textures = None
             if self._destination_blend is not None:
                 self._destination_blend.close()
                 self._destination_blend = None
@@ -904,16 +903,6 @@ class SceneStage:
                 except Exception:                              # noqa: BLE001
                     pass
             self._spout_senders.clear()
-            if self._window is not None:
-                try:
-                    glfw.destroy_window(self._window)
-                except Exception:                              # noqa: BLE001
-                    pass
-                self._window = None
-                try:
-                    glfw.terminate()
-                except Exception:                              # noqa: BLE001
-                    pass
             for rec in list(self._tex_slots.values()):
                 try:
                     rec["tex"].release()
@@ -934,9 +923,19 @@ class SceneStage:
                     pass
             if self._ctx is not None:
                 self._ctx.release()
-        except Exception:                                      # noqa: BLE001
-            pass
-        self._ok = False
+                self._ctx = None
+        except Exception as exc:                               # noqa: BLE001
+            self._log("GPU resources close failed: %s" % exc)
+        finally:
+            # GL objects need their live context until all releases finish.
+            if self._window is not None:
+                try:
+                    glfw.destroy_window(self._window)
+                    glfw.terminate()
+                except Exception as exc:                       # noqa: BLE001
+                    self._log("GPU output window close failed: %s" % exc)
+                self._window = None
+            self._ok = False
 
 
 __all__ = ["SceneStage"]
