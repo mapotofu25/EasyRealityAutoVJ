@@ -375,6 +375,26 @@ class CueSheetDialog(QDialog):
         st = {}
         try:
             st = self.engine.cuesheet_status() if self.engine is not None else {}
+            # ★ 2026-12-01（码表按图层独立绑定）：状态区优先显示**本对话框选中图层**
+            #   实际装着的那张表；选中的层没装这张包（或在编辑一张还没装上的包）时
+            #   才回落聚合状态（第一个装了表的图层，保持老口径）。
+            lay = self._current_layer() if self.engine is not None else None
+            _pkg = str(getattr(self, "pkg", "") or "")
+            if lay is not None and _pkg:
+                try:
+                    _lst = self.engine.cue_layer_status(lay) or {}
+                except Exception:                                # noqa: BLE001
+                    _lst = {}
+                _got = str(_lst.get("path") or "")
+                if (_got and os.path.normcase(os.path.abspath(_got))
+                        == os.path.normcase(os.path.abspath(_pkg))):
+                    st = dict(st)
+                    for _k in ("loaded", "title", "path", "track_title",
+                               "bpm", "res", "tracks", "rt_items"):
+                        if _k in _lst:
+                            st[_k] = _lst[_k]
+                    st["bound_layers"] = [str(_lst.get("layer_name")
+                                              or getattr(lay, "name", "") or "")]
         except Exception:                                        # noqa: BLE001
             st = {}
         if not st.get("loaded"):
@@ -566,7 +586,8 @@ class CueSheetDialog(QDialog):
         try:
             ok = bool(self.engine.set_cue_sheet(
                 sheet, media_paths=self.media_paths, track=track, layer=layer,
-                sheet_id=os.path.basename(self.pkg)))
+                sheet_id=os.path.basename(self.pkg),
+                sheet_path=str(self.pkg or "")))
         except Exception as e:                                   # noqa: BLE001
             self._error("装载失败（引擎）：%s" % e)
             return False
@@ -683,7 +704,8 @@ class CueSheetDialog(QDialog):
         try:
             self.engine.set_cue_sheet(self.sheet, media_paths=self.media_paths, track=tr,
                                       layer=self._current_layer(),
-                                      sheet_id=os.path.basename(self.pkg or ""))
+                                      sheet_id=os.path.basename(self.pkg or ""),
+                                      sheet_path=str(self.pkg or ""))
         except Exception as e:                                   # noqa: BLE001
             self._error(Tf("切换曲目失败：{}", e))
             return
@@ -715,11 +737,16 @@ class CueSheetDialog(QDialog):
                 lay.is_cuesheet = True
                 self.engine.set_cue_sheet(
                     self.sheet, media_paths=self.media_paths, track=self.track,
-                    layer=lay, sheet_id=os.path.basename(self.pkg))
+                    layer=lay, sheet_id=os.path.basename(self.pkg),
+                    sheet_path=str(self.pkg or ""))
             else:
                 lay.is_cuesheet = False
                 lay.cs_states = []
                 lay.cs_active = False
+                try:
+                    self.engine.clear_cue_sheet(layer=lay)
+                except Exception:                                # noqa: BLE001
+                    pass
                 self.engine._cue_set_active(lay, set())
         except Exception as e:                                   # noqa: BLE001
             self._error("切换启用失败：%s" % e)
@@ -729,7 +756,7 @@ class CueSheetDialog(QDialog):
     def on_uninstall(self):
         self.stop_clock()
         try:
-            self.engine.clear_cue_sheet()
+            self.engine.clear_cue_sheet(layer=self._current_layer())
         except Exception as e:                                   # noqa: BLE001
             self._error("卸下失败：%s" % e)
         self.warnings, self.missing = [], []
@@ -818,7 +845,8 @@ class CueSheetDialog(QDialog):
         try:
             self.engine.set_cue_sheet(self.sheet, media_paths=self.media_paths,
                                       track=self.track, layer=self._current_layer(),
-                                      sheet_id=os.path.basename(self.pkg))
+                                      sheet_id=os.path.basename(self.pkg),
+                                      sheet_path=str(self.pkg or ""))
         except Exception:                                        # noqa: BLE001
             pass
         self.refresh()
@@ -826,9 +854,27 @@ class CueSheetDialog(QDialog):
     def _notify_owner(self):
         """通知主窗刷新图层面板 —— 徽标 与 对话框里的"绑定到"必须**双向一致**。
 
-        （徽标在 `panels.LayerStackPanel._build_header` 里；这里只调它的公开刷新入口，
+        （徽标在 `panels.LayerStackPanel._build_header` 里；这里只调公开刷新入口，
           不直接改控件，避免 UI 层互相依赖。）
+
+        ★ 2026-11-30：改成**广播所有屏**的图层面板（旧实现只刷 `owner.layers_panel`，
+          也就是主屏那份 ⇒ 对话框里换表后 dj 屏那一行还是旧名字/旧缩略图）。
         """
+        call = getattr(self.owner, "_layers_call", None)
+        if callable(call):
+            for i, lay in enumerate(list(getattr(self.engine, "layers", None) or [])):
+                if not getattr(lay, "is_cuesheet", False):
+                    continue
+                try:
+                    call("refresh_header", i)
+                    call("sync_layer", i)
+                except Exception:                                # noqa: BLE001
+                    pass
+            try:
+                call("refresh_playing")
+            except Exception:                                    # noqa: BLE001
+                pass
+            return
         panel = getattr(self.owner, "layers_panel", None)
         fn = getattr(panel, "refresh_header", None)
         if callable(fn):
@@ -1112,8 +1158,8 @@ def load_and_bind(owner, path, layer, parent=None, ask_media_dir=True, ask_track
 def unbind_layer(owner, layer):
     """把图层从码表接管里卸下（`is_cuesheet=False` + 清运行时），并落盘。
 
-    ⚠ 卸下的是**图层**：引擎当前装载的那张表一并清掉（同一时刻只装一张表），
-      与图层面板原有的「从这个图层卸下码表」行为逐字一致。
+    ★ 2026-12-01（需求：码表按图层独立绑定）：只清**这个图层**自己的码表运行时
+      （`engine.clear_cue_sheet(layer=layer)`），别的图层的表与播放位置不受影响。
     """
     if layer is None:
         return
@@ -1121,11 +1167,15 @@ def unbind_layer(owner, layer):
     try:
         fn = getattr(engine, "clear_cue_sheet", None)
         if callable(fn):
-            fn()
+            fn(layer=layer)
     except Exception:                                            # noqa: BLE001
         pass
     layer.is_cuesheet = False
     layer.cuesheet_id = ""
+    try:
+        layer.cuesheet_path = ""
+    except Exception:                                            # noqa: BLE001
+        pass
     layer.cs_states = []
     layer.cs_active = False
     try:

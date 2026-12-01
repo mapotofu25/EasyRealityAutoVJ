@@ -878,9 +878,94 @@ def _thumb_member_stem(name):
 
 
 def _same_size(path, size):
-    """`path` 存在且大小等于 `size` ⇒ True（幂等判据；取不到就当 False）。"""
+    """`path` 存在且大小等于 `size` ⇒ True（取不到就当 False）。"""
     try:
         return os.path.isfile(path) and os.path.getsize(path) == int(size)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+#: 缩略图解压目录里的缓存索引（与 `cue_media_cache` 的 `.ercue-cache.json` 同思路）
+_THUMB_CACHE_FILE = ".thumbs-cache.json"
+_THUMB_CACHE_FORMAT = "easyreality.cue-thumbs-cache"
+_THUMB_CACHE_SCHEMA = 1
+
+
+def _thumb_pkg_key(pkg_path):
+    """包指纹 `{path, mtime_ns, size}`；取不到返回 `{}`。"""
+    try:
+        st = os.stat(pkg_path)
+        return {
+            "path": os.path.normcase(os.path.abspath(str(pkg_path))),
+            "mtime_ns": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+            "size": int(st.st_size),
+        }
+    except (OSError, TypeError, ValueError):
+        return {}
+
+
+def _thumb_cache_load(root):
+    """读索引，返回 `(package, members)`；文件缺失/格式不符/损坏 ⇒ `({}, {})`。"""
+    try:
+        p = os.path.join(str(root), _THUMB_CACHE_FILE)
+        if not os.path.isfile(p):
+            return ({}, {})
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return ({}, {})
+        if data.get("format") != _THUMB_CACHE_FORMAT:
+            return ({}, {})
+        if int(data.get("schema_version") or 0) != _THUMB_CACHE_SCHEMA:
+            return ({}, {})
+        pkg = data.get("package")
+        mem = data.get("members")
+        return (pkg if isinstance(pkg, dict) else {},
+                dict(mem) if isinstance(mem, dict) else {})
+    except (OSError, ValueError, TypeError):
+        return ({}, {})
+
+
+def _thumb_cache_save(root, pkg, members):
+    """原子写索引；失败不抛（缓存写不进去不能影响装表）。"""
+    try:
+        p = os.path.join(str(root), _THUMB_CACHE_FILE)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"format": _THUMB_CACHE_FORMAT,
+                       "schema_version": _THUMB_CACHE_SCHEMA,
+                       "package": pkg or {}, "members": members or {}},
+                      f, ensure_ascii=False)
+        os.replace(tmp, p)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _thumb_entry_ok(dst, entry, zi):
+    """索引项 + 目标文件是否仍可信（crc32 / 大小 / mtime 三项对齐）。
+
+    ★ 2026-11-30（用户：码表缩略图与正在用的码表对不上）：原来只比
+      「目标文件大小 == `ZipInfo.file_size`」，同名同大小重新导出（包内
+      `thumbs/c1.png` 换了图但 clip_id/文件名不变）时会**跳过解压**，
+      界面就一直显示旧缩略图。现在索引里记 `crc32`（强判据）与目标 mtime，
+      包内 CRC 变了必然重解，解出来的目标被改动过也会重解。
+    """
+    try:
+        crc = int(getattr(zi, "CRC", -1))
+        size = int(zi.file_size)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(entry, dict):
+        return False
+    try:
+        if int(entry.get("crc32", -1)) != crc:
+            return False
+        if int(entry.get("size", -1)) != size:
+            return False
+        st = os.stat(dst)
+        if int(st.st_size) != size:
+            return False
+        return int(getattr(st, "st_mtime_ns", 0) or 0) == int(entry.get("mtime_ns", -1))
     except (OSError, TypeError, ValueError):
         return False
 
@@ -888,10 +973,14 @@ def _same_size(path, size):
 def extract_thumbs(pkg_path, dest_dir):
     """把包内 `thumbs/<clip_id>.png` 解到 `dest_dir`，返回 `{clip_id: 绝对路径}`。
 
-    ★ **幂等**：目标文件已存在且**大小与包内一致** ⇒ 跳过（不读数据、不写盘、
-      mtime 不变）。判据用 `ZipInfo.file_size`，所以"跳过"是真的不 `z.open()`。
+    ★ **幂等**：目标文件与索引（`<dest_dir>/.thumbs-cache.json`）里的
+      `crc32 + size + mtime_ns` 对得上 ⇒ 跳过（不读数据、不写盘）。
+      判据优先用包内 `ZipInfo.CRC`，所以**同名同大小换了图**也会重解；
+      目标文件被外部改动（mtime 变）同样重解。
       （与 `extract_media` 的"调用方保证幂等"不同：缩略图是**每次 `load()` 都会走**
       的路径，必须自带幂等，否则每次双击详情都要重解压一遍。）
+    ★ **包指纹**：索引里另记整个包的 `{path,mtime_ns,size}`；包换过就整批重解
+      （缩略图很小，重解代价远低于显示错图）。
     ★ **安全**：成员名先过 `_thumb_member_stem`（拒绝 `..` / 绝对路径 / 反斜杠 /
       子目录 / 非 `.png`），落盘前再断言目标就在 `dest_dir` 里。
     ★ **不抛**：任何单个成员写失败（无权限/磁盘满）只跳过它，不影响其余与调用方。
@@ -911,13 +1000,23 @@ def extract_thumbs(pkg_path, dest_dir):
             if not members:
                 return out
             os.makedirs(root, exist_ok=True)
+            pkg_key = _thumb_pkg_key(pkg_path)
+            _cached_pkg, cached = _thumb_cache_load(root)
+            same_pkg = bool(
+                pkg_key and _cached_pkg
+                and int(_cached_pkg.get("mtime_ns", -1)) == int(pkg_key["mtime_ns"])
+                and int(_cached_pkg.get("size", -1)) == int(pkg_key["size"]))
+            fresh = {}
             for zi, stem in members:
-                dst = os.path.join(root, stem + _THUMB_EXT)
+                name = stem + _THUMB_EXT
+                dst = os.path.join(root, name)
                 # —— 双保险：拼出来的路径必须**正好**在 root 下 ——
                 if os.path.dirname(os.path.abspath(dst)) != root:
                     continue
-                if _same_size(dst, zi.file_size):
-                    out[stem] = dst                 # 已解过 ⇒ 真跳过（不读不写）
+                entry = cached.get(name)
+                if same_pkg and _thumb_entry_ok(dst, entry, zi):
+                    out[stem] = dst                 # 已解过且包没变 ⇒ 真跳过（不读不写）
+                    fresh[name] = entry
                     continue
                 try:
                     with z.open(zi) as src, open(dst, "wb") as f:
@@ -929,6 +1028,16 @@ def extract_thumbs(pkg_path, dest_dir):
                 except (OSError, zipfile.BadZipFile, RuntimeError):
                     continue                        # 单个坏成员不拖垮整张表
                 out[stem] = dst
+                try:
+                    st = os.stat(dst)
+                    fresh[name] = {
+                        "crc32": int(getattr(zi, "CRC", -1)),
+                        "size": int(zi.file_size),
+                        "mtime_ns": int(getattr(st, "st_mtime_ns", 0) or 0),
+                    }
+                except (OSError, TypeError, ValueError):
+                    pass
+            _thumb_cache_save(root, pkg_key, fresh)
     except (OSError, zipfile.BadZipFile, RuntimeError):
         return out
     return out

@@ -34,7 +34,7 @@ import time
 
 from PySide6.QtCore import QEasingCurve, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QColor, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog, QHBoxLayout,
                                QHeaderView, QLabel, QMenu, QMessageBox,
                                QPushButton, QScrollArea, QSizePolicy, QSplitter,
@@ -1224,7 +1224,27 @@ class CueSheetPanel(QWidget):
             QMessageBox.warning(self, T( T("定位文件")), "%s: %s" % (type(e).__name__, e))
 
     def on_refresh(self):
-        """刷新：按 mtime/size 重读变了的包（引擎的 rescan 只读改过的）。"""
+        """刷新：按 mtime/size 重读变了的包；**逐层**把磁盘上已变化的在用包重装一遍。
+
+        ★ 2026-12-01（需求：码表按图层独立绑定）：引擎每层各装各的表
+          （`CueLayerState`），所以这里逐层判断——哪个图层的包被重新导出过就只重装
+          那一个图层，别的图层的播放位置与片段序列完全不受影响。
+        """
+        stale = []
+        try:
+            fn = getattr(self.engine, "cue_sheet_disk_changed", None)
+            for lay in list(getattr(self.engine, "layers", None) or []):
+                if not getattr(lay, "is_cuesheet", False):
+                    continue
+                if not callable(fn):
+                    continue
+                try:
+                    if fn(lay):
+                        stale.append(lay)
+                except Exception:                                # noqa: BLE001
+                    pass
+        except Exception:                                        # noqa: BLE001
+            stale = []
         try:
             fn = getattr(self.engine, "cue_index_refresh", None)
             if callable(fn):
@@ -1235,7 +1255,52 @@ class CueSheetPanel(QWidget):
         except Exception as e:                                   # noqa: BLE001
             QMessageBox.warning(self, T( T("刷新码表")), "%s: %s" % (type(e).__name__, e))
         _FRAG_CACHE.clear()      # 包可能变了 ⇒ 片段数缓存整体失效（条目少，重建很便宜）
+        for lay in stale:
+            try:
+                p = str((self.engine.cue_layer_status(lay) or {}).get("path") or "")
+            except Exception:                                    # noqa: BLE001
+                p = ""
+            if p and os.path.isfile(p):
+                self._reload_engine_sheet(p, lay)
         self.refresh()
+        # 下拉名 / 素材格 / 黄底高亮在所有屏上按**各层自己的引擎事实**对齐
+        self._after_layers_changed()
+
+    def _reload_engine_sheet(self, path, layer=None):
+        """把**某个图层**正在用的、磁盘上已变化的包重新装一遍（实现仍走 `cue_ui.load_and_bind`）。
+
+        `layer` 给定 ⇒ 只重装这个图层；`None` ⇒ 按历史行为找配置里绑这张表的图层。
+        """
+        engine = self.engine
+        base = os.path.basename(str(path))
+        if layer is None:
+            for lay in list(getattr(engine, "layers", None) or []):
+                if not getattr(lay, "is_cuesheet", False):
+                    continue
+                if layer is None:
+                    layer = lay
+                if str(getattr(lay, "cuesheet_id", "") or "") == base:
+                    layer = lay          # 优先装回配置里就绑这张表的那个图层
+                    break
+        if layer is None:
+            return False
+        try:
+            import cue_ui
+        except Exception as e:                                   # noqa: BLE001
+            self._flash(Tf("重载码表失败：{}", str(e)))
+            return False
+        ok, msg = False, ""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ok, msg = cue_ui.load_and_bind(self.owner, path, layer, parent=self,
+                                           ask_media_dir=False, out_level=[])
+        except Exception as e:                                   # noqa: BLE001
+            ok, msg = False, Tf("重载码表失败：{}", "%s: %s" % (type(e).__name__, e))
+        finally:
+            QApplication.restoreOverrideCursor()
+        if msg:
+            self._flash(str(msg))
+        return bool(ok)
 
     def on_detail(self):
         """双击 ⇒ 只读详情。"""
@@ -1364,11 +1429,33 @@ class CueSheetPanel(QWidget):
 
     # ---------------- 杂项 ----------------
     def _after_layers_changed(self):
-        """绑/卸之后：图层面板徽标（下拉）与配置必须跟着变。"""
+        """绑/卸之后：**所有屏**的图层面板徽标（下拉）、素材格与播放高亮必须跟着变。
+
+        ★ 2026-11-30：旧实现只刷 `owner.layers_panel`（主屏那份）⇒ 在码表管理页
+          把表绑到 dj 屏的图层后，dj 屏那一行还是旧名字/旧缩略图。这里改走
+          `owner._layers_call`（遍历每屏一个的 LayerStackPanel 广播）。
+        """
         try:
             self.owner.save_layers()
         except Exception:                                        # noqa: BLE001
             pass
+        layers = list(getattr(self.engine, "layers", None) or [])
+        call = getattr(self.owner, "_layers_call", None)
+        if callable(call):
+            for i, lay in enumerate(layers):
+                if not getattr(lay, "is_cuesheet", False):
+                    continue
+                try:
+                    call("refresh_header", i)
+                    call("sync_layer", i)
+                except Exception:                                # noqa: BLE001
+                    pass
+            try:
+                call("refresh_playing")
+            except Exception:                                    # noqa: BLE001
+                pass
+            return
+        # 兜底（旧 owner / 测试替身）：退回只刷主屏面板
         panel = getattr(self.owner, "layers_panel", None)
         for fn in (getattr(panel, "refresh_header", None),
                    getattr(panel, "refresh_playing", None)):
