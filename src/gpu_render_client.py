@@ -211,7 +211,12 @@ class GpuRenderClient:
     def _ensure_thumb(self, sid, w=320, h=180):
         st = self._thumbs.get(sid)
         need = _SINK_HDR + int(w) * int(h) * 4 * 2
-        if st is not None and st.get("shm").size >= need:
+        # ★ 2026-11-30：尺寸必须**精确匹配**才能复用。以前只看容量够不够，
+        #   预览分辨率从 960 降到 320 后仍沿用 960 的 shm 头（w/h=960/540），
+        #   子进程按 320×180 写、引擎按 960×540 读 ⇒ 花屏/错位。
+        if (st is not None and int(st.get("w") or 0) == int(w)
+                and int(st.get("h") or 0) == int(h)
+                and st.get("shm").size >= need):
             return st
         if st is not None:
             try:
@@ -345,8 +350,14 @@ class GpuRenderClient:
                     sink = {"name": _s["name"], "w": ow, "h": oh}
                 thumb = None
                 if sc.get("thumbnail", True):
-                    _t = self._ensure_thumb(sid)
-                    thumb = {"name": _t["name"], "w": 320, "h": 180}
+                    # ★ 2026-11-30：缩略图尺寸由引擎按 `ui.preview.res` 计算后下发
+                    #   （960/640/320 长边）；旧调用不带 thumb_w/thumb_h 时保持 320×180。
+                    _tw = int(sc.get("thumb_w") or 320)
+                    _th = int(sc.get("thumb_h") or 180)
+                    _t = self._ensure_thumb(sid, _tw, _th)
+                    thumb = {"name": _t["name"],
+                             "w": int(_t.get("w") or _tw),
+                             "h": int(_t.get("h") or _th)}
                 out.append({"sid": sid,
                             "w": w, "h": h,
                             "out_w": ow, "out_h": oh,

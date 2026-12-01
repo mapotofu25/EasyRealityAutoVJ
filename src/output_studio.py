@@ -1065,6 +1065,11 @@ class OutputPreview(QWidget):
                     tgt = QRectF(sr.center().x() - tw / 2, sr.center().y() - th / 2, tw, th)
                     p.save()
                     p.setClipRect(sr)
+                    # ★ 2026-11-30（用户：预览卡糊）：缩略图现在按 `ui.preview.res`
+                    #   以 960 长边生成，卡片把它缩到 ~700px 显示。Qt 默认最近邻
+                    #   缩放会在下采样时丢细节（看起来"糊"），这里开平滑重采样。
+                    #   只对卡片里的这一张图生效，不改变其他绘制路径。
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
                     # ⚠ 2026-11-10 实测否决：这里曾尝试"预缩放 QPixmap 缓存"，
                     #   结果 paintEvent p95 从 6.0ms 涨到 95ms —— 缩略图内容每帧都变，
                     #   缓存必然 miss，而 `QPixmap.fromImage()` 每次都要走一遍 GPU 上传，
@@ -2504,6 +2509,13 @@ class OutputStudio(QWidget):
                 self.main.engine.set_preview_res(_res)
             except Exception:                                  # noqa: BLE001
                 pass
+            # ★ 2026-11-30（用户：多屏预览卡刷新只有 10~15fps）：缩略图帧率交给
+            #   引擎侧单调时钟限流（`set_thumb_fps`），GUI 这里不再重复压帧；
+            #   以前演出中把 interval 硬压到 1/15s，用户选 30fps 也生效不了。
+            try:
+                self.main.engine.set_thumb_fps(fps)
+            except Exception:                                  # noqa: BLE001
+                pass
             # ★ 2026-11-11（用户：多屏预览看起来不到 30 帧）：
             #   引擎 frame_ready 会成对/成串到达，严格 1/30s 节流会把每对里的
             #   第二帧丢掉 ⇒ 实际只有 ~11fps。选 30fps 时改为**每来一批新缩略图
@@ -2515,14 +2527,10 @@ class OutputStudio(QWidget):
             #   异常被吞掉 ⇒ 这段其实**从未生效**。现在直接删除硬上限，完全按
             #   `ui.preview.fps`（默认 30/60）走；要限速由用户设置控制。
             interval = 0.0 if fps >= 29.0 else 1.0 / max(1.0, fps)
-            # ★ 2026-11-26：演出运行中，输出页的小卡片预览最多 15fps。
-            #   它们只是配置用的监看小图；30fps 刷新会占掉 GUI 线程 3~10ms
-            #   （全部持 GIL），把引擎的合成/发送饿到 20fps。主预览不受影响。
-            try:
-                if bool(getattr(self.main.engine, "running", False)):
-                    interval = max(interval, 1.0 / 15.0)
-            except Exception:                              # noqa: BLE001
-                pass
+            # ★ 2026-11-30（用户：多屏预览卡卡）：以前演出运行中这里把 interval
+            #   硬压到 1/15s（"小卡片只是配置监看"）。但那让用户设的 30fps 失效，
+            #   卡片看起来就是"顿"。生成侧已由引擎按 `ui.preview.fps` 独立限流，
+            #   GUI 只按一个 tick 内的批次画（同 11-11 的结论），不再二次压帧。
             now = time.perf_counter()
             _last_t = float(getattr(self, "_pv_last_t", 0.0) or 0.0)
             if interval > 0.0 and now - _last_t < interval:

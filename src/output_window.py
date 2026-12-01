@@ -151,6 +151,18 @@ class OutputWindow(QWidget):
         self._alpha_screen = False
         self.setWindowTitle("Easy Reality Output")
         self.setObjectName("AutoVJOutputWindow")
+        # ★ 2026-12-01（用户：任务栏里输出窗口没有图标，只有白色空白页）：
+        #   输出窗以前从不设图标 ⇒ 任务栏按钮/预览浮层取默认图标。
+        #   与主窗口同一套定位（appicon 同时覆盖源码与打包后的 _internal/assets），
+        #   找不到就跳过，绝不影响开窗。
+        try:
+            from PySide6.QtGui import QIcon
+            import appicon
+            _ic = appicon.icon_path("autovj")
+            if _ic:
+                self.setWindowIcon(QIcon(_ic))
+        except Exception:                                      # noqa: BLE001
+            pass
         self._img = None
         self.aspect_lock = bool(self.cfg["output"].get("aspect_lock", True))
         self._mouse_hidden = False
@@ -389,18 +401,38 @@ class OutputWindow(QWidget):
             else:
                 self._win_geom = [g.x(), g.y(), g.width(), g.height()]
 
-    def show_fullscreen_on(self, screen):
+    def show_fullscreen_on(self, screen, topmost=None):
         """无边框全屏窗口输出到指定显示器（Resolume 风格）。
 
         不使用 showFullScreen() 的原生独占全屏：改成无边框顶层窗口铺满
         screen.geometry()，这样 OBS/Resolume 等采集端能按普通窗口捕获。
+
+        topmost=None（默认）＝原有行为：按「窗口置顶」用户设置决定，显示后 raise，
+        主屏/独立屏的输出窗语义完全不变。
+        topmost=False ＝仅供切分屏（type=="split"）使用：它没有原生 GLFW 窗，
+        只能由这里创建 Qt 输出窗；这类窗只是铺在该显示器上的背景层，必须不置顶、
+        不抢焦点，否则会压在主程序上面且切不回主程序前台（2026-12-01 用户现场：
+        logo 屏输出窗盖住主程序，只能在任务栏关掉它）。
         """
         self._remember_window_geom()
         self._borderless_full = True
         try:
             flags = Qt.Window | Qt.FramelessWindowHint
-            if self.cfg["output"].get("always_top"):
+            self._want_taskbar_button = False
+            if topmost is None:
+                if self.cfg["output"].get("always_top"):
+                    flags |= Qt.WindowStaysOnTopHint
+            elif topmost:
                 flags |= Qt.WindowStaysOnTopHint
+            else:
+                # 不接收焦点 + 显示时不激活自己 ⇒ 主程序仍能留在/切回前台。
+                flags |= Qt.WindowDoesNotAcceptFocus
+                self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+                # ★ 2026-12-01（用户现场）：WS_EX_NOACTIVATE 的窗口 Windows 默认
+                #   不给任务栏按钮，于是切分屏"在任务栏里没有窗口"，跟主屏/独立屏
+                #   不一致。这里标记一下，show 之后补 WS_EX_APPWINDOW（见
+                #   `_force_taskbar_button`），保持不抢焦点但仍出现在任务栏。
+                self._want_taskbar_button = True
             self.setWindowFlags(flags)
             self.setWindowState(Qt.WindowNoState)
             wh = self.windowHandle()
@@ -408,7 +440,10 @@ class OutputWindow(QWidget):
                 wh.setScreen(screen)
             self.setGeometry(screen.geometry())
             self.show()
-            self.raise_()
+            if getattr(self, "_want_taskbar_button", False):
+                self._force_taskbar_button()
+            if topmost is None or topmost:
+                self.raise_()
         except Exception:
             pass
         self._reassert_fullscreen_later(screen)
@@ -425,6 +460,39 @@ class OutputWindow(QWidget):
             if self.geometry() != g:
                 self.setGeometry(g)
         except Exception:
+            pass
+        # 窗口重建/换屏后 EXSTYLE 可能被重置，这里补一次任务栏按钮
+        if getattr(self, "_want_taskbar_button", False):
+            self._force_taskbar_button()
+
+    def _force_taskbar_button(self):
+        """给「不接收焦点」的顶层输出窗补 Windows 任务栏按钮。
+
+        `Qt.WindowDoesNotAcceptFocus` 会映射成 WS_EX_NOACTIVATE，而 Windows
+        对这类窗口默认不建任务栏按钮（MSDN：不是活动窗口的 NOACTIVATE 窗口
+        默认不显示在任务栏）。切分屏的输出窗正是这条路径，用户看到的结果是
+        「主屏和独立屏有任务栏窗口，切分屏没有」。这里显式加 WS_EX_APPWINDOW
+        并清 WS_EX_TOOLWINDOW，任务栏按钮就有了；NOACTIVATE 保留，所以点它
+        不会把前台从主程序抢走。
+        """
+        try:
+            import ctypes
+
+            hwnd = int(self.winId())
+            if not hwnd:
+                return
+            u32 = ctypes.windll.user32
+            gwl_exstyle = -20
+            ws_ex_toolwindow = 0x00000080
+            ws_ex_appwindow = 0x00040000
+            get_long = getattr(u32, "GetWindowLongPtrW", None) or u32.GetWindowLongW
+            set_long = getattr(u32, "SetWindowLongPtrW", None) or u32.SetWindowLongW
+            ex = int(get_long(hwnd, gwl_exstyle) or 0)
+            new = (ex | ws_ex_appwindow) & ~ws_ex_toolwindow
+            if new != ex:
+                set_long(hwnd, gwl_exstyle, new)
+        except Exception:                                      # noqa: BLE001
+            # 非 Windows / 尚未建窗口时静默跳过：不影响输出画面
             pass
 
     def show_windowed(self):

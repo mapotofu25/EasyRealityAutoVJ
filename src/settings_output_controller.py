@@ -1361,17 +1361,29 @@ class SettingsOutputController:
                         _mw.out_win.hide()
                 except Exception:                          # noqa: BLE001
                     pass
-                for _w in list(_mw.out_wins.values()):
-                    try:
-                        if _w.isVisible():
-                            _w.hide()
-                    except Exception:                      # noqa: BLE001
-                        pass
+                # ★ 2026-12-01（用户现场：切分屏绑物理显示器后输出窗全黑）：
+                #   原生 GLFW 输出窗只接管「主屏 / 独立屏」——渲染子进程只给这两类
+                #   屏出 job，切分屏（`type="split"`）没有自己的原生窗。这里不能
+                #   连切分屏的 Qt 输出窗一起隐藏，否则「主屏走原生 GL 窗 + 切分屏绑
+                #   物理显示器」时切分屏那个窗又变黑；只保留切分屏等非实体屏窗，
+                #   并继续把它们的裁剪帧喂进去。
+                _keep = set()
+                for _sid, _w in list(_mw.out_wins.items()):
+                    _t = str(getattr(_w, "_sid_type", "") or "")
+                    if _t in ("main", "independent", "combined"):
+                        try:
+                            if _w.isVisible():
+                                _w.hide()
+                        except Exception:                  # noqa: BLE001
+                            pass
+                    else:
+                        _keep.add(_sid)
                 try:
-                    _mw.engine.set_display_routes(set())
+                    _mw.engine.set_display_routes(_keep)
                 except Exception:                          # noqa: BLE001
                     pass
-                return
+                if not _keep:
+                    return
         except Exception:                                      # noqa: BLE001
             pass
         if os.environ.get("AUTOVJ_SCENE_DEBUG") == "1":
@@ -1719,9 +1731,12 @@ class SettingsOutputController:
                     win.setWindowTitle(title)
             except Exception:                                  # noqa: BLE001
                 pass
-            # ★ 2026-11-17：状态没变就**不要**再 showFullScreen / show_windowed。
-            #   这两个调用会触发 Windows 窗口激活/几何重排；多屏时每切一次屏
+            # ★ 2026-11-17：状态没变就**不要**再 showFullScreen。
+            #   这个调用会触发 Windows 窗口激活/几何重排；多屏时每切一次屏
             #   都把全部窗口重新全屏一遍 ⇒ 用户看到 UI 按键要等几秒。
+            # ★ 2026-12-01（用户现场）：切分屏也走**同一条**全屏创建路径，
+            #   只是帧来源不同（源屏成品帧按 uv 裁，见 engine._split_route_frame）；
+            #   区别仅在 topmost=False：输出窗不置顶、不抢前台，主程序能盖上去。
             _state = ("full", disp)
             _target = qscreens[disp]
             _same = False
@@ -1734,7 +1749,14 @@ class SettingsOutputController:
                 _same = False
             if not _same:
                 # Borderless full-screen uses WindowNoState, not Qt.FullScreen.
-                win.show_fullscreen_on(_target)
+                # ★ 2026-12-01：切分屏与主屏/独立屏共用这一条创建分支，唯一差异
+                #   是切分屏传 topmost=False（它没有原生 GLFW 窗，只能由这条
+                #   Qt 窗路径创建，因此不能置顶/抢前台）。主屏/独立屏仍按原签名
+                #   调用，输出行为一行未变。
+                if str(s.get("type") or "") == "split":
+                    win.show_fullscreen_on(_target, topmost=False)
+                else:
+                    win.show_fullscreen_on(_target)
                 _mw._out_win_state[sid] = _state
         # 清掉已经不在 wanted 里的旧状态
         for sid in list(_mw._out_win_state.keys()):
@@ -1760,16 +1782,31 @@ class SettingsOutputController:
                     _mw.engine.set_single_out_full(False)
                 except Exception:                          # noqa: BLE001
                     pass
-                for _w in [_mw.out_win] + list((_mw.out_wins or {}).values()):
-                    try:
-                        if _w is not None:
-                            _w.hide()
-                    except Exception:                      # noqa: BLE001
-                        pass
+                # ★ 2026-12-01：原生 GLFW 窗只接管「主屏 / 独立屏」——渲染子进程
+                #   只给这两类屏出 job，切分/复制屏没有自己的原生窗。以前这里把
+                #   所有 Qt 输出窗一起藏掉并清空 display 路由，于是「主屏走原生 GL
+                #   窗时切分屏打不开显示器输出」。现在只藏实体屏窗口；切分/复制屏
+                #   的 Qt 窗继续由多屏创建逻辑打开并保留其 display 路由（喂同一份
+                #   裁剪帧）。没有绑定显示器的切分屏仍是关闭状态。
                 try:
-                    _mw.engine.set_display_routes(set())
+                    for _w in list((_mw.out_wins or {}).values()):
+                        if _w is None:
+                            continue
+                        _t = str(getattr(_w, "_sid_type", "") or "")
+                        if _t in ("split", "copy"):
+                            continue
+                        if _w.isVisible():
+                            _w.hide()
                 except Exception:                          # noqa: BLE001
                     pass
+                try:
+                    if (_mw.out_win is not None
+                            and str(getattr(_mw.out_win, "_sid_type", "") or "")
+                            not in ("split", "copy")):
+                        _mw.out_win.hide()
+                except Exception:                          # noqa: BLE001
+                    pass
+                _mw._ensure_multi_output_windows()
                 return
         except Exception:                                      # noqa: BLE001
             pass
