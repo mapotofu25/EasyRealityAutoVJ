@@ -18,9 +18,15 @@ except Exception:                      # 源码模式 / 未经打包
 #   倍频只对曲库识别不到的曲目生效 + 原生输出/窗口生命周期修复）。
 #   对外显示「1.4 正式版」；内部兼容比较（码表包 min_app_version）用
 #   APP_VERSION_NUM（仍是构建日期号）。
+# ★ 2026-11-30：1.5 Beta1（1.4 正式版之后的第一版）：新增「网络 WAV 拉流」音源
+#   （EngineX-OS 碟机「设置 → 服务 → 直播推流」→ http://<碟机IP>:8080/live.wav，
+#   也兼容任意 HTTP WAV / 裸 PCM 流），现场可以用无线网把碟机声音直接喂给 AutoVJ，
+#   省掉一条音频线；其余沿用 1.4 的行为。
+# ★ 2026-12-01：1.5 正式版 —— 1.4 之后的正式版本：新增网络 WAV 拉流音源，并收尾
+#   码表逐层绑定、切分屏输出/Spout、HUD 倒数、扫描与悬停预览性能等修复。
 APP_OFFICIAL = True
 APP_CHANNEL = ""
-APP_VERSION = "1.4 正式版"
+APP_VERSION = "1.5 正式版"
 APP_VERSION_NUM = BUILD_VER or "dev"     # 仅供版本比较/日志，不直接展示
 APP_BUILD = BUILD_DATE or ""
 APP_SEQ = BUILD_SEQ

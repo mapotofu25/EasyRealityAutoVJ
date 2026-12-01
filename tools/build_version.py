@@ -57,8 +57,8 @@ def version_str(date_key, seq):
 
 
 def zip_name(date_key, seq):
-    # ★ 2026-11-30：1.4 正式版（大重构合入 / 单屏输出收敛 / 切素材错峰 / 倍频曲库门控）
-    return "EasyRealityAutoVJ_1.4正式版.zip"
+    # ★ 2026-12-01：1.5 正式版（网络 WAV 拉流 + 本轮全部修复与优化）
+    return "EasyRealityAutoVJ_1.5正式版.zip"
 
 
 # ---------------------------------------------------------------- 读写
