@@ -21,15 +21,48 @@ import numpy as np
 from tags_def import (DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH,
                       DYNAMIC_FLICKER, DIFF_MID_THRESHOLD, DIFF_HIGH_THRESHOLD,
                       DIFF_HIGH_RATIO, COVERAGE_FULL_THRESHOLD,
-                      COVERAGE_FULL_THRESHOLD_DYNAMIC)
+                      COVERAGE_FULL_THRESHOLD_DYNAMIC,
+                      GLOBAL_JUMP_THRESHOLD, GLOBAL_JUMP_RATE_HIGH,
+                      GLOBAL_JUMP_MIN_COUNT)
 
 
-def _open_analysis_capture(path):
-    """Bound each analysis decoder without changing OpenCV's process-wide threads."""
+def _read_fps(cap, default=30.0):
+    """读采集帧率；读不到就按 30fps 估算（爆闪判据按「事件/秒」归一化，需要它）。
+
+    ⚠ 只用于把跳变次数换成「次/秒」，不参与分档阈值本身；`default` 是保守值，
+      真实素材 24~60fps 下误差 ≤2 倍，而实测爆闪与普通素材的速率差 >5 倍。
+    ⚠ 测试替身（`tests/test_video_analysis.py:Frames`）没有 `get()`，必须容错。
+    """
+    getter = getattr(cap, "get", None)
+    if getter is None:
+        return float(default)
+    try:
+        import cv2
+        value = float(getter(cv2.CAP_PROP_FPS))
+    except Exception:                                          # noqa: BLE001
+        return float(default)
+    if value <= 0.0 or value != value or value == float("inf"):
+        return float(default)
+    return value
+
+
+def _open_analysis_capture(path, threads=1):
+    """Bound each analysis decoder without changing OpenCV's process-wide threads.
+
+    `threads` 由 `ui_workers.scan_worker_plan()` 按机器核数/并发数算好传进来：
+    FFmpeg 帧级多线程**只影响解码速度，不改变解出来的像素**（H.264/HEVC 帧间预测
+    是规范定义的，与线程数无关），所以打标结果与「每路 1 线程」逐条一致。
+    ★ 2026-12-01 实测（5800X，4K H.264）：1 线程 13 fps → 2 线程 21.6 fps（+66%），
+      4/8 线程不再变快 ⇒ 生产档位取 2。
+    """
     import cv2
+    try:
+        threads = max(1, int(threads))
+    except (TypeError, ValueError):
+        threads = 1
     if hasattr(cv2, "CAP_PROP_N_THREADS"):
         try:
-            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+            cap = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, threads])
         except (cv2.error, TypeError) as exc:
             logging.getLogger(__name__).debug("Analysis decoder thread limit unavailable for %s: %s", path, exc)
         else:
@@ -191,6 +224,7 @@ class Tagger:
           · `act_p90`：逐帧整帧帧差均值的 p90（偶发闪白/切镜）
           · `flash`：高亮区(>200)占比相邻跳变 >2% 的比例（整幅闪白）
           · `frac45` / `frac30`：4× 抽样下相邻帧变化 >45 / >30 的像素占比
+          · `strobe` / `jump_rate`：整帧灰度均值剧变(>40)的事件数 / 次每秒（爆闪素材）
         ⚠ `frac45` 只用于升到「中」：缓慢匀速但细节高光的素材（ST冰屏）
           `frac45` 可达 0.08，光流却只有 0.46 px/帧，视觉上是慢速。
         """
@@ -215,7 +249,17 @@ class Tagger:
         hi, mid = (16.0, 8.0) if fg else (22.0, 12.0)
         mid_f45, mid_f30 = (0.042, 0.038) if fg else (0.050, 0.045)
         hi_act, mid_act = (24.0, 13.0) if fg else (30.0, 18.0)
-        if flick or d >= hi or act90 >= hi_act or flash >= 0.20 or flow75 >= 1.70:
+        # 全局爆闪（007.mov 类）：整帧亮暗剧变的事件率 —— 见 tags_def.GLOBAL_JUMP_*。
+        # 兼容旧 metrics（没有 jump_rate）：用事件数与时长反推需要 fps，旧字典没有，
+        # 因此只认显式 `strobe`，或「jump_rate 已给出」时按阈值重算。
+        try:
+            jump_rate = float(m.get("jump_rate", -1.0))
+            jump_n = int(m.get("jump_n", 0) or 0)
+        except (TypeError, ValueError):
+            jump_rate, jump_n = -1.0, 0
+        strobe = bool(m.get("strobe", False)) or (
+            jump_n >= GLOBAL_JUMP_MIN_COUNT and jump_rate >= GLOBAL_JUMP_RATE_HIGH)
+        if flick or strobe or d >= hi or act90 >= hi_act or flash >= 0.20 or flow75 >= 1.70:
             return DYNAMIC_HIGH
         if d >= mid or f45 >= mid_f45 or f30 >= mid_f30 or act90 >= mid_act:
             return DYNAMIC_MID
@@ -246,7 +290,7 @@ class Tagger:
         return round(v, 3)
 
     @staticmethod
-    def analyze_dynamic(path, kind, with_coverage=False, with_metrics=False):
+    def analyze_dynamic(path, kind, with_coverage=False, with_metrics=False, decode_threads=1):
         """动态检测（不跑任何模型，轻量）：返回 `(motion, flicker, diff)`；
         `with_coverage=True` 时返回 `(motion, flicker, diff, coverage)`。
 
@@ -267,12 +311,18 @@ class Tagger:
           快速明暗呼吸，如 001(12)、搬运工(55)）。缓变呼吸闪（如新视觉82期(35)）亮度
           相邻差<15 抓不到，但其帧差中位已达中动态档，靠 motion 规避；不再设低频周期
           检测，避免把「亮度有周期的缓慢循环素材」（如 17.mov、001(2)）误判成频闪。
+        - 全局爆闪（2026-12-01 补）：相邻帧整帧灰度均值绝对差 > 40 记为一次事件，
+          事件数/秒 ≥ 0.8 且 ≥2 次 → 高动态（`tags_def.GLOBAL_JUMP_*`）。用于
+          「整帧亮暗周期性剧变、画面结构不动」的素材（007.mov：1s 闪 2 次、帧差
+          中位数仅 3.6）。时间归一化保证长素材里的持续爆闪不被「占比低」漏掉。
 
         ⚠ 2026-10-30 砍掉亮度分档后，这里**不再返回 med**（全片灰度中位数）——
           `brights` 数组只为频闪检测保留。调用方是 3 元组解包。
         coverage（可选）：顺序解码时每 10 帧取一帧算铺满度，最多 150 个采样；
           剔除平均亮度 < 12 的黑帧；有效样本 ≥3 取 75 分位，<3 取最大值；
           全部是黑帧时退回全样本。这样不会因为某一点刚好黑屏而误判“局部”。
+        decode_threads（性能参数，不影响结果）：每路 FFmpeg 解码线程数。解码像素与
+          线程数无关，调用方（`DynTagScanThread`）按核数/并发数传入，默认 1 = 旧行为。
         """
         import cv2
         if kind == "image":
@@ -286,12 +336,14 @@ class Tagger:
             if with_metrics:
                 return "", False, -1.0, None, {}
             return ("", False, -1.0, None) if with_coverage else ("", False, -1.0)
-        cap = _open_analysis_capture(path)
+        cap = _open_analysis_capture(path, decode_threads)
         if not cap.isOpened():
             cap.release()
             if with_metrics:
                 return "", False, -1.0, None, {}
             return ("", False, -1.0, None) if with_coverage else ("", False, -1.0)
+        # 帧率只用于把「全局跳变次数」折算成 次/秒（见 `_read_fps`）。
+        fps = _read_fps(cap)
         # 顺序读全片（不 seek），一次采集：
         #   · 全帧相邻帧差均值（整体运动）
         #   · 每帧亮度（整帧频闪）
@@ -303,6 +355,7 @@ class Tagger:
         frac45 = []
         bright_frac = []
         flow_mags = []
+        jump_n = 0          # 整帧灰度均值绝对差 > GLOBAL_JUMP_THRESHOLD 的相邻帧对数
         prev = None
         prevs = None
         prev_small = None
@@ -329,7 +382,10 @@ class Tagger:
                     if delta is None:
                         delta = np.empty_like(g)
                     cv2.absdiff(g, prev, dst=delta)  # uint8 subtraction in NumPy would wrap at 0.
-                    diffs.append(float(delta.mean(dtype=np.float32)))
+                    frame_diff = float(delta.mean(dtype=np.float32))
+                    diffs.append(frame_diff)
+                    if frame_diff > GLOBAL_JUMP_THRESHOLD:
+                        jump_n += 1
                     ad = np.abs(gs - prevs)
                     frac30.append(float((ad > 30).mean()))
                     frac45.append(float((ad > 45).mean()))
@@ -359,6 +415,11 @@ class Tagger:
         d = np.asarray(diffs, dtype=np.float64)
         diff = float(np.median(d))
         gt19 = float((d > DIFF_HIGH_THRESHOLD).mean())
+        # 全局跳变率：整帧亮暗剧变的「次/秒」（时间归一化，阈值见 tags_def.GLOBAL_JUMP_*）。
+        # 用相邻帧对数量 / 帧率 当时长，避免滑轨/长素材因「跳变帧占比低」被漏掉。
+        duration_s = (len(diffs) / fps) if fps > 0 else 0.0
+        jump_rate = (float(jump_n) / duration_s) if duration_s > 0 else 0.0
+        strobe = jump_n >= GLOBAL_JUMP_MIN_COUNT and jump_rate >= GLOBAL_JUMP_RATE_HIGH
         if diff >= DIFF_HIGH_THRESHOLD or (diff >= DIFF_MID_THRESHOLD and gt19 >= DIFF_HIGH_RATIO):
             motion = DYNAMIC_HIGH
         elif diff >= DIFF_MID_THRESHOLD:
@@ -381,6 +442,14 @@ class Tagger:
         #   而换池那边（`dynamic_score`）早就把频闪当"最炸的一类"（`max(v, 0.75)`），
         #   老逻辑也是按高动态用的 ⇒ **档位必须跟上**，否则标签和分数对不上。
         if flicker:
+            motion = DYNAMIC_HIGH
+        # ★ 2026-12-01（用户「007.mov 这一个素材一直在闪，为什么判低动态」）：
+        #   「整帧亮暗周期性剧变、画面结构不动」的爆闪素材（007：三联灯轮场景与黑场之间
+        #   1 秒闪 2 次）——6 个跳变帧的帧差 40~59，但大量静止保持帧只有 5~8，
+        #   帧差中位数被拉到 3.6 → 落进低动态；40 点亮度采样的跳变占比 6.7% < 0.35，
+        #   也够不到频闪判据。视觉上这种持续爆闪与高动态一致（换池同样按最炸的一类用），
+        #   ⇒ 用「全局跳变率(次/秒)」补判，阈值只在 tags_def 定义一次。
+        if strobe:
             motion = DYNAMIC_HIGH
         # —— 局部变化 / 闪白脉冲指标（4× 抽样，抗黑底稀释）——
         act90 = float(np.percentile(d, 90)) if d.size >= 8 else diff
@@ -423,6 +492,11 @@ class Tagger:
             "frac45": float(f45),
             "flash": float(flash),
             "flow75": float(flow75),
+            # 全局亮暗跳变（爆闪）：事件数 / 次/秒 / 是否命中。`motion_from_metrics`
+            # 与 `analyze_dynamic` 用同一组值，保证「先算 metrics 再定档」的调用方一致。
+            "jump_n": int(jump_n),
+            "jump_rate": float(jump_rate),
+            "strobe": bool(strobe),
         }
         if with_metrics:
             return motion, flicker, diff, cov, metrics

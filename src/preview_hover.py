@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import time
 
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QGuiApplication, QPixmap
@@ -11,6 +12,12 @@ from PySide6.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from app_paths import runtime_root, storage_join
 from live_preview import LivePreview
+
+#: 悬停后多久没收到新帧就重发一次预览请求；解码线程卡在原生调用里时 take_frame
+#: 永远为空，只能靠重发让 LivePreview 换掉卡死的线程。
+FRAME_WAIT = 2.5
+#: 重发上限，避免素材本身无法预览时每 2.5 秒无限重试。
+MAX_PREVIEW_RETRY = 3
 
 
 def clear_previews():
@@ -50,6 +57,9 @@ class PreviewHoverCard(QWidget):
         self.timer.timeout.connect(self._tick)
         self._decoder = LivePreview()
         self._token = None
+        self._path = None
+        self._retry = 0
+        self._wait_since = time.monotonic()
         QApplication.instance().aboutToQuit.connect(self.shutdown)
         self._item = None
         self._dpr = 1.0
@@ -98,10 +108,14 @@ class PreviewHoverCard(QWidget):
         self._decoder.request()
         self.pic.clear()
         self._set_pix(self._static_icon(item))
+        self._path = None
+        self._retry = 0
+        self._wait_since = time.monotonic()
         if getattr(item, "kind", "") == "video":
             try:
                 path = getattr(item, "playback_path", None)
                 path = path() if callable(path) else (path or item.path)
+                self._path = str(path)
                 self._token = self._decoder.request(path)
                 self.timer.start()
             except (OSError, ValueError, RuntimeError):
@@ -129,20 +143,46 @@ class PreviewHoverCard(QWidget):
     def _tick(self):
         result = self._decoder.take_frame()
         if result and result[0] == self._token and self.isVisible():
+            self._retry = 0
+            self._wait_since = time.monotonic()
             self._set_pix(QPixmap.fromImage(result[1]))
-        elif self._decoder.idle:
+            return
+        if self._decoder.idle:
             self.timer.stop()
+            return
+        # 扫描等重负载可能让解码线程卡在原生 FFmpeg 调用里，这时 take_frame 永远
+        # 为空；重发请求会让 LivePreview 换掉卡死的线程，预览随即恢复。
+        if self._path and time.monotonic() - self._wait_since > FRAME_WAIT:
+            self._retry += 1
+            self._wait_since = time.monotonic()
+            if self._retry > MAX_PREVIEW_RETRY:
+                self.timer.stop()
+                return
+            logging.getLogger(__name__).warning(
+                "Hover preview produced no frame for %.1fs, retry %d: %s",
+                FRAME_WAIT, self._retry, self._path)
+            self._token = self._decoder.request(self._path)
+
+    def recover(self):
+        """后台重负载（扫描/打标）结束后自检，避免要重启软件预览才恢复。"""
+        self._retry = 0
+        self._wait_since = time.monotonic()
+        return self._decoder.ensure_healthy()
 
     def hide_card(self):
         self.timer.stop()
         self._token = None
         self._item = None
+        self._path = None
+        self._retry = 0
         self._decoder.request()
         self.hide()
 
     def hideEvent(self, event):
         self.timer.stop()
         self._token = None
+        self._path = None
+        self._retry = 0
         self._decoder.request()
         super().hideEvent(event)
 

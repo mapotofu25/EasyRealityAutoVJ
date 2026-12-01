@@ -6,6 +6,7 @@
 """
 import ctypes
 import os
+import threading
 
 from PySide6.QtCore import QThread, Signal
 
@@ -172,6 +173,54 @@ def pick_unscanned(library):
     return out
 
 
+# ★★ 2026-12-01（用户「全量扫描打标，扫到后面越扫越慢，现在我五百九」）：素材扫描
+#   的**并发预算**。实测（5800X / 16 逻辑核 / 4K H.264 素材）：
+#     · 每路解码限 1 线程：4K 只有 13 fps；放到 **2 线程 21.6 fps（+66%）**，
+#       4/8 线程不再变快 ⇒ 生产档位 2。
+#     · 旧代码固定 4 路并发（`min(cpu-1, total)`），全程只吃到 4~5 个核
+#       （用户截图里 CPU 49%），而后段 64 个素材是 7.7~8.3MP、781~1114 帧的 4K
+#       长片 —— 只能一格一格排队，单条从 7 秒涨到 20~27 秒。
+#   ⇒ 按「cpu-2（给 GUI/渲染/音频留 2 核）」算预算，拆成
+#     `并发条目数 × 每路解码线程数`；演出中并发条目数维持旧档 2 路（现场稳定优先），
+#     但每路解码也放到 2 线程：实测尾段 4K 6 条 2 路时 211.7s → 135.2s（**+57%**，
+#     1080p +6%，总解码线程 4 个 ≈ 16 逻辑核的 25%，且线程优先级已降到 BELOW_NORMAL，
+#     演出/渲染仍有 12 个逻辑核的余量）。旧档（2 路 / 1 线程）正是用户那次全量扫描
+#     的真实档位，4K 只能 13 fps。
+SCAN_DECODE_THREADS = 2          # 空闲时每路解码线程数（实测最优档）
+SCAN_BUSY_WORKERS = 2            # 引擎在跑时的并发条目数（与旧行为一致）
+SCAN_BUSY_DECODE_THREADS = 2     # 引擎在跑时每路解码线程（旧为 1；实测 4K +57%）
+SCAN_MAX_WORKERS = 8             # 并发上限（再多会抢内存带宽，实测 8 → 12 不再变快）
+SCAN_SAVE_BATCH = 20             # 每扫完这么多条落一次盘（不是每条都写）
+
+
+def scan_save_due(done, batch=None):
+    """扫描到批边界时该落一次盘（**纯函数**）：全量 614 项 ⇒ 30 次批保存 + 1 次收尾。"""
+    b = max(1, int(SCAN_SAVE_BATCH if batch is None else batch))
+    return done > 0 and done % b == 0
+
+
+def scan_worker_plan(busy, cpu_count=None, total=None):
+    """算素材扫描的 `(并发条目数, 每路解码线程数)`（**纯函数**，便于单测）。
+
+    预算 = cpu - 2：本机 16 逻辑核 ⇒ 14 个核 / 2 线程 = 7 路（旧代码只有 4 路）。
+    小机器（2~3 核）退化成 1 路 1 线程，不会比旧行为更激进。
+    """
+    cpu = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 4)))
+    if busy:
+        # 小机器（≤3 核）不要加到 4 个解码线程：退化成旧档 1 路 1 线程。
+        if cpu >= 4:
+            workers, threads = SCAN_BUSY_WORKERS, SCAN_BUSY_DECODE_THREADS
+        else:
+            workers, threads = 1, 1
+    else:
+        budget = max(1, cpu - 2)
+        threads = SCAN_DECODE_THREADS if budget >= 4 else 1
+        workers = max(1, min(SCAN_MAX_WORKERS, budget // threads))
+    if total is not None:
+        workers = max(1, min(workers, max(1, int(total))))
+    return workers, int(threads)
+
+
 def passes_lib_filter(it, dyn_idx):
     """素材库「动态」下拉的筛选判据（**纯函数**，便于测试）。
 
@@ -226,12 +275,31 @@ class DynTagScanThread(QThread):
         self.main = main
         self.paths = paths
         self.force = force
+        # 每路解码线程数：run() 里按并发预算算好再提交任务（_scan_one 只读它）。
+        self._decode_threads = 1
+        # 上一轮进度刷新之后写完的素材路径（GUI 只刷这些行，别整表 600+ 行重画）。
+        self._recent_paths = []
+        self._recent_lock = threading.Lock()
+
+    def take_recent_paths(self):
+        """取走「上次进度刷新之后写完的素材路径」（GUI 线程调用；O(1)）。"""
+        with self._recent_lock:
+            paths = self._recent_paths
+            self._recent_paths = []
+        return paths
 
     def _scan_one(self, m):
         """单个视频的纯计算（工作线程执行，不碰 cfg/UI）。"""
         import cv2
         from tagger import Tagger
         from media_manager import _ascii_safe_path
+
+        # 线程池工作线程也要各自降优先级（Windows 优先级是**按线程**的，只降扫描线程不够）：
+        # 演出/渲染/音频保持正常优先级，扫描只吃剩下的空闲。
+        try:
+            MusicScanThread._lower_this_thread()
+        except Exception:                                      # noqa: BLE001
+            pass
 
         kind = "image" if m.kind in ("image", "gif") else "video"
         motion, flicker, _sc, cov = "", False, None, None
@@ -247,7 +315,8 @@ class DynTagScanThread(QThread):
             if kind == "video":
                 # 动态和铺满度在同一次顺序解码里算，避免 70% 单帧刚好黑屏
                 _motion, flicker, _diff, cov, metrics = Tagger.analyze_dynamic(
-                    _play, kind, with_coverage=True, with_metrics=True)
+                    _play, kind, with_coverage=True, with_metrics=True,
+                    decode_threads=self._decode_threads)
             else:
                 motion, flicker, _diff = Tagger.analyze_dynamic(_play, kind)
                 _sc = Tagger.dynamic_score(_diff, flicker)
@@ -341,7 +410,7 @@ class DynTagScanThread(QThread):
         self.main.cfg.data.get("clip_unverified", {}).pop(m.path, None)
 
     def run(self):
-        """扫描线程：最多 4 路并发检测（演出中限 2 路），结果统一回写。"""
+        """扫描线程：按 `scan_worker_plan()` 算出的并发跑检测（演出中限 2 路），结果统一回写。"""
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
         # ★ 2026-11-25：excluded 视频也参与扫描（但不打标）；图片/GIF 仍然不扫。
@@ -361,9 +430,15 @@ class DynTagScanThread(QThread):
         except Exception:                                      # noqa: BLE001
             _cpu = 4
         _busy = bool(getattr(getattr(self.main, "engine", None), "running", False))
-        # Each analysis capture also limits its own FFmpeg decoder to one thread.
-        workers = 2 if _busy else 4
-        workers = max(1, min(workers, max(1, _cpu - 1), total))
+        # ★ 2026-12-01：并发与每路解码线程数按核数算（旧实现固定 4 路 / 每路 1 线程，
+        #   16 核机器全程只吃 4~5 个核，后段 4K 长片排队 ⇒ 用户看到"越扫越慢"）。
+        workers, self._decode_threads = scan_worker_plan(_busy, _cpu, total)
+        # 扫描线程（及其 ThreadPoolExecutor 创建的工作线程）降到「低于正常」优先级：
+        # 演出/渲染是正常优先级，扫描只吃剩下的空闲（与曲库扫描同一套保护）。
+        try:
+            MusicScanThread._lower_this_thread()
+        except Exception:                                      # noqa: BLE001
+            pass
         ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tagscan")
         futs = {ex.submit(self._scan_one, m): m for m in items}
         done = 0
@@ -380,11 +455,17 @@ class DynTagScanThread(QThread):
                     res = ("video", "", False, None, None, False)
                 if m is not None:
                     self._apply_scan(m, res)
+                    with self._recent_lock:
+                        self._recent_paths.append(m.path)
                 done += 1
                 self.progress.emit(done, total)
-                if done % 20 == 0:
+                if scan_save_due(done):
+                    # ★ 2026-12-01：改 `request_save()` —— 每次真写 ~460KB×4 文件
+                    #   （StateStore 回读校验 + 删旧世代），旧实现是在扫描线程里同步等，
+                    #   而且会和 GUI 线程的保存抢 `_save_lock`（历史上造成主线程停顿）。
+                    #   它只标脏 + 0.45s 后由定时线程落盘：本批 20 项照样存，扫描不等 I/O。
                     try:
-                        self.main.cfg.save()
+                        self.main.cfg.request_save()
                     except Exception:                          # noqa: BLE001
                         pass
         finally:

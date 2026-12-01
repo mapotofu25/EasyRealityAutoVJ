@@ -5,6 +5,7 @@
 QThread 引用挂在主窗口实例（`self.win`）上，并由 `MainWindow` 保留同名转发方法，
 以保证 `data_management.py`、`gpu_toggle_selftest.py` 与 `_smoke_mainwindow.py` 100% 兼容。
 """
+import logging
 import os
 import shutil
 import time
@@ -42,6 +43,10 @@ from ui_workers import (
     passes_lib_filter,
     pick_unscanned,
 )
+
+# 素材格里「文字只显示这几类词」的白名单。★ 2026-12-01：旧实现放在 `_item_text` 里
+# 每条目重建一次 `set(DYNAMIC_TAGS) | set(COVERAGE_TAGS)`（全量刷新 600+ 行 × 每次）。
+_TEXT_TAGS = frozenset(DYNAMIC_TAGS) | frozenset(COVERAGE_TAGS)
 
 
 class MediaWorkflowController:
@@ -773,8 +778,7 @@ class MediaWorkflowController:
             return "文件丢失"
         if getattr(it, "excluded", False):
             return "⊘ " + it.name[:16]
-        _keep = set(DYNAMIC_TAGS) | set(COVERAGE_TAGS)
-        tags = [t for t in it.all_tags() if t in _keep]
+        tags = [t for t in it.all_tags() if t in _TEXT_TAGS]
         if tags:
             return "·".join(tags[:3])
         return it.name[:18]
@@ -805,7 +809,9 @@ class MediaWorkflowController:
     def _tint_role(self, li, it):
         win = self.win
         from PySide6.QtGui import QColor
-        if not os.path.exists(it.path):
+        # ★ 2026-12-01：走 30 秒缓存（`_item_text` 早就这么做了）。全量刷新时每行一次
+        #   `os.path.exists` 会变成对 Y: 盘 600+ 次 stat，扫描期间每 8 项一次。
+        if not win._exists_cached(it.path):
             # 素材文件丢失：红色半透明遮盖 + 白字提示
             li.setBackground(QColor(190, 45, 45, 150))
             li.setForeground(QColor(255, 255, 255))
@@ -1321,8 +1327,19 @@ class MediaWorkflowController:
         if done - int(getattr(win, "_scan_last_refresh", 0) or 0) >= 8:
             win._scan_last_refresh = int(done)
             request_pool_refresh(win)
+            # ★ 2026-12-01：只重画**这 8 个刚扫完的行**（旧实现每次整表 600+ 行重画：
+            #   setIcon + setText + `os.path.exists` 逐行 stat，全量库扫描时累计上万次）。
+            #   `synchronize()` 仍会按筛选决定行显隐，「未扫描→已扫描」的可见性照旧。
+            paths = None
+            w = getattr(win, "_tag_scan", None)
+            take = getattr(w, "take_recent_paths", None)
+            if take is not None:
+                try:
+                    paths = take()
+                except Exception:                              # noqa: BLE001
+                    paths = None
             try:
-                win.refresh_grid(icons_only=True)
+                win.refresh_grid(icons_only=True, updated_paths=paths or None)
             except Exception:                                  # noqa: BLE001
                 pass
 
@@ -1333,6 +1350,16 @@ class MediaWorkflowController:
         win._scan_quiet = False
         request_pool_refresh(win)
         win.refresh_grid()
+        # 扫描期间大量解码/打标可能把悬停预览的解码线程挤到卡死（原生 FFmpeg 调用
+        # 无法从 Python 侧中止）；扫描一结束就自检，坏了立即换新线程，否则要重启
+        # 软件悬停预览才恢复（2026-12-01 用户反馈）。
+        card = getattr(win, "_preview_card", None)
+        if card is not None:
+            try:
+                card.recover()
+            except Exception:                                  # noqa: BLE001
+                logging.getLogger(__name__).debug(
+                    "Hover preview recovery after scan failed", exc_info=True)
 
     def _auto_scan_unscanned(self):
         """启动后**增量补扫**"未扫描"素材（只扫没标签的）。

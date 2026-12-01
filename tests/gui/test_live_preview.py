@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from pathlib import Path
+import threading
 import time
 
 import av
@@ -108,6 +109,36 @@ def test_hover_widget_uses_proxy_and_cancels_on_hide(make_video, qtbot, tmp_path
         item.kind = "image"
         card.show_for(item, "static", QPoint(20, 20))
         assert card._decoder.idle and not card.timer.isActive()
+    finally:
+        assert card.shutdown()
+
+
+def test_hover_card_recovers_after_decoder_thread_dies(make_video, qtbot, tmp_path):
+    """扫描等重负载把解码线程弄死后，悬停下一帧/下一个素材必须能重新起播。
+
+    2026-12-01 用户反馈「扫完之后悬停预览卡在一张缩略图上，要重启软件才恢复」：
+    旧 LivePreview 的 `_thread` 从不重置，线程一死本进程内所有悬停都拿不到帧。
+    """
+    path = make_video()
+    item = SimpleNamespace(path=str(tmp_path / "original-not-opened.mov"), kind="video",
+                           playback_path=lambda: str(path), icon_cached=lambda *args: QIcon())
+    card = PreviewHoverCard()
+    qtbot.addWidget(card)
+    try:
+        card.show_for(item, "clip", QPoint(20, 20))
+        qtbot.waitUntil(lambda: not card.pic.pixmap().isNull(), timeout=4000)
+        # 造出「线程已退出但对象引用还在」的旧状态
+        dead = threading.Thread(target=lambda: None, name="hover-preview-dead")
+        dead.start()
+        dead.join()
+        card._decoder._thread = dead
+        card.hide_card()
+        card.show_for(item, "clip", QPoint(20, 20))
+        first = card.pic.pixmap().toImage().pixelColor(0, 0).red()
+        qtbot.waitUntil(
+            lambda: card.pic.pixmap().toImage().pixelColor(0, 0).red() != first,
+            timeout=4000)
+        assert card._decoder.stats()["thread_alive"] is True
     finally:
         assert card.shutdown()
 

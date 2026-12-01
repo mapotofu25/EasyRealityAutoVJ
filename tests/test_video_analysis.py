@@ -41,6 +41,71 @@ def test_frame_difference_and_flicker_boundaries(monkeypatch, amplitude, motion,
     assert frames.released
 
 
+class FpsFrames(Frames):
+    """Frames with a readable frame rate (Frames itself has no `get`, like the real old one)."""
+    def __init__(self, frames, fps):
+        super().__init__(frames)
+        self.fps = float(fps)
+
+    def get(self, prop):
+        return self.fps if prop == cv2.CAP_PROP_FPS else 0.0
+
+
+def _strobe_frames(bright=200, hold_on=8, hold_off=22, cycles=3):
+    """整帧亮暗周期性剧变、画面结构不动（007.mov 的抽象）：亮场保持 8 帧、黑场 22 帧。
+
+    收尾再补 1 帧亮场 ⇒ 91 帧 / 6 次整帧跳变，与 007.mov 的形状一致。
+    """
+    frames = []
+    for _ in range(cycles):
+        frames.extend(np.full((180, 320, 3), bright, np.uint8) for _ in range(hold_on))
+        frames.extend(np.zeros((180, 320, 3), np.uint8) for _ in range(hold_off))
+    frames.append(np.full((180, 320, 3), bright, np.uint8))
+    return frames
+
+
+def test_global_strobe_promotes_low_median_motion_to_high(monkeypatch):
+    """007.mov：帧差中位数被静止保持帧拉低，但整帧亮暗周期性剧变 ⇒ 应是高动态。"""
+    frames = FpsFrames(_strobe_frames(), 30.0)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *args: frames)
+    result = Tagger.analyze_dynamic("strobe.mov", "video", with_coverage=True, with_metrics=True)
+    assert result[0] == DYNAMIC_HIGH
+    metrics = result[4]
+    assert result[1] is False              # 40 点采样抓不到这种 1Hz 爆闪
+    assert metrics["strobe"] is True
+    assert metrics["jump_n"] == 6
+    assert metrics["jump_rate"] == pytest.approx(2.0)
+    assert Tagger.motion_from_metrics(metrics, "bg") == DYNAMIC_HIGH
+
+
+def test_global_strobe_rate_is_time_normalized(monkeypatch):
+    """同样的 6 次跳变，5fps 下只有 0.33 次/秒 ⇒ 不算高动态（长素材不因占比低漏判，短素材不因帧多误判）。"""
+    frames = FpsFrames(_strobe_frames(), 5.0)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *args: frames)
+    result = Tagger.analyze_dynamic("slow_strobe.mov", "video", with_coverage=True, with_metrics=True)
+    metrics = result[4]
+    assert metrics["jump_n"] == 6
+    assert metrics["jump_rate"] == pytest.approx(6.0 / (90 / 5.0))
+    assert metrics["strobe"] is False
+    assert result[0] == DYNAMIC_LOW
+    assert Tagger.motion_from_metrics(metrics, "bg") == DYNAMIC_LOW
+
+
+def test_slow_pan_and_still_frames_stay_low(monkeypatch):
+    """慢摇镜头（每帧平移 1px 的柔和渐变）与静止画面都不该被跳变率升档。"""
+    base = np.tile(np.linspace(0, 255, 640, dtype=np.float32), (360, 1))
+    base = cv2.GaussianBlur(base, (0, 0), 24)
+    still = Frames([cv2.cvtColor(base, cv2.COLOR_GRAY2BGR).astype(np.uint8)] * 30)
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *args: still)
+    assert Tagger.analyze_dynamic("still.mov", "video") == (DYNAMIC_LOW, False, 0.0)
+    pan = Frames(cv2.cvtColor(np.roll(base, -index, axis=1), cv2.COLOR_GRAY2BGR).astype(np.uint8)
+                 for index in range(30))
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *args: pan)
+    motion, flicker, diff = Tagger.analyze_dynamic("pan.mov", "video")
+    assert (motion, flicker) == (DYNAMIC_LOW, False)
+    assert diff < 5.0
+
+
 def test_static_texture_coverage_and_optical_flow_input_precision(monkeypatch):
     # Non-divisible dimensions exercise fractional area interpolation into the flow image.
     picture = np.random.default_rng(415).integers(0, 256, (181, 323, 3), dtype=np.uint8)
@@ -139,8 +204,13 @@ def test_real_decoder_budget_preserves_analysis(tmp_path, monkeypatch, codec, pi
     finally:
         cap.release()
     bounded = Tagger.analyze_dynamic(str(source), "video", with_coverage=True, with_metrics=True)
-    monkeypatch.setattr(tagger, "_open_analysis_capture", cv2.VideoCapture)
+    # 2026-12-01：扫描按核数传 `decode_threads`（生产档位 2）；解码线程数只影响读帧
+    # 速度，**不改变像素统计** ⇒ 1/2 线程与「不限线程」三种解码必须得到同一结果。
+    bounded2 = Tagger.analyze_dynamic(str(source), "video", with_coverage=True,
+                                      with_metrics=True, decode_threads=2)
+    monkeypatch.setattr(tagger, "_open_analysis_capture",
+                        lambda path, threads=1: cv2.VideoCapture(path))
     default = Tagger.analyze_dynamic(str(source), "video", with_coverage=True, with_metrics=True)
-    assert bounded == default and bounded[2] == 0.0
+    assert bounded == bounded2 == default and bounded[2] == 0.0
     assert cv2.getNumThreads() == threads
     assert source.read_bytes() == original
