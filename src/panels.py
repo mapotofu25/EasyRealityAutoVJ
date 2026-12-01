@@ -11,6 +11,8 @@
 import json
 import os
 
+import cue_layer_sync
+
 from tags_def import (DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH, DYNAMIC_FLICKER,
                       COVERAGE_FULL, COVERAGE_PART)
 from PySide6.QtCore import (Qt, QSize, Signal, QMimeData, QTimer, QPoint, QRectF,
@@ -59,9 +61,12 @@ COVER_ICON = 64         # 曲库列表每行左侧的歌曲封面边长默认值
 #   （与码表 UI 的主色一致）。蓝 `#7aa2f7` 已被「导入曲库分析包」占用、
 #   红 `#e06666` 已被「文件缺失」占用 —— 三者语义必须能一眼分开。
 CUE_ROW_COLOR = "#4ec9b0"
-# ★ 2026-10-30（用户要求）：**只有正在演出中使用的码表**（引擎当前装载的那张）
-#   才用青绿；其他码表的曲目一律**灰色** —— 否则曲库里躺着七八张表的歌，
-#   看着像"它们都在参与演出"，现场会误判。
+# ★ 2026-10-30（用户要求）：**只有正在演出中使用的码表**才用青绿；其他码表的
+#   曲目一律**灰色** —— 否则曲库里躺着七八张表的歌，看着像"它们都在参与演出"，
+#   现场会误判。
+# ★ 2026-12-01：码表按图层独立绑定后，可能**同时有多张表**在演出
+#   （每个码表图层各装各的表）⇒ 判据取所有已装载图层的并集，见
+#   `_active_cue_ids()`。
 #   灰不能太暗（要能读），也不能抢色（要明显退到背景）：取中间偏暗的中性灰。
 CUE_ROW_DIM_COLOR = "#6b6b6b"
 # 封面尺寸档位（右键「封面大小」里选）。⚠ 值要在下面的 COVER_SIZES 里唯一，
@@ -2154,35 +2159,50 @@ class MusicLibraryPanel(QWidget):
     def _active_cue_ids(self):
         """**正在演出中使用的码表**里所有曲目的身份（`fp_id`/`file_md5`/`meta_id`）。
 
-        判据：`engine._cue_sheet` —— 码表页「装载 / 绑定曲目」时由
-        `engine.set_cue_sheet()` 设的那个 `CueSheet` 对象。它是**此刻唯一**
-        参与演出的表；曲库里其他表的歌只是参考 ⇒ 灰显（用户 2026-10-30 要求）。
+        ★ 2026-12-01（需求：码表按图层独立绑定）：可能**同时有多个**码表图层各跑
+          一张表 ⇒ 取所有已装载图层的**并集**（`engine._cue_all_states()`）；
+          只有装在某层上的表才算"演出中"，曲库里其他表的歌只是参考 ⇒ 灰显
+          （用户 2026-10-30 要求）。
 
         ⚠ 为什么用"曲目身份"而不是"表路径"判定：
           `cuesheet.CueSheet` 是纯内容 dataclass，**没有 path 字段**
           （路径只存在于 `CueIndex` 的索引条目里，装载时没回填到对象上）。
-          身份判定同样精确到"哪几行属于在用表"，而且不用改 `set_cue_sheet()`
-          的签名（它有 8 处调用，改签名要全线回归）。
+          身份判定同样精确到"哪几行属于在用表"。
         ⚠ 返回空集 = 当前没装载任何码表 ⇒ 所有码表行都灰。
           这是**正确语义**：没装表就没有"演出中的码表"。
         ⚠ 一律 `.lower()` 归一：`identity.file_md5` 可能大写（不同工具产物），
           而 `music_meta.file_md5` 经 `_as_md5()` 统一小写。
         """
         ids = set()
+        sheets = []
         try:
-            sheet = getattr(self.main.engine, "_cue_sheet", None)
+            states = list(self.main.engine._cue_all_states() or ())
         except Exception:                                        # noqa: BLE001
-            sheet = None
-        for t in (getattr(sheet, "tracks", None) or []):
-            idn = getattr(t, "identity", None)
-            if idn is None:
-                continue
-            for v in (getattr(idn, "fp_id", ""),
-                      getattr(idn, "file_md5", ""),
-                      getattr(idn, "meta_id", "")):
-                s = str(v or "").strip().lower()
-                if s:
-                    ids.add(s)
+            states = []
+        if states:
+            for _lay, st in states:
+                sh = getattr(st, "sheet", None)
+                if sh is not None:
+                    sheets.append(sh)
+        else:
+            # 老引擎 / 测试替身：退化成"全局镜像那张"
+            try:
+                sh = getattr(self.main.engine, "_cue_sheet", None)
+            except Exception:                                    # noqa: BLE001
+                sh = None
+            if sh is not None:
+                sheets.append(sh)
+        for sheet in sheets:
+            for t in (getattr(sheet, "tracks", None) or []):
+                idn = getattr(t, "identity", None)
+                if idn is None:
+                    continue
+                for v in (getattr(idn, "fp_id", ""),
+                          getattr(idn, "file_md5", ""),
+                          getattr(idn, "meta_id", "")):
+                    s = str(v or "").strip().lower()
+                    if s:
+                        ids.add(s)
         return ids
 
     @staticmethod
@@ -2386,7 +2406,8 @@ class MusicLibraryPanel(QWidget):
         """切回曲库页时，**若"演出中的码表"变了**就重建列表。
 
         ★★ 2026-10-30（用户：「加上了怎么曲库还是灰的」）：
-          码表曲目的青绿/灰是由 `_active_cue_ids()`（引擎当前装载的那张表）决定的，
+          码表曲目的青绿/灰是由 `_active_cue_ids()`（所有码表图层各自装载的表之并集）
+          决定的，
           但它**只在 `refresh()` 里读一次**。用户在码表页把表装载/卸载之后切回曲库，
           列表还是上一次的渲染 ⇒ 明明是"演出中"的表，歌却还是灰的，看着像没生效。
           现场日志对得上：`cue_health` 里 `sheet=1`（表确实装上了）而曲库仍旧灰。
@@ -4033,13 +4054,25 @@ class LayerStackPanel(QWidget):
 
     # ---- 码表图层的素材格 ----
     def _cue_item(self, path):
-        """码表素材路径 → 复用的 `MediaItem`（避免每次重建都新建对象丢图标缓存）。"""
+        """码表素材路径 → 复用的 `MediaItem`（避免每次重建都新建对象丢图标缓存）。
+
+        ★ 2026-11-30：缓存键 = `(normcase(路径), mtime_ns, size)`。码表素材被同名覆盖
+          （重新导出码表包 / 素材路径不变但文件换掉）时必须重建 MediaItem，
+          否则 `MediaItem._icons/_pix` 会一直返回旧缩略图 —— 用户看到的就是
+          「缩略图跟正在用的码表对不上」。
+        """
         cache = getattr(self, "_cue_items", None)
         if cache is None:
             cache = self._cue_items = {}
-        k = os.path.normcase(str(path))
+        k_path = os.path.normcase(str(path))
+        mtime_ns, size = cue_layer_sync.stat_key(str(path))
+        k = (k_path, mtime_ns, size)
         m = cache.get(k)
         if m is None:
+            # 同一路径的旧实例（文件已变）丢掉，避免缓存只增不减
+            for old in [kk for kk in list(cache)
+                        if isinstance(kk, tuple) and kk[0] == k_path and kk != k]:
+                cache.pop(old, None)
             try:
                 m = MediaItem(str(path))
             except Exception:                                      # noqa: BLE001
@@ -4525,6 +4558,12 @@ class LayerStackPanel(QWidget):
                     pass
         self.rows = []
         self._row_sig.clear()
+        # 行重建 ⇒ 码表素材行的指纹/缩略图缓存全部作废（`_cue_items` 由 `_cue_item` 按
+        # 「路径 + mtime + size」自动淘汰旧实例，这里只重置指纹表）
+        try:
+            self._cue_row_sig = {}
+        except Exception:                                  # noqa: BLE001
+            pass
         for i, lay in self._visible_layers():      # ★ 只建**该显示**的行（过滤见 `layer_ids`）
             lid = str(getattr(lay, "lid", "") or "")
             row = old.pop(lid, None) if lid else None
@@ -4881,7 +4920,28 @@ class LayerStackPanel(QWidget):
                 avail = int(self.header_w) - 56 - 20      # 田字格 56 + 两边距
             except Exception:                             # noqa: BLE001
                 avail = self.CUE_COMBO_W
-            w = max(140, min(self.CUE_COMBO_W_MAX, avail))
+            # ★ 2026-11-30（用户截图里表名被截成 `c ave.ercue`）：按**最长可见项**
+            #   算需要多宽（隐藏提示项不算，它只显示在关闭态），在 [140, 封顶] 内放宽；
+            #   仍然放不下时靠 tooltip 全名 + 弹出列表（按内容自适应宽度）。
+            need = 0
+            try:
+                fm = cmb.fontMetrics()
+                view = cmb.view()
+                for k in range(cmb.count()):
+                    if view is not None:
+                        try:
+                            if view.isRowHidden(k):
+                                continue
+                        except Exception:                    # noqa: BLE001
+                            pass
+                    need = max(need, fm.horizontalAdvance(cmb.itemText(k)) + 34)
+                # ★ 2026-12-01：关闭态显示的是**当前选中项**，它可能不在弹窗列表里
+                #   （本层绑定了一张还没装上的包，走的是兜底显示项）⇒ 当前项也要
+                #   算宽度，否则宽度只按条目算，那一项一出现就被省略成尾巴。
+                need = max(need, fm.horizontalAdvance(cmb.currentText()) + 34)
+            except Exception:                                # noqa: BLE001
+                need = 0
+            w = max(140, min(self.CUE_COMBO_W_MAX, avail, need or avail))
         else:
             w = self.CUE_COMBO_W_COMPACT
         cmb.setFixedWidth(w)
@@ -5017,8 +5077,82 @@ class LayerStackPanel(QWidget):
             pass
 
     # ---- 码表下拉（图层头） ----
+    def _cue_layer_sheet(self, lay):
+        """**这个图层**正在用的码表：(路径, mtime_ns, size)；没装/取不到 → ("", 0, 0)。
+
+        ★ 2026-12-01（需求：码表按图层独立绑定）：引擎每层各装各的表
+          （`engine.set_cue_sheet(..., layer=lay)` → `CueLayerState`），卡片必须读
+          **本层**事实，不能再读"引擎全局装的那张"——那正是 2026-11-30 用户看到的
+          「缩略图和本层在用的码表对不上」的根因。
+        """
+        path = ""
+        try:
+            st = self.main.engine.cue_layer_status(lay) or {}
+            path = str(st.get("path") or "")
+        except Exception:                                        # noqa: BLE001
+            path = ""
+        if not path:
+            try:
+                path = str(self.main.engine.cue_layer_binding_path(lay) or "")
+            except Exception:                                    # noqa: BLE001
+                path = ""
+        if not path:
+            return ("", 0, 0)
+        mtime_ns, size = cue_layer_sync.stat_key(path)
+        return (path, mtime_ns, size)
+
+    def _cue_row_signature(self, lay):
+        """码表素材行指纹（该层素材路径集合 + 该层已装表 + 包 mtime/size）。"""
+        eng_path, mtime_ns, size = self._cue_layer_sheet(lay)
+        try:
+            paths = list(self.main.engine.cue_media_paths(lay) or [])
+        except Exception:                                        # noqa: BLE001
+            paths = []
+        return cue_layer_sync.row_signature(paths, eng_path, mtime_ns, size)
+
+    def _cue_broadcast_refresh(self):
+        """换/卸/导入码表后：**所有屏**的码表层卡片与素材行一起刷新。
+
+        ★ 2026-11-30：旧实现只刷发起切换的那块面板，多屏模式下别的屏还显示
+          旧表名/旧缩略图 —— 这是「主屏换了、dj 屏没变」的另一半根因。
+        """
+        try:
+            lays = list(getattr(self.main.engine, "layers", None) or [])
+        except Exception:                                        # noqa: BLE001
+            lays = []
+        cue_idx = [i for i, l in enumerate(lays) if getattr(l, "is_cuesheet", False)]
+        call = getattr(self.main, "_layers_call", None)
+        if callable(call):
+            for i in cue_idx:
+                try:
+                    call("refresh_header", i)
+                except Exception:                                # noqa: BLE001
+                    pass
+                try:
+                    call("sync_layer", i)
+                except Exception:                                # noqa: BLE001
+                    pass
+            try:
+                call("refresh_playing")
+            except Exception:                                    # noqa: BLE001
+                pass
+            return
+        # 没有多屏广播入口（单面板 / 测试替身）⇒ 退化成只刷自己
+        for i in cue_idx:
+            self.refresh_header(i)
+            self.sync_layer(i)
+        self.refresh_playing()
+
     def _fill_cue_combo(self, cmb, lay):
-        """填「（无码表） + 管理页里的所有码表 + 导入新码表…」，并选中当前绑定的那张。
+        """填「（无码表） + 管理页里的所有码表 + 导入新码表…」，选中**本图层实际在用**的那张。
+
+        ★ 2026-12-01（需求：码表按图层独立绑定）：引擎每层各装各的表，所以
+          · 选中项 = 本层引擎事实 `cue_layer_status(lay)["path"]`；
+          · 本层还没装上（启动恢复失败/文件暂时不在）⇒ 退到配置绑定
+            `cue_layer_binding_path(lay)` → `cuesheet_id`，保证下拉显示的就是这个图层
+            绑的那张 .ercue；
+          · **不再有**「引擎全局只有一张生效码表」那套提示——每层显示自己那张表，
+            这就是用户 2026-12-01 要的语义（两个楼层各跑各的码表）。
 
         ⚠ 全程 `blockSignals`：这是**程序**在同步，不是用户在选，
           否则每次 refresh_header 都会触发一次换表/卸下。
@@ -5026,59 +5160,56 @@ class LayerStackPanel(QWidget):
         cmb.blockSignals(True)
         try:
             cmb.clear()
-            cmb.addItem(T("（无码表）"), "")
             entries = []
-            label_fn = None
             try:
                 # 延迟 import：cue_page 会 import panels（I18nDialog）⇒ 模块级 import 会成环
                 import cue_page
-                entries = cue_page.sheet_entries(self.main)
-                label_fn = cue_page.sheet_label
+                for e in (cue_page.sheet_entries(self.main) or []):
+                    p = str((e or {}).get("path") or "")
+                    if not p:
+                        continue
+                    entries.append({
+                        "path": p,
+                        "label": str(cue_page.sheet_label(e) or os.path.basename(p) or p),
+                        "tooltip": str(cue_page.sheet_tooltip(e) or p),
+                    })
             except Exception:                                    # noqa: BLE001
                 entries = []
-            # ⚠ strip：`cuesheet_id` 只有空白 = 脏数据 ⇒ 当成"没绑"（「（无码表）」），
-            #   绝不能让空白看起来像"绑了一张名字空白的表"
-            cur = str(getattr(lay, "cuesheet_id", "") or "").strip()
+            cur_path, _mtime, _size = self._cue_layer_sheet(lay)
+            if not cur_path:
+                cur_path = cue_layer_sync.resolve_binding(lay, entries)
+            if not cur_path:
+                cur_path = str(getattr(lay, "cuesheet_id", "") or "").strip()
+            cur_norm = cue_layer_sync.norm_path(cur_path)
+            cmb.addItem(T("（无码表）"), "")
+            cmb.setItemData(cmb.count() - 1,
+                            T("码表：（无码表）—— 选一张表让本图层由码表接管"),
+                            Qt.ToolTipRole)
             sel = 0
-            found = False
+            found = not cur_norm
             for e in entries:
                 p = str(e.get("path") or "")
-                label = (label_fn(e) if label_fn is not None
-                         else (os.path.basename(p) or p))
-                cmb.addItem(label, p)
-                # ★ 2026-10-30：名字统一成**文件名**后，包内标题（可能与文件名不同，
-                #   实测 `测试151.ercue` 的 title 是 `测试11`）放进 tooltip，信息不丢。
-                try:
-                    cmb.setItemData(cmb.count() - 1,
-                                    cue_page.sheet_tooltip(e), Qt.ToolTipRole)
-                except Exception:                                # noqa: BLE001
-                    cmb.setItemData(cmb.count() - 1, p, Qt.ToolTipRole)
-                if cur and (cur == os.path.basename(p) or cur == label or cur == p):
+                cmb.addItem(str(e.get("label") or ""), p)
+                cmb.setItemData(cmb.count() - 1, str(e.get("tooltip") or p),
+                                Qt.ToolTipRole)
+                if not found and cue_layer_sync.norm_path(p) == cur_norm:
                     sel = cmb.count() - 1
                     found = True
-            # 绑着一张**不在索引里**的表（比如被手动移出列表 / 索引没建）⇒ 也要如实显示，
-            # 不能假装"（无码表）"（否则用户看到的绑定状态是假的）
-            if cur and not found:
-                # ⚠ 表名兜底链：去扩展名 → 原文件名 → 原字符串 →「（已绑定的码表）」
-                #   **绝不允许下拉出现空文本**（空文本会被读成"没绑"，与「（无码表）」混淆）
-                # ★ 与索引里的项保持**同一口径**：完整文件名（含扩展名）。
-                #   原来这里去掉了扩展名（"测试151"），而列表里是"测试151.ercue"
-                #   ⇒ 同一张表在"已绑定但索引缺失"时又显示成第三个名字。
-                label = (os.path.basename(cur) or cur or "").strip()
-                cmb.addItem(label or T("（已绑定的码表）"), "__bound__")
+            if cur_path and not found:
+                # 在用的包不在索引里（手工放到别处 / 索引还没扫到）⇒ 也放进下拉，
+                # 保证「下拉显示的就是本层实际在用的 .ercue」这一条永远成立。
+                cmb.addItem(os.path.basename(cur_path) or cur_path, cur_path)
+                cmb.setItemData(cmb.count() - 1, cur_path, Qt.ToolTipRole)
                 sel = cmb.count() - 1
             cmb.addItem(T("导入新码表…"), "__import__")
             cmb.setCurrentIndex(sel if 0 <= sel < cmb.count() else 0)
-            # 最后一层保险：当前项文本为空/全空白 ⇒ 明确写成「（无码表）」，
-            # 绝不让"没绑"和"绑了一张名字空白的表"看起来一样
-            if not cmb.currentText().strip():
-                cmb.setItemText(cmb.currentIndex(), T("（无码表）"))
-            # tooltip：完整表名（下拉只有 92px，长名字会被截断）
-            txt = cmb.itemText(cmb.currentIndex())
-            cmb.setToolTip(Tf("码表：{}（选择换表 /「（无码表）」卸下）", txt)
-                           if sel else T("码表：（无码表）—— 选一张表让本图层由码表接管"))
-            if sel and cur:
-                cmb.setToolTip(Tf("码表：{}（包：{}）", txt, cur))
+            try:
+                cmb.view().setTextElideMode(Qt.ElideMiddle)
+            except Exception:                                    # noqa: BLE001
+                pass
+            # tooltip：完整表名/包路径（下拉宽度有限，长名字会被截断）
+            tip = cmb.itemData(cmb.currentIndex(), Qt.ToolTipRole)
+            cmb.setToolTip(str(tip) if tip else (cmb.currentText() or T("码表")))
         except Exception:                                        # noqa: BLE001
             pass
         finally:
@@ -5100,37 +5231,25 @@ class LayerStackPanel(QWidget):
         if data == "":
             # 卸下：复用与「从这个图层卸下码表」**同一段**逻辑
             cue_ui.unbind_layer(self.main, lay)
-            self._fill_cue_combo(cmb, lay)
-            self.refresh_header(idx)
-            self.sync_layer(idx)          # ★ 卸表 ⇒ 素材行清空（见 `_fill_row` 的分支）
-            self.refresh_playing()
+            # ★ 2026-11-30：卸表会清掉引擎的码表，**所有屏**的卡片/素材行都要跟着变
+            self._cue_broadcast_refresh()
             self._refresh_cue_page()
             return
-        new_path = ""
         if data == "__import__":
             paths, _ = QFileDialog.getOpenFileNames(
                 self, T("导入码表"), "", T("码表包 (*.ercue);;所有文件 (*)"))
             if not paths:
-                self._fill_cue_combo(cmb, lay)     # 取消 ⇒ 把下拉还原成当前绑定
+                self._fill_cue_combo(cmb, lay)     # 取消 ⇒ 把下拉还原成当前选中
                 return
-            new_path = paths[0]
-            data = new_path
+            data = paths[0]
         # 换表 / 导入并绑定：**唯一实现**在 cue_ui.load_and_bind
         _lv = []
         _ok, msg = cue_ui.load_and_bind(self.main, data, lay, parent=self, out_level=_lv)
-        self._fill_cue_combo(cmb, lay)
-        # ★ 刚从「导入新码表…」进来的：**自动选中刚导入的那张**（否则用户还得再点一次）
-        if new_path:
-            want = os.path.abspath(new_path)
-            for k in range(cmb.count()):
-                if os.path.abspath(str(cmb.itemData(k) or "")) == want:
-                    cmb.blockSignals(True)
-                    cmb.setCurrentIndex(k)
-                    cmb.blockSignals(False)
-                    break
-        self.refresh_header(idx)
-        self.sync_layer(idx)              # ★ 换表/导入 ⇒ 素材行要按新包重建
-        self.refresh_playing()
+        # ★ 2026-11-30：换表后刷新**所有屏**的码表层（旧实现只刷发起的那块屏，
+        #   多屏时别的屏会一直显示旧表名/旧缩略图）。
+        #   广播里的 refresh_header 会重填下拉 —— 引擎已装载新表 ⇒ 自动选中它，
+        #   所以「刚导入的那张」不需要再单独 setCurrentIndex。
+        self._cue_broadcast_refresh()
         try:
             self.main.save_layers()
         except Exception:                                        # noqa: BLE001
@@ -5248,7 +5367,7 @@ class LayerStackPanel(QWidget):
         if getattr(lay, "is_cuesheet", False):
             grid.set_cue_mode(True)
             try:
-                paths = list(self.main.engine.cue_media_paths() or [])
+                paths = list(self.main.engine.cue_media_paths(lay) or [])
             except Exception:                                      # noqa: BLE001
                 paths = []
             # ★★★ 2026-11-06（用户：「AVJ 素材缩略图不是已经打包在码表导出包里了吗」）：
@@ -5257,7 +5376,7 @@ class LayerStackPanel(QWidget):
             #   而且零解码（主线程只读一张小 PNG）。
             #   老包没有 `thumbs/` 才退回"已有缓存 → 否则后台补生成"，绝不在这里解码视频。
             try:
-                tmap = self.main.engine.cue_thumb_map() or {}
+                tmap = self.main.engine.cue_thumb_map(lay) or {}
             except Exception:                                      # noqa: BLE001
                 tmap = {}
             items, need = [], []
@@ -5282,6 +5401,14 @@ class LayerStackPanel(QWidget):
                 grid.addItem(it)
             if need:
                 self._ensure_cue_thumbs(need)
+            # 记下这次重建对应的指纹（直接调用 `_fill_row` 的路径也要让 sync_layer 可跳过）
+            try:
+                cache = getattr(self, "_cue_row_sig", None)
+                if cache is None:
+                    cache = self._cue_row_sig = {}
+                cache[idx] = self._cue_row_signature(lay)
+            except Exception:                                      # noqa: BLE001
+                pass
             return
         grid.set_cue_mode(False)
         # ★ 2026-11-11（用户：「多屏下依然非常卡」）：
@@ -5343,6 +5470,18 @@ class LayerStackPanel(QWidget):
                 if self._row_sig.get(idx) == sig:
                     return
                 self._row_sig[idx] = sig
+            else:
+                # ★ 2026-11-30：码表层的重建判据 = 素材路径集合 + 已装表 + 包 mtime/size。
+                #   旧实现每次 refresh 都重建（`grid.clear()` + 重建 item + 图标），
+                #   多屏广播后每个屏都会重建一遍；没变化时跳过省 GUI 时间。
+                #   换表 / 重扫 / 同名包重新导出 ⇒ 指纹变 ⇒ 必然重建。
+                cache = getattr(self, "_cue_row_sig", None)
+                if cache is None:
+                    cache = self._cue_row_sig = {}
+                sig = self._cue_row_signature(lay)
+                if cache.get(idx) == sig:
+                    return
+                cache[idx] = sig
             self._fill_row(idx, lay)
 
     def refresh_header(self, idx=None):
@@ -5415,7 +5554,7 @@ class LayerStackPanel(QWidget):
             #   `lay.cur` / `lay.player` 对它是无意义的（容器层没有单一播放器）。
             if getattr(lay, "is_cuesheet", False):
                 try:
-                    playing = set(self.main.engine.cue_active_media() or ())
+                    playing = set(self.main.engine.cue_active_media(lay) or ())
                 except Exception:                                  # noqa: BLE001
                     playing = set()
             # ⚠ `prev_idx` 只在**过渡进行中**才算"正在使用"：引擎过渡结束后**不会**
@@ -6067,10 +6206,21 @@ class AudioSourceDialog(I18nDialog):
         # ★ 局域网音频（自研轻量协议，2026-10-08 新增）：
         #   A 机跑独立采集发送小 exe，B 机选这一项接收。
         #   「设备」下拉里填的是**端口号**（默认 47811，一般不用改）。
-        self.source.addItem("局域网音频（另一台电脑）")
+        #   2026-11-30：文案加「推送」，与下面新的「网络 WAV 拉流」区分开 ——
+        #     这一项是**对方主动推给你**（对方装发送端、走 UDP 47811）；
+        #     那一项是**你去 HTTP 拉**（碟机 Live Stream / 任意 WAV 地址）。
+        self.source.addItem("局域网推送（另一台电脑发送）")
         self._lan_idx = 4
         self.source.setItemData(self._lan_idx, T(
             '接收局域网音频；发送机需运行 EasyReality 音频发送端，防火墙需放行 UDP。设备栏填写端口（默认 47811）或发送机 IP。'), Qt.ToolTipRole)
+        # ★ 2026-11-30（1.5 Beta1）：网络 WAV 拉流（EngineX Live Stream / 任意 HTTP WAV 流）。
+        #   碟机「设置 → 服务 → 直播推流」开启后，这台机器直接 HTTP 拉 live.wav。
+        self.source.addItem("网络 WAV 拉流（碟机 / HTTP）")
+        self._net_idx = 5
+        self.source.setItemData(self._net_idx, T(
+            '从碟机或其它 HTTP 服务器拉 WAV 音频：如 192.168.1.20:8080（碟机端需在'
+            '「设置 → 服务 → 直播推流」里设为开）。设备栏填地址，只写主机时自动补 /live.wav。'),
+            Qt.ToolTipRole)
         g.addWidget(self.source, 0, 1, 1, 2)
 
         self.lbl_device = QLabel("设备")
@@ -6231,7 +6381,7 @@ class AudioSourceDialog(I18nDialog):
 
     # ---- 配置载入/应用 ----
     # 下拉索引 → 持久化音源类型；mic / linein 只在设备枚举时共用录音端点。
-    SOURCE_KEYS = ("system", "mic", "linein", "asio", "lan")
+    SOURCE_KEYS = ("system", "mic", "linein", "asio", "lan", "netwav")
 
     def _mic_category(self):
         """当前是「麦克风」(1) 还是「线路输入/声卡」(2)？两者共用 mic 通道，列表要分开。"""
@@ -6239,7 +6389,7 @@ class AudioSourceDialog(I18nDialog):
         return "mic" if i == 1 else ("line" if i == 2 else "")
 
     def _src_key(self):
-        return self.SOURCE_KEYS[max(0, min(4, self.source.currentIndex()))]
+        return self.SOURCE_KEYS[max(0, min(5, self.source.currentIndex()))]
 
     def _dev_kind(self):
         """设备枚举类别：线路输入使用 soundcard 的 mic 列表，但配置类型保留 linein。"""
@@ -6328,7 +6478,7 @@ class AudioSourceDialog(I18nDialog):
         legacy = a.get("device_name") or ""
         if not legacy:
             return "", False
-        cfg_idx = {"system": 0, "mic": 1, "linein": 2, "asio": 3, "lan": 4}.get(
+        cfg_idx = {"system": 0, "mic": 1, "linein": 2, "asio": 3, "lan": 4, "netwav": 5}.get(
             a.get("source_type", "system"), 0)
         if self.SOURCE_KEYS[cfg_idx] == kind:
             return legacy, False     # 可能是本类型，但没确认过 → 静默处理
@@ -6409,7 +6559,7 @@ class AudioSourceDialog(I18nDialog):
 
     def _load_from_cfg(self):
         a = self.main.cfg["audio"]
-        idx = {"system": 0, "mic": 1, "linein": 2, "asio": 3, "lan": 4}.get(
+        idx = {"system": 0, "mic": 1, "linein": 2, "asio": 3, "lan": 4, "netwav": 5}.get(
             a.get("source_type", "system"), 0)
         self.source.blockSignals(True)      # 载入配置不触发「类型变化 → 重扫」
         self.source.setCurrentIndex(idx)
@@ -6530,6 +6680,41 @@ class AudioSourceDialog(I18nDialog):
         #   ★★ 2026-10-08 新增「手动输入 IP」（用户要求）：
         #     自动发现依赖广播，在有代理 TUN（Clash 等）/ 跨 VLAN / 交换机隔离的
         #     现场经常收不到 ⇒ 允许直接填 A 机 IP（`1.2.3.4` 或 `1.2.3.4:47811`）。
+        if self._src_key() == "netwav":
+            # 网络 WAV 拉流：没有设备可枚举，这一栏填 **URL / IP:端口**。
+            if not self.device.isEditable():
+                self.device.setEditable(True)
+            try:
+                self.lbl_device.setText(T("地址 URL"))
+            except Exception:                                  # noqa: BLE001
+                pass
+            self.device.blockSignals(True)
+            self.device.clear()
+            self.device.addItems(["192.168.1.20:8080",
+                                  "http://192.168.1.20:8080/live.wav"])
+            a = self.main.cfg["audio"]
+            want = (a.get("device_by_source") or {}).get("netwav") or a.get("device_name") or ""
+            _w = (want or "").strip().lower()
+            # 只回填像地址的内容（防止其它音源的设备名残留到这一栏）
+            _is_net = (_w.startswith(("http://", "https://"))
+                       or (_w.replace(".", "").replace(":", "").isdigit() and _w)
+                       or ("." in _w and " " not in _w and "/" not in _w))
+            if _is_net:
+                self.device.setCurrentText(want.strip())
+            else:
+                self.device.setCurrentIndex(0)
+            self.device.blockSignals(False)
+            try:
+                if not int(a.get("sample_rate", 0) or 0):
+                    self.rate.setCurrentIndex(0)     # 跟随流里的采样率
+            except Exception:                                  # noqa: BLE001
+                pass
+            self.lbl_hint.setText(T(
+                "网络 WAV 拉流：碟机「设置 → 服务 → 直播推流」设为开，"
+                "这里填碟机的 IP:端口（如 192.168.1.20:8080）。\n"
+                "· 只写主机时自动补 /live.wav（EngineX 默认路径）\n"
+                "· 也可填 http://…/live.wav?buffer=120 调整缓冲区（默认 120ms）"))
+            return
         if self._src_key() == "lan":
             if not self.device.isEditable():
                 self.device.setEditable(True)
@@ -6668,7 +6853,7 @@ class AudioSourceDialog(I18nDialog):
         self._fill_devices()
         # ★ 局域网音频没有"设备"可扫（下拉里是端口号）⇒ 不触发设备扫描，
         #   省一次无意义的枚举（而且要枚举的是别人电脑上的设备，本就扫不到）。
-        if self._src_key() != "lan":
+        if self._src_key() not in ("lan", "netwav"):
             self.scan_devices()
 
     def _on_device_changed(self, _i=0):
@@ -6679,7 +6864,7 @@ class AudioSourceDialog(I18nDialog):
         self.scan_devices()
 
     def apply(self):
-        t = self.SOURCE_KEYS[max(0, min(4, self.source.currentIndex()))]
+        t = self.SOURCE_KEYS[max(0, min(5, self.source.currentIndex()))]
         dev = (self.device.currentText() or "").strip()
         # 占位文本（扫描中／未找到设备）不能当设备名保存
         if dev.startswith(("（", "(")) or dev in ("正在扫描…", T("正在扫描…"), "Scanning…"):
@@ -6794,7 +6979,20 @@ class AudioSourceDialog(I18nDialog):
         except Exception:                                        # noqa: BLE001
             pass
         # ★ 局域网音频状态行：对端 IP + 缓冲深度 + 抖动 + 丢包
-        if self._src_key() == "lan":
+        if self._src_key() == "netwav":
+            self.lbl_lan.show()
+            _ninfo = snap.get("net_info") or ""
+            _nfail = snap.get("net_failed") or ""
+            if _nfail:
+                self.lbl_lan.setText("⚠ " + _nfail)
+                self.lbl_lan.setStyleSheet("color:#e0a030;font-size:11px;")
+            elif _ninfo:
+                self.lbl_lan.setText(_ninfo)
+                self.lbl_lan.setStyleSheet("color:#4fc3f7;font-size:11px;")
+            else:
+                self.lbl_lan.setText(T("网络音频：等待连接…（点「应用」后开始拉流，最多等 8 秒）"))
+                self.lbl_lan.setStyleSheet("color:#888;font-size:11px;")
+        elif self._src_key() == "lan":
             self.lbl_lan.show()
             info = snap.get("lan_info") or ""
             fail = snap.get("lan_failed") or ""
@@ -6910,7 +7108,7 @@ class PreviewSettingsDialog(I18nDialog):
 
         grid.addWidget(QLabel("预览分辨率"), 1, 0)
         self.res = QComboBox()
-        self.res.addItems(["原始（最清晰）", "1/2（省性能）", "1/4（最省性能）"])
+        self.res.addItems([T("原始"), T("1/2"), T("1/4")])
         try:
             self.res.setCurrentIndex([1.0, 0.5, 0.25].index(float(p.get("res", 1.0))))
         except ValueError:
@@ -6919,7 +7117,7 @@ class PreviewSettingsDialog(I18nDialog):
 
         grid.addWidget(QLabel("预览刷新率"), 2, 0)
         self.fps = QComboBox()
-        self.fps.addItems(["30 fps（推荐）", "15 fps（最省）"])
+        self.fps.addItems([T("30 fps"), T("15 fps")])
         try:
             self.fps.setCurrentIndex([30, 15].index(int(p.get("fps", 30))))
         except ValueError:
