@@ -344,7 +344,24 @@ ZH2EN = {
     "系统声音": "System Sound",
     "麦克风": "Microphone",
     "线路输入/声卡": "Line-In / Sound Card",
-    "局域网音频（另一台电脑）": "LAN Audio (another PC)",
+    "局域网推送（另一台电脑发送）": "LAN Push (sent from another PC)",
+    "网络 WAV 拉流（碟机 / HTTP）": "Network WAV Pull (player / HTTP)",
+    "地址 URL": "Address (URL)",
+    "网络音频：等待连接…（点「应用」后开始拉流，最多等 8 秒）":
+        "Network audio: waiting to connect… (click Apply to start pulling, up to 8s)",
+    "从碟机或其它 HTTP 服务器拉 WAV 音频：如 192.168.1.20:8080（碟机端需在"
+    "「设置 → 服务 → 直播推流」里设为开）。设备栏填地址，只写主机时自动补 /live.wav。":
+        "Pull WAV audio from the player or any HTTP server, e.g. 192.168.1.20:8080 "
+        "(on the player: Settings → Services → Live Stream = On). Enter the address; "
+        "/live.wav is appended automatically when only the host is given.",
+    "网络 WAV 拉流：碟机「设置 → 服务 → 直播推流」设为开，"
+    "这里填碟机的 IP:端口（如 192.168.1.20:8080）。\n"
+    "· 只写主机时自动补 /live.wav（EngineX 默认路径）\n"
+    "· 也可填 http://…/live.wav?buffer=120 调整缓冲区（默认 120ms）":
+        "Network WAV pull: turn on Settings → Services → Live Stream on the player, then "
+        "enter its IP:port here (e.g. 192.168.1.20:8080).\n"
+        "· /live.wav is appended when only the host is given (EngineX default path)\n"
+        "· You may also use http://…/live.wav?buffer=120 to adjust the buffer (default 120ms)",
     "接收另一台电脑通过局域网发来的音频（需在 A 机运行"
     "「EasyReality 音频发送端」）。零第三方依赖，两机需在同一局域网，"
     "防火墙放行 UDP。下方「设备」填端口，默认 47811。":
@@ -676,20 +693,20 @@ ZH2EN = {
         "The main window stops rendering the preview; the output window, Spout and NDI are unaffected",
     "预览已关闭\n（可在顶部勾选「预览」或前往「画面设置」重新开启）":
         "Preview is off\n(re-enable Preview at the top or in \"Display settings\")",
-    "原始（最清晰）": "Full (sharpest)",
-    "1/2（省性能）": "1/2 (lighter)",
-    "1/4（最省性能）": "1/4 (lightest)",
+    "原始": "Original",
+    "1/2": "1/2",
+    "1/4": "1/4",
     "缩放模式": "Scale Mode",
     "等比（完整显示）": "Fit (whole frame)",
     "铺满（裁切填满）": "Fill (crop to fill)",
     "拉伸（变形填满）": "Stretch (fill, distorted)",
     "预览刷新率": "Preview FPS",
-    "60 fps（最流畅）": "60 fps (smoothest)",
-    "30 fps（省性能）": "30 fps (lighter)",
-    "15 fps（最省）": "15 fps (lightest)",
-    "预览分辨率/刷新率越低越省 CPU（预览是独立的实时渲染，不受输出影响）。\n":
-        "Lower preview resolution / FPS reduces CPU load "
-        "(the preview renders in real time, independent of the output).\n",
+    "60 fps": "60 fps",
+    "30 fps": "30 fps",
+    "15 fps": "15 fps",
+    "预览分辨率/刷新率只影响主界面预览窗口，不改变输出画面。\n":
+        "Preview resolution / FPS only affect the main-window preview; "
+        "the output picture is unchanged.\n",
 
     # ==================== 顶部工具条 / 其它 ====================
     "切换亮色/暗色主题": "Toggle light / dark theme",
@@ -1058,10 +1075,9 @@ ZH2EN = {
     "100% = 完整显示（保持比例）；位置为相对画面中心的百分比。\n只作用于当前素材，其它素材不受影响。":
         "100% = fit (keeps aspect ratio); position is a percentage relative to frame center.\n"
         "Applies to this clip only — other clips are unaffected.",
-    "预览分辨率/刷新率越低越省 CPU（预览是独立的实时渲染，不受输出影响）。\n预览显示设置只影响主界面预览窗口，不改变输出画面。":
-        "Lower preview resolution / FPS reduces CPU load "
-        "(the preview renders in real time, independent of the output).\n"
-        "These settings affect the main-window preview only — the output frame is unchanged.",
+    "预览分辨率/刷新率只影响主界面预览窗口，不改变输出画面。":
+        "Preview resolution / FPS affect the main-window preview only — "
+        "the output frame is unchanged.",
     # ==================== 导入（后台批量） ====================
     "正在导入中，请稍候…": "Import in progress, please wait…",
     "正在扫描素材…": "Scanning clips…",
@@ -1649,6 +1665,7 @@ ZH2EN.update({
     "码表：{}（选择换表 /「（无码表）」卸下）":
         "Cue sheet: {} (pick another to change, or “(no cue sheet)” to unload)",
     "码表：{}（包：{}）": "Cue sheet: {} (package: {})",
+    "重载码表失败：{}": "Failed to reload the cue sheet: {}",
     # ==================== 码表详情：素材缩略图带（2026-10 新增）====================
     "素材缩略图": "Clip thumbnails",
     "素材缩略图（这张表没有用到素材）": "Clip thumbnails (this sheet uses no clips)",

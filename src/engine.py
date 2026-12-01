@@ -193,11 +193,34 @@ def content_speed(snap, sync_on=True):
     if not sync_on:
         return 1.0
 
+    # ★ 2026-11-30（用户现场 142 BPM 被算成 284 ⇒ 素材 2.22×）：
+    #   指纹已经对齐（recognized_song_id >= 0）说明这首歌就在曲库里，库内 BPM 是
+    #   整曲多窗投票 + 谐波校正算出来的**预扫描结果**，比现场 30 秒窗口的离线锚点
+    #   和实时自相关都可信（后两者会把 142 锁成 284）。因此识别到曲目时**直接**用
+    #   库内 BPM：倍速 = lib_bpm × 实测变速倍率 ÷ 128。
+    #   未识别曲目（sid < 0）保持原逻辑：① 离线锚点（含下面的谐波校正）→ ③ 实时值。
+    try:
+        _sid = int(snap.get("recognized_song_id", -1) or -1)
+    except (TypeError, ValueError):
+        _sid = -1
+    if _sid >= 0 and lib > 0.0:
+        return max(0.3, min(2.5, lib * rate / 128.0))
+
     # Confirmed recent kicks follow a moving tempo; long windows lag DJ faders.
     if d.get("bpm_following") is True and 60.0 <= live <= 300.0:
         return max(0.3, min(2.5, live / 128.0))
 
     # ① 离线锚点（最可信）
+    #   ★ 2026-11-30 修复（现场 18:20 util 2.22×："最后一段素材明显加速"）：
+    #     锚点是离线自相关，同样会锁到 2× 拍（142 → 284）。库内 BPM 存在时先做
+    #     0.5×/1×/2× 谐波校正：只要某一档与库内值相差 ≤ LIB_HARM_TOL，就以库内值为准
+    #     （口径与下面的 ② 分支一致：库内值是原曲 BPM，要乘实测倍率 rate）。
+    #     没有库内值（未识别 / 库里没 BPM）时行为与改前逐值一致。
+    if anchor > 0.0 and lib > 0.0:
+        _cands = (anchor * 0.5, anchor, anchor * 2.0)
+        _best = min(_cands, key=lambda x: abs(x - lib))
+        if abs(_best - lib) / lib <= LIB_HARM_TOL:
+            return max(0.3, min(2.5, lib * rate / 128.0))
     if anchor > 0.0:
         if live <= 0.0:
             return max(0.3, min(2.5, anchor / 128.0))
@@ -482,6 +505,35 @@ PREVIEW_THUMB_MAX = 960
 PREVIEW_GUI_MAX = 1920
 
 
+def thumb_target_size(res, src_w, src_h):
+    """按 `ui.preview.res` × 源屏分辨率推导缩略图尺寸（偶数、保宽高比）。
+
+    ★ 2026-11-30（用户：多屏预览卡糊）：输出页卡片实际宽 700~900px，而渲染
+      子进程以前写死读回 320×180 ⇒ 卡片把 320 放大 2~3 倍，看起来就是"糊"。
+      1.0 → 长边 960（1280×720 屏 ⇒ 960×540），0.5 → 640×360，0.25 → 320×180；
+      上限 `PREVIEW_THUMB_MAX`、下限 64，尺寸取偶数（共享内存/QImage 行对齐）。
+    写成模块级函数：工具和测试夹具会直接用 SimpleNamespace 当引擎宿主调用相关
+    方法，方法形式在这些夹具上不可用。
+    """
+    try:
+        w = int(src_w)
+        h = int(src_h)
+    except (TypeError, ValueError):
+        w, h = 1280, 720
+    if w <= 0 or h <= 0:
+        w, h = 1280, 720
+    try:
+        r = float(res)
+    except (TypeError, ValueError):
+        r = 1.0
+    r = max(0.1, min(1.0, r))
+    side = max(64, min(PREVIEW_THUMB_MAX, int(round(w * r))))
+    tw = max(2, side - (side % 2))
+    th = max(2, int(round(h * (side / float(w)))))
+    th -= th % 2
+    return tw, th
+
+
 def _preview_thumb(frame, max_side=None):
     """预览用缩略图：**只缩不裁**，最长边不超过 `max_side`（默认 PREVIEW_THUMB_MAX）。
 
@@ -503,6 +555,41 @@ def _preview_thumb(frame, max_side=None):
                             Qt.KeepAspectRatio, Qt.FastTransformation)
     except Exception:                                              # noqa: BLE001
         return frame
+
+
+def split_crop_rect(uv, width, height):
+    """把切分屏 UV（`u0, v0, u1, v1`）换算成源帧上的像素矩形 `(x, y, w, h)`。
+
+    ★ 2026-11-30（用户：切分屏 Spout 收不到 / 预览黑）：切分屏没有自己的合成
+      帧，它的画面永远是「源屏成品帧按 UV 裁一块」。UV 是唯一权威（`width/height`
+      只是派生值，老配置可能写脏），所以路由发送和预览缩略图都走这一个函数；
+      源帧尺寸由调用方传入，缩略图/整帧都能用同一套比例。
+    UV 非法（None/长度不足/非数字）时回退整幅，绝不抛异常。
+    """
+    try:
+        W = int(width or 0)
+        H = int(height or 0)
+    except (TypeError, ValueError):
+        return (0, 0, 0, 0)
+    if W <= 0 or H <= 0:
+        return (0, 0, 0, 0)
+    try:
+        _uv = list(uv or ())
+        if len(_uv) < 4:
+            raise ValueError("uv too short")
+        u0, v0, u1, v1 = (float(_uv[0]), float(_uv[1]),
+                          float(_uv[2]), float(_uv[3]))
+    except (TypeError, ValueError):
+        u0, v0, u1, v1 = 0.0, 0.0, 1.0, 1.0
+    u0 = min(max(u0, 0.0), 1.0)
+    v0 = min(max(v0, 0.0), 1.0)
+    u1 = min(max(u1, 0.0), 1.0)
+    v1 = min(max(v1, 0.0), 1.0)
+    x = max(0, min(W - 1, int(round(W * u0))))
+    y = max(0, min(H - 1, int(round(H * v0))))
+    w = max(1, min(W - x, int(round(W * (u1 - u0)))))
+    h = max(1, min(H - y, int(round(H * (v1 - v0)))))
+    return (x, y, w, h)
 
 
 def _locked(fn):
@@ -702,6 +789,53 @@ def _publish_grid_hint(obj, orig_sec, w_frames=None):
             pass
 
 
+
+class CueLayerState:
+    '''一个码表图层的运行期码表状态（**每层一份**，挂 `layer._cue_state`）。
+
+    为什么需要它：引擎同一时刻可以有多块屏各带一个码表图层，各自绑定不同的
+    `.ercue`、各自推进片段序列（用户 2026-11-30：「我这两个码表分别给两个楼层，
+    这两个楼层都要能用」）。旧实现把这些状态放在引擎单例上
+    （`self._cue_sheet/_cue_rt/_cue_media/...`），`_cuesheet_tick()` 把同一份
+    `states` 赋给所有码表图层 ⇒ 后装的那张表会把前面屏幕的顶掉。
+
+    位置源（`_cue_pos_beats`）仍然只有一份：同一场演出、同一首歌、同一个拍位；
+    拍长换算用**各自** `rt.beat_len`（每张表的 bpm 可以不同）。
+
+    `self._cue_sheet/_cue_rt/_cue_track/...` 保留为**第一个已装载图层的聚合镜像**，
+    只给状态栏/HUD/诊断这类"看整体"的地方读；渲染/切段/缩略图一律按 layer 取值。
+    '''
+
+    __slots__ = ("sheet", "path", "stat", "track", "rt", "media", "media_snap",
+                 "thumb_snap", "active_snap", "alpha", "bound_cache", "bad_song_n",
+                 "bad_song_t", "sid", "jumped", "tick_fail", "policy",
+                 "tick_pos", "tick_why")
+
+    def __init__(self, policy=None):
+        self.sheet = None          # 本层装载的码表（cuesheet.CueSheet）
+        self.path = ""             # 本层装载的 .ercue 绝对路径
+        self.stat = None           # 装载时的 (mtime_ns, size)；包变了的判据
+        self.track = None          # 本层认到的曲目（TrackEntry）
+        self.rt = None             # cuesheet_runtime.CueRuntime（认到曲目才有）
+        self.media = {}            # clip_id → 解压后素材路径
+        self.media_snap = ()       # 素材路径元组（包内顺序去重）
+        self.thumb_snap = {}       # {素材路径(normcase): 包内缩略图 png}
+        self.active_snap = frozenset()   # 此刻在用的素材路径（每帧整体赋值）
+        self.alpha = {}            # {素材路径: 包内 has_alpha}
+        self.bound_cache = None    # 本层曲目 id 反查缓存
+        self.bad_song_n = 0
+        self.bad_song_t = 0.0
+        self.sid = -1
+        self.jumped = False
+        self.tick_fail = 0
+        self.policy = policy       # 本层独立的 seek 策略（两层互不干扰）
+        # ★ 2026-12-01：本帧该层喂给 `rt.update()` 的拍位 / 没接管的按层原因。
+        #   只给 `_cue_diag` 的 `layers=` 段读（现场排查"为什么这层静默"），
+        #   不参与任何业务判断；每帧整体覆盖（无锁，frozenset/float 在 GIL 下原子）。
+        self.tick_pos = None
+        self.tick_why = ""
+
+
 class Layer:
     _uid = 0
 
@@ -759,7 +893,10 @@ class Layer:
         # ---- 码表（cue）图层：容器层标记与运行时状态（S3 数据面，渲染在 S4/S5）----
         #   `is_cuesheet=True` 的图层是**容器**：自身没有单一 player，画面由内部子层按码表渲染。
         self.is_cuesheet = False
-        self.cuesheet_id = ""      # 绑定的码表标识（Step5 由 UI 填；这里只存不解释）
+        self.cuesheet_id = ""      # 绑定的码表标识（文件名；Step5 由 UI 填；这里只存不解释）
+        # 绑定包的完整路径。per-layer 绑定（2026-12-01）后它是**每层各自的**码表来源：
+        # 老工程只有 cuesheet_id（文件名）⇒ 启动/切换时按码表索引解析并回填这里。
+        self.cuesheet_path = ""
         self.cs_states = []        # [LayerPlayState]，由 S4 的 _cuesheet_tick 每帧填
         self.cs_active = False     # 本帧是否接管（False ⇒ 退回普通图层行为）
         self._cue_players = {}     # 码表**专用**解码器缓存（与 self.cache 隔离，见 _cue_get_player）
@@ -913,6 +1050,7 @@ class Layer:
                 # 码表绑定关系要持久化（否则重启后"这个图层挂哪张码表"就丢了）
                 "is_cuesheet": bool(getattr(self, "is_cuesheet", False)),
                 "cuesheet_id": str(getattr(self, "cuesheet_id", "") or ""),
+                "cuesheet_path": str(getattr(self, "cuesheet_path", "") or ""),
                 "auto_clips": [c.path for c in self.auto_clips],
                 "clips": [c.path for c in self.clips],
                 "clip_xforms": [dict(x) for x in self.clip_xforms]}
@@ -990,6 +1128,26 @@ CUE_RATE_DEADBAND = 0.002
 # 演出提前量（秒）：补偿指纹识别的固有滞后（用户 2026-10-18 指定 0.5s）
 CUE_LEAD_SEC = 0.50
 
+# ==========================================================================
+# 码表「首次定位」可信闸门（见 `_cue_pos_trusted`）
+# ==========================================================================
+# 现场 2026-12-01 10:48:47 / 10:50:55：歌才放到第 2~8 秒，副屏「测试11」层就把《揽月》
+# 的 BGA（at_beats=446.9 ⇒ 191.5s）画出来了。取证：指纹在歌开头给出**离群 offset**
+# （实测 191.84 / 191.89 / 430.03 秒，同窗 chroma 复核分只有 0.16~0.22），
+# `CuePositionTracker` 的**首次锁定**直接采用该值 ⇒ pb≈447~475 拍恰好落进 BGA 窗
+# （446.86~778.07 拍）⇒ 提前出画约 6 秒（直到 CUE_SEEK_DEBOUNCE 纠正）。
+# 已锁定曲目上的离群样本由 tracker 自己的远跳判据消化，**只有"建立位置"这一刻致命**。
+#
+# 判据与 `_grid_observe()` 的首次锁定（GRID_CONSIST_*，见 :2129 起）同源：
+#   最近几个识别窗里存在一对窗口，其 offset 增量与挂钟增量之差落在容差内
+#   （= 原曲时间轴在按真实速率推进）⇒ 位置可信。
+# 容差 = 1.2 + 0.35*dt 秒：覆盖识别窗 ±0.5s 的量化误差、低票段 ~1s 抖动，
+# 同时把"真值 5s 却报 191s"这种量级（差 186s）严格挡在外面。
+CUE_LOCK_CONSIST_TOL = 1.2      # 容差基数（秒）
+CUE_LOCK_CONSIST_SLOPE = 0.35   # 容差随窗间隔增长（秒/秒）
+CUE_LOCK_MAX_DT = 6.0           # 两窗最大间隔（秒）；超过视为识别断档/seek ⇒ 不配对
+CUE_LOCK_HIST = 4               # 保留的识别窗数（含本窗）
+
 
 
 class _CueSubLayer:
@@ -1033,6 +1191,91 @@ class _CueSubLayer:
         # ★ 必须是**真实 MediaItem**：`make_player()` 读 `item.kind` / `item._thumb_path()`，
         #   自造替身会让工厂抛异常（被吞掉 ⇒ 表现为"码表图层一片黑"，很难查）。
         self.clips = [item] if item is not None else []
+
+def active_output_lids(cfg):
+    """单屏模式下「当前输出用得到的图层 id」集合；多屏 / 无法判定时返回 None（=不过滤）。
+
+    2026-11-30（用户：多屏配置里的图层在单屏模式下不应该被解码 / 报警）：
+    图层自身没有屏幕字段，屏幕→图层是输出配置里每个 screen 的 `layers`。
+    B1 规则：只认第一块参与输出的屏；它引用不到的自动层不解码、不报警。
+    """
+    try:
+        data = getattr(cfg, "data", cfg)
+        out = (data or {}).get("output") or {}
+        if out.get("multi_enabled"):
+            return None
+        cfgs = out.get("configs") or []
+        if not cfgs:
+            return None
+        aid = str(out.get("active_config") or "")
+        act = None
+        for c in cfgs:
+            if str(c.get("id") or "") == aid:
+                act = c
+                break
+        if act is None:
+            act = cfgs[0]
+        screens = [sc for sc in (act.get("screens") or []) if sc.get("include", True)]
+        if not screens:
+            return None
+        lids = {str(x) for x in (screens[0].get("layers") or []) if x}
+        return lids or None
+    except Exception:
+        return None
+
+
+def _layer_bound_any_screen(data, lid):
+    """该图层是否被**任何**一块屏的 `layers` 引用（含未参与输出的屏）。"""
+    try:
+        lid = str(lid or "")
+        if not lid:
+            return False
+        for c in ((data.get("output") or {}).get("configs") or []):
+            for sc in (c.get("screens") or []):
+                if sc.get("include", True) is False:
+                    continue
+                if lid in {str(x) for x in (sc.get("layers") or []) if x}:
+                    return True
+        return False
+    except Exception:
+        return False
+
+
+def _inactive_layer(eng, lay):
+    """图层是否属于「当前输出用不到」的自动层（2026-11-30 B1）。"""
+    try:
+        data = getattr(eng.cfg, "data", eng.cfg) or {}
+        lids = active_output_lids(eng.cfg)
+        lid = str(getattr(lay, "lid", "") or "")
+        if not lid:
+            # ★ 引擎内部 Layer 对象可能没有 lid：用名字去配置里反查 lid。
+            name = str(getattr(lay, "name", "") or "")
+            for d in (data.get("layers") or []):
+                if str(d.get("name") or "") == name:
+                    lid = str(d.get("lid") or "")
+                    break
+        if not lid:
+            return False
+        # ★ 2026-11-30：没有输出配置（老配置 / 测试夹具）⇒ 无从判断，一律不过滤。
+        #   否则 `_inactive_layer` 会把所有自动层判成"用不到"，`_get_player` 全返回 None。
+        if not (data.get("output") or {}).get("configs"):
+            return False
+        if not lids:
+            # 多屏 / 无法判定（不过滤屏幕差异）：仍然跳过「任何屏都没绑」的图层
+            # （2026-11-30 用户：不显示的图层不要白解码）。
+            if _layer_bound_any_screen(data, lid):
+                return False
+            return not (getattr(lay, "is_kv", False) or getattr(lay, "is_cuesheet", False))
+        if lid in lids:
+            return False
+        if getattr(lay, "is_kv", False) or getattr(lay, "is_cuesheet", False):
+            # ★ 2026-11-30（用户）：关键层兜底只在「完全没被任何屏绑定」时成立。
+            #   副屏专属的 Kv / 码表层，切到单屏后不再参与输出 ⇒ 不该白解码。
+            if not _layer_bound_any_screen(data, lid):
+                return False
+        return True
+    except Exception:
+        return False
 
 
 class AutoVJEngine(QObject):
@@ -1083,6 +1326,10 @@ class AutoVJEngine(QObject):
         # ---- 码表（cue）引擎级状态（S3 数据面；S4 起由 _cuesheet_tick 消费）----
         self._cue_sheet = None      # 当前码表（cuesheet.CueSheet）
         self._cue_sheet_path = ""   # ★ 2026-11-02：当前码表的**文件路径**（界面按 basename 显示）
+        # ★ 2026-11-30：装载时的包指纹 `(mtime_ns, size)`。码表管理「刷新」重扫后
+        #   用它判断**引擎正在用的这张包是否已被重新导出** —— 变了就得重载，
+        #   否则缩略图/编排还是旧的（用户：「缩略图和我正在用的码表对不上」）。
+        self._cue_sheet_stat = None
         self._cue_track = None      # 认到的曲目（TrackEntry）；None ⇒ 不接管
         self._cue_bound_cache = None    # (track, 主 song_id, frozenset(可接受 id)) 反查缓存
         self._cue_bad_song_n = 0        # 「认到另一首歌」累计次数（限流日志用）
@@ -1126,8 +1373,15 @@ class AutoVJEngine(QObject):
         self._cue_fw_rate = 1.0      # 当时的播放速率（外推用）
         self._cue_pos_next_t = 0.0     # 下次轮询时刻（0.2s 一次，**不进 compose**）
         self._cue_pos_song = -1        # 当前自动跟拍的歌（song_id）
+        # ★ 2026-12-01：首次定位可信闸门的窗口历史 [(sid, off, recognized_t), ...]。
+        #   只在"换歌/首次锁"阶段用到（见 `_cue_pos_trusted`）；锁定后不再参与。
+        self._cue_lock_hist = []
         self._cue_fw_on = False        # 本帧是否在自由运行（取证用）
         self._cue_tick_why = ""        # 本帧没接管的原因（取证用）
+        # ★ 2026-12-01：产出当前 `_cue_pos_beats` 时用的**全局拍长**（秒/拍）。
+        #   tick 按层换算需要它：`pos_beats × _cue_pos_bl / rt.beat_len` = 本层拍位。
+        #   0 = 未知 ⇒ 按 1:1 处理（老路径/手动喂位置，与旧行为一致）。
+        self._cue_pos_bl = 0.0
         # ★ 帧级暗场计时（用户："码表偶尔消失零点几秒"）—— 2s 一行的日志量不出来，靠这个
         self._cue_dark_t0 = None       # 本轮"本该出画却没出"的起始时刻
         self._cue_dark_max = 0.0       # 历史最长连续暗场（秒）
@@ -1137,6 +1391,9 @@ class AutoVJEngine(QObject):
         _cue_cfg = (self.cfg.get("cue") if isinstance(self.cfg, dict) else None) or {}
         # ★ 所有「该不该 seek / 阈值 / 落地 / 计速」的判断都在这个对象里（见 cue_seek_policy）
         self._cue_policy = CueSeekPolicy(cfg=_cue_cfg)
+        # ★ 2026-12-01：每图层的码表状态（见 `CueLayerState`）。
+        #   `_cue_orphan_state` 只服务「没给图层」的老式装载调用（兼容用）。
+        self._cue_orphan_state = None
         self._cue_tick_fail = 0     # _cuesheet_tick 连续失败次数（异常安全用）
         self._cue_err_at = 0.0      # 上次写码表错误日志的时刻（限流用）
         self.running = False
@@ -1204,6 +1461,12 @@ class AutoVJEngine(QObject):
         self._preview_res = 1.0
         # GUI 发布帧率（预览面板 30/15fps；输出窗口/Spout/NDI 不限）
         self._gui_fps = 30.0
+        # ★ 2026-11-30（用户：多屏预览卡糊 + 卡）：缩略图尺寸跟 `ui.preview.res`
+        #   走（渲染子进程按目标尺寸读回，卡片不再把 320 宽放大 2~3 倍）；
+        #   缩略图生成再按 `ui.preview.fps` 用单调时钟独立限流，不跟 Spout 发送挤。
+        self._thumb_next_at = 0.0      # 下次允许生成缩略图的单调时刻
+        self._thumb_gate = False       # 本 tick 是否请求/生成了缩略图
+        self._thumb_fps = 30.0         # 缩略图帧率（ui.preview.fps，set_thumb_fps）
         # ★ 2026-11-12：单屏预览分辨率。以前固定 1600，且 `preview.res` 只影响
         #   多屏缩略图、不影响单屏 ⇒ 用户觉得“预览分辨率设置失效”。
         #   现在：无输出窗口时 maxw = **输出画布分辨率** × preview.res；
@@ -1311,7 +1574,11 @@ class AutoVJEngine(QObject):
         self._sec_tier = None            # 段落目标档位
         self._sec_path = ""              # 段落表属于哪首歌（换歌要复位）
         self._sec_seen_path = None       # 上一次见过 path（判断"是否换歌"）
-        self._sec_cache = None           # (key, raw_sections, 已 normalize) 缓存
+        self._sec_cache = None           # (key, raw_sections, 已 normalize, 该曲拍长) 缓存
+        # ★ 2026-12-01（HUD 倒计时）：段落 `t0` 是**原曲秒**，秒→拍必须用该曲自己的拍长
+        #   （`music_meta[path]["grid"]["beat_len"]`），不能用实时 `snap["bpm"]`（见
+        #   `_next_switch_due` / `_section_next_due`）。这里缓存，供网格未锁定/掉票时兜底。
+        self._sec_grid_bl = 0.0
         self._sec_info = {}              # 取证：状态/段索引/目标值
         # 掉锁后「冻结段位」的计时（见 `_section_tick`）：掉锁 ≠ 音乐变了，
         # 立刻退回实测能量会让能量档跳变 ⇒ 素材池重 roll + 强切（用户 2026-10-30 实测）。
@@ -1383,6 +1650,7 @@ class AutoVJEngine(QObject):
         self._render_log_t = 0.0
         self._render_last_preview_t = 0.0
         self._render_route_frames = {}
+        self._render_job_sids = set()      # 上一次提交给渲染子进程的屏（它负责直发 Spout）
         self._gpu_frame_consumers = True   # skip GUI copy when no preview/output
         # ★ 静音待机（见 `_tick_locked`）：运行但长时间无音频时暂停解码/降帧
         self._silent_standby = False
@@ -1711,6 +1979,9 @@ class AutoVJEngine(QObject):
             # ★ 码表绑定关系必须持久化回来（否则重启后徽标/接管关系丢了，用户以为"码表没生效"）
             lay.is_cuesheet = bool(ld.get("is_cuesheet", False))
             lay.cuesheet_id = str(ld.get("cuesheet_id", "") or "")
+            # 老工程没有 cuesheet_path：留空，由 `ui_main._restore_cue_sheets` 的
+            # `cue_layer_sync.migrate_binding` 按索引解析后回填（不报错、不丢配置）。
+            lay.cuesheet_path = str(ld.get("cuesheet_path", "") or "")
             lay.auto_clips = []
             for p in ld.get("auto_clips", []):
                 m = self.library.get(p)
@@ -2389,6 +2660,26 @@ class AutoVJEngine(QObject):
             self.auto_layers_changed.emit(changed)
 
     # ---------------- 能量段落（曲库预设）----------------
+    @staticmethod
+    def _grid_beat_len_of(grid):
+        """`music_meta[path]["grid"]` → 该曲拍长（秒/拍）；取不到返回 0.0。
+
+        用途：段落表的 `t0` 是**原曲秒**，把"还有多少秒到段落边界"换成"还有多少拍"
+        必须用这首曲自己的拍长（`_section_next_due`）。优先 `beat_len`，退化到 `60/bpm`
+        ——两者在曲库扫描结果里严格互为倒数（实测 24 首全部吻合），只是老记录可能只存 bpm。
+        """
+        try:
+            bl = float((grid or {}).get("beat_len") or 0.0)
+        except (TypeError, ValueError):
+            bl = 0.0
+        if 1e-3 <= bl <= 1.5:
+            return bl
+        try:
+            bpm = float((grid or {}).get("bpm") or 0.0)
+        except (TypeError, ValueError):
+            bpm = 0.0
+        return (60.0 / bpm) if 30.0 <= bpm <= 400.0 else 0.0
+
     def _sections_for_sid(self, sid):
         """`song_id` → 该歌的段落表（已 normalize，带缓存）。取不到返回 `[]`。
 
@@ -2429,14 +2720,17 @@ class AutoVJEngine(QObject):
         # ★ 缓存按 **raw 列表的引用** 失效：详情页保存时替换成新 list ⇒ 这里 `is` 判否
         #   ⇒ 自动重算。这样不需要"保存后记得通知引擎"，少一个易漏的跨模块调用。
         key = path or ("imp", int(sid))
+        _bl = self._grid_beat_len_of(grid)
         cached = getattr(self, "_sec_cache", None)
         if cached is not None and cached[0] == key and cached[1] is raw:
+            self._sec_grid_bl = float(cached[3] or 0.0)
             return cached[2]
         # ★ 传 grid ⇒ `normalize` 会把每个 t0 吸附到最近的八拍头
         #   （与 waveform_mark.grid_times 同一组 anchor/beat_len）。
         # ??????????????? snap??? 4 ??????? 8 ??Remix 107.504?
         secs = sections.normalize(raw, dur, None) if raw else []
-        self._sec_cache = (key, raw, secs)
+        self._sec_cache = (key, raw, secs, _bl)
+        self._sec_grid_bl = _bl
         self._sec_path = path
         return secs
 
@@ -3946,6 +4240,12 @@ class AutoVJEngine(QObject):
         #   发送端本身**不拆**（接收端仍能发现这个源），只是不喂帧。
         if not self.running:
             return
+        # ★ 2026-11-30（用户：多屏模式不需要全局总开关，每块屏自己的 spout/ndi 才是开关）：
+        #   计划存在时（多屏/单路整合画布）输出由 `_send_multi_routes()` 按每屏
+        #   `spout`/`ndi` 逐路发送；这里的全局字段只服务**没有计划**的旧单路输出，
+        #   不能拿它挡住多屏。否则用户关掉全局开关，多屏 Spout 会整体哑火。
+        if getattr(self, "_out_cfg", None) is not None:
+            return
         oc = self.cfg["output"]
         if not oc.get("spout_enabled"):
             return
@@ -3996,6 +4296,10 @@ class AutoVJEngine(QObject):
         # ★ 2026-09-27 修（用户报 bug：没开始 VJ 时 NDI 也在输出）：
         #   没点「开始」一律**不喂帧**（理由同 `_spout_send`：接收端可能已经在线，未就绪画面会直接上屏）。
         if not self.running:
+            return
+        # ★ 2026-11-30：与 `_spout_send` 同一约定 —— 有计划时 NDI 由
+        #   `_send_multi_routes()` 按每屏 `ndi` 逐路发送，全局字段只服务旧单路。
+        if getattr(self, "_out_cfg", None) is not None:
             return
         oc = self.cfg["output"]
         if not oc.get("ndi_enabled"):
@@ -4286,6 +4590,11 @@ class AutoVJEngine(QObject):
         out["bpm"] = bpm
         out["tempo_source"] = "octave" if factor != 1.0 else "auto"
         out["tempo_octave"] = factor
+        # ★ 2026-11-30（用户：“开了倍频限制好像没生效”）：折算结果也要写回 `bpm_anchor`。
+        #   `content_speed` 优先用离线锚点算倍速，如果只改 bpm 不改锚点，
+        #   倍频修正对“锚点已存在”的未识别曲目等于没生效（锚点同样会锁到 2×）。
+        if factor != 1.0:
+            out["bpm_anchor"] = bpm
         self._octave_status = {"enabled": True, "state": "pending" if pending else "active",
                                "raw_bpm": raw, "effective_bpm": float(bpm),
                                "factor": factor,
@@ -4850,6 +5159,108 @@ class AutoVJEngine(QObject):
     #: 4 拍 = 一个完整小节；少于一小节的段落不值得再起一个新素材。
     SECTION_MIN_HOLD_BEATS = 4.0
 
+    def _section_beat_len(self, snap):
+        """段落秒→拍用的"该曲拍长"（秒/拍）；取不到返回 0.0。
+
+        优先级：① 已锁定的网格状态（`_grid_state`，含分段重锚，最准）
+        ② 曲库 `grid.beat_len`（`_sections_for_sid` 缓存到 `_sec_grid_bl`）。
+        刻意**不用** `snap["bpm"]`：那是听感 BPM（含播放倍率、会跳八度、可为 0），
+        也不是 `_cue_pos_beat_len()`（码表拍长，没装表时退化成 1.0）。
+        """
+        try:
+            gs = self._grid_state(snap)
+        except Exception:                                        # noqa: BLE001
+            gs = None
+        if gs is not None:
+            try:
+                bl = float(gs[1] or 0.0)
+                if 1e-3 <= bl <= 1.5:
+                    return bl
+            except (TypeError, ValueError, IndexError):
+                pass
+        try:
+            bl = float(getattr(self, "_sec_grid_bl", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            bl = 0.0
+        return bl if 1e-3 <= bl <= 1.5 else 0.0
+
+    def _section_next_due(self, snap):
+        """段落模式下「下一个段落起点」落在第几拍 ⇒ `(due_beats, capped)`。
+
+        没有段落可排时返回 `(None, False)`（调用方退回 16/8 拍拍位排期）。
+
+        ★★★ 2026-12-01（用户："已经扫描过段落的歌，HUD 还有多少拍切换经常不准"）：
+          旧实现用 `_sec_info["sec"]`（**原曲秒**，见 `cue_position.pos_sec_at`）之差
+          乘**实时** `snap["bpm"]` 换算拍位。实时 BPM 是"听感 BPM"：
+            · 含播放倍率（`content_speed` 改速度 / 素材 speed）⇒ 变速时拍数按倍率偏大偏小；
+            · 会跳八度（现场 287 vs 真实 142）、会半速/倍速误判；
+            · 没鼓点时停在旧值或 0（实测 Dust 现场 87/117 帧 bpm=0 ⇒ 段落排期整段跳过）。
+          而段落边界由 `_section_tick` 按**原曲秒**判定（`sections.section_at` + `t0`），
+          两套坐标混用 ⇒ HUD 必然与实际切换对不上。
+          这里改成用**该曲自己的拍长**换算：`拍数 = 原曲秒差 / beat_len`。
+          网格坐标本身是 `(原曲秒 - anchor) / beat_len`（见 `_beat_pos_grid`），
+          两者同基；`dsec` 是差值 ⇒ 网格平移 `_grid_coord_delta` 不影响结果。
+          播放倍率不需要显式处理：`dsec` 与 `_beat_pos` 都按同一播放时钟推进，
+          倍率只影响"多久到"，不影响"还差几拍"。
+          拍长拿不到（没网格的怪歌）才退回旧式 `dsec * bpm / 60`，保持旧行为。
+
+        区间 `1e-3 < dsec <= 600`：比旧实现的 `1.0 <= dsec` 放宽了下界 —— 旧的缓存写法
+        下界影响不大，但这里每帧重算，若沿用 1.0，最后约 2 拍（<1 秒）会掉回拍位栅格，
+        倒计时在**最显眼的时刻**跳一下。
+
+        `capped`：段落太长（整段 > 2×AUTO_SWITCH_MAX_BEATS 拍）时封顶强制切，
+        与旧实现**实际执行**的那一刀等价（旧实现是"到点时剩余仍 > MAX 才切"）；
+        `_auto_switch_tick` 只看 `_due_cap` 决定"让路给段落"还是"自己切"。
+        注意 `_sec_idx`/`_sec_info` 的 0 是合法值，不能用 `or` 兜默认值（2026-11-06 的教训）。
+        """
+        secs = getattr(self, "_sec_list", None)
+        if not secs or len(secs) <= 1:
+            return None, False
+        i_raw = getattr(self, "_sec_idx", -1)
+        i = int(i_raw) if isinstance(i_raw, (int, float)) else -1
+        cur_raw = (getattr(self, "_sec_info", None) or {}).get("sec")
+        cur_sec = float(cur_raw) if isinstance(cur_raw, (int, float)) else -1.0
+        if i < 0 or i >= len(secs) - 1 or cur_sec < 0:
+            return None, False
+        try:
+            nxt = float(secs[i + 1].get("t0") or 0.0)
+        except (TypeError, ValueError):
+            return None, False
+        dsec = nxt - cur_sec
+        if not (1e-3 < dsec <= 600.0):          # 合理区间，防脏数据 / 已过界
+            return None, False
+        # 本段起点（`section_at` 判段用的就是 t0；兼容只有 "sec" 键的旧数据）
+        _t0_raw = secs[i].get("t0")
+        if not isinstance(_t0_raw, (int, float)):
+            _t0_raw = secs[i].get("sec")
+        cur_t0 = float(_t0_raw) if isinstance(_t0_raw, (int, float)) else 0.0
+        pos_now = self._beat_pos(snap)
+        bl = self._section_beat_len(snap)
+        bpm = 0.0
+        if bl <= 0.0:
+            try:
+                bpm = float(snap.get("bpm") or 0.0)
+            except (TypeError, ValueError):
+                bpm = 0.0
+            if not (30.0 <= bpm <= 400.0):      # 没拍长又没可信 BPM ⇒ 本帧不排段落
+                return None, False
+
+        def _beats_of(_sec):
+            return (_sec / bl) if bl > 0.0 else (_sec * bpm / 60.0)
+
+        _seg_beats = _beats_of(nxt - cur_t0)    # 整段拍数（诊断/日志用）
+        _rem_beats = _beats_of(dsec)            # 离段边界还剩拍数
+        _max = float(self.AUTO_SWITCH_MAX_BEATS)
+        # 封顶强制切（段落太长别一直不换素材）——条件必须与**旧实现实际执行的那一刀**等价：
+        #   旧实现每帧重算 `_due_cap = (剩余 > MAX)`，到点时 `剩余 - 已过 MAX > MAX`
+        #   才真的切，否则 `_auto_switch_tick` 让路给段落层（旧代码那一刻 `_due_cap` 已变 False）。
+        #   ⇒ 等价条件 = **排程时剩余 > 2*MAX**（冻结目标在 pos+MAX，走到时剩余少 MAX）。
+        #   段长在 (MAX, 2*MAX] 时旧实现其实**不会**切（先把目标摆到 MAX 拍、到点又让路），
+        #   这里直接显示真实段边界：与实际切换一致，也不再"倒计时归零却不切、然后跳回"。
+        if _rem_beats > 2.0 * _max:
+            return pos_now + _max, True
+        return pos_now + _rem_beats, False
+
     def _next_switch_due(self, snap):
         """下一次切换的目标拍位：**就近对齐到栅格线**（网格模式=八拍头，否则=4 拍小节线）。
         目标 = 当前基准 + 固定间隔（常规 16 / 快切 8 拍，都是 8 的倍数，网格下自然落在八拍头），
@@ -4887,48 +5298,38 @@ class AutoVJEngine(QObject):
         #   16/8 拍硬算；没有段落表才退回原来的固定间隔。
         #   ⚠ 代价（用户已知并接受）：段落很长时素材会停留很久 ⇒ 加一道
         #     `AUTO_SWITCH_MAX_BEATS` 上限，超了就按上限强制切一次，避免长时间不动。
-        #   ⚠ 段落起点是**秒**，这里换算成拍位增量；只有 bpm / 当前秒都拿得到才用，
-        #     否则退回原逻辑（绝不因为缺字段而不切）。
-        _secs = getattr(self, "_sec_list", None)
-        _sec_beat = None
-        if _secs and len(_secs) > 1:
-            # ★★★ 2026-11-06（测试 `_test_section_single_switch.py` 抓到的真 bug）：
-            #   原来写 `int(getattr(self, "_sec_idx", -1) or -1)` —— **第 0 段会被 or 变成 -1**，
-            #   于是"第一段→第二段"这个最关键的边界（intro→drop）根本不走段落排期，
-            #   退回 16 拍硬算 ⇒ 拍位路径先切一刀、段落路径再切一刀（用户报的"连切两个素材"）。
-            #   `_cur_sec` 同理：`x or -1.0` 会把**歌刚开头的 0.0 秒**变成 -1.0。
-            #   ⚠ 铁律：`or 默认值` 不能用来兜"拿不到"——合法的 0/0.0 会被当空值。
-            _i_raw = getattr(self, "_sec_idx", -1)
-            _i = int(_i_raw) if isinstance(_i_raw, (int, float)) else -1
-            try:
-                _bpm = float(snap.get("bpm") or 0.0)
-                _cur_raw = (getattr(self, "_sec_info", None) or {}).get("sec")
-                _cur_sec = float(_cur_raw) if isinstance(_cur_raw, (int, float)) else -1.0
-                if _bpm > 0 and 0 <= _i < len(_secs) - 1 and _cur_sec >= 0:
-                    _nxt = float(_secs[_i + 1].get("t0") or 0.0)
-                    _dsec = _nxt - _cur_sec
-                    if 1.0 <= _dsec <= 600.0:            # 合理区间，防脏数据
-                        _pos_now = self._beat_pos(snap)
-                        _sec_beat = _pos_now + _dsec * _bpm / 60.0
-                        # 上限：段落再长也别超过 MAX 拍不换素材
-                        _cap = _pos_now + float(self.AUTO_SWITCH_MAX_BEATS)
-                        _capped = _sec_beat > _cap
-                        if _capped:
-                            _sec_beat = _cap
-                        # ★ 2026-11-06：记下"这一刀是段落边界还是封顶强制切"。
-                        #   段落边界只能由 `_section_tick` 执行（它要换池），拍位路径再切一次
-                        #   就是用户报的"连切两个素材"。
-                        self._due_cap = bool(_capped)
-            except Exception:                                    # noqa: BLE001
-                _sec_beat = None
+        #   ⚠ 段落起点是**秒**（原曲秒），这里换算成拍位增量：优先用该曲拍长
+        #     （见 `_section_next_due`），没有拍长才退回实时 bpm；都拿不到就退回原逻辑
+        #     （绝不因为缺字段而不切）。
+        # ★★★ 2026-12-01（用户："有扫描的歌 HUD 还有多少拍切换经常不准"）：
+        #   段落边界优先，而且**每帧重算**（见 `_section_next_due`）。
+        #   旧实现只在 `_next_due is None` 时算一次并缓存，且用实时 `snap["bpm"]` 把
+        #   "原曲秒差"换成拍 —— 实时 BPM 是听感 BPM（含播放倍率、会跳八度、
+        #   没鼓点时为 0；实测 Dust 现场 87/117 帧 bpm=0），而段落边界由
+        #   `_section_tick` 按**原曲秒**判定 ⇒ 两套坐标混用，倒计时必然偏离实际切换。
+        #   现在用该曲拍长换算，与实际切换同源；模式/段落不变时逐帧连续。
+        _sec_due, _sec_capped = self._section_next_due(snap)
+        if _sec_due is not None:
+            if (getattr(self, "_due_cap", False) and getattr(self, "_due_kind", None) == "section"
+                    and self._next_due is not None and self._next_due > self.switch_pos):
+                # 封顶（段落太长强制切）目标不许每帧往前跑：冻结在首次排定的封顶点上，
+                # 否则 pos 一涨目标也涨，倒计时永远不收敛（旧实现同样冻结，因为只算一次）。
+                _sec_due = self._next_due
+                _sec_capped = True
+            # 段落模式：目标就是段落起点（不贴 16/8 拍栅格 —— 段落边界本身就在八拍头上）
+            self._next_due = _sec_due
+            self._due_off = off
+            self._due_kind = "section"
+            self._due_cap = bool(_sec_capped)
+            self._due_w = w
+            return self._next_due
+        if (getattr(self, "_due_kind", None) == "section" and self._next_due is not None
+                and self._next_due > self.switch_pos):
+            # 这一帧段落表暂时取不到（掉票 / 换歌瞬间 / 位置不可信）：保留已排定的段落边界，
+            # 别退回拍位栅格 —— 否则掉票期间倒计时会跳一下，用户看到的就是"不准"。
+            self._due_w = w
+            return self._next_due
         if self._next_due is None:
-            if _sec_beat is not None:
-                # 段落模式：目标就是段落起点（不贴 16/8 拍栅格 —— 段落边界本身就在八拍头上）
-                self._next_due = _sec_beat
-                self._due_off = off
-                self._due_kind = "section"
-                self._due_cap = bool(getattr(self, "_due_cap", False))
-                return self._next_due
             self._due_cap = False
             target = self.switch_pos + iv
             near = off + math.floor((target - off) / w + 0.5) * w
@@ -5417,6 +5818,9 @@ class AutoVJEngine(QObject):
                 pass
 
     def _heal_silent(self, lay, snap=None):
+        # 2026-11-30 B1：当前输出引用不到的图层不报警、不重建解码器
+        if _inactive_layer(self, lay):
+            return
         """静默冻帧兜底：处理 `_heal_stalled` 看不见、且**没有任何其它恢复者**的几类故障。
 
         为什么需要它（2026-10-01 用户实测"播放中仍卡在某一帧、且 ui_stall.log 10 分钟
@@ -5834,6 +6238,9 @@ class AutoVJEngine(QObject):
         return " | ".join(segs)
 
     def _get_player(self, lay, clip):
+        # 2026-11-30 B1：当前输出引用不到的图层不开解码器
+        if _inactive_layer(self, lay):
+            return None
         """取该素材的解码器；缓存命中则复用（切换零开销）。LRU 上限 8。"""
         # ★★ 码表图层（容器层）**必须在这里早返回**，绝不进下面的通用 LRU：
         #   ① 通用 LRU 上限写死 8，且只认 `lay.clips[lay.cur]` / `lay.player` /
@@ -5985,7 +6392,7 @@ class AutoVJEngine(QObject):
             q._cue_need_seek = True
         except Exception:                                         # noqa: BLE001
             pass
-        cap = max(32, len(getattr(self, "_cue_media", None) or {}) + 16)
+        cap = max(32, self._cue_total_media() + 16)
         while len(cache) > cap:
             act = {getattr(st, "clip_path", "") for st in
                    (getattr(lay, "cs_states", None) or [])
@@ -6008,87 +6415,266 @@ class AutoVJEngine(QObject):
     def set_cue_sheet(self, sheet, media_paths=None, track=None, layer=None,
                       sheet_id="", track_title="", track_artist="",
                       track_duration=0.0, sheet_path=""):
-        """装载一张码表（**数据面**：本步不参与渲染，渲染在 S4/S5）。
+        """把一张码表装到**指定图层**（数据面：本步不参与渲染，渲染在 S4/S5）。
 
-        · `track` 给了就直接用；否则按 (title/artist/duration) 自动认一首；
-        · **认不出曲目 ⇒ 只装载码表、不建运行时** ⇒ 码表图层不接管（安全降级）；
-        · 幂等：内部先 `clear_cue_sheet(silent=True)`，同一份调两次不会叠两份；
-        · `layer` 给了就把它标记成码表容器层（`is_cuesheet=True`）。
-        返回 `True` = 已建立运行时（可接管）。
+        ★ 2026-12-01（用户：「每一个图腾的码表单独的…这两个楼层都要能用」）：
+          码表状态是**每图层一份**（`CueLayerState`），本方法只改 `layer` 这一层的
+          码表；**不再全局 `clear_cue_sheet()`**——否则后装的表会把别的屏的码表顶掉。
+          `layer=None` 时落到兼容用的"孤儿状态"（不进任何图层的画面，仅供状态栏）。
+
+        · `track` 给了就直接用；否则按 (title/artist/duration) 在本表里自动认一首；
+        · **认不出曲目 ⇒ 只装表、不建运行时** ⇒ 该层不接管画面（安全降级）；
+        · 幂等：先只清本图层的码表运行时/解码器，同一份调两次不会叠两份；
+        · `layer` 给了就写 `is_cuesheet=True` / `cuesheet_id`（文件名）/`cuesheet_path`。
+        返回 `True` = 已建立运行时（该层可接管）。
         """
         import cuesheet_runtime as _cr
-        self.clear_cue_sheet(silent=True)
-        self._cue_sheet = sheet
-        # ★ 2026-11-02（用户「码表图层和码表管理里显示的名字不一样」）：
-        #   界面要统一按**文件名**显示（`cue_page.sheet_label` 定的口径 — 用户是在文件系统里
-        #   管理码表的）。而这里原来只把包内 `title` 带出去 ⇒ 同一个包在码表管理叫
-        #   `测试151.ercue`、在图层/对话框叫 `测试11`（title），对不上。
-        #   把路径也带出去，界面就能自己取 basename。
-        self._cue_sheet_path = str(sheet_path or "")
-        self._cue_media = dict(media_paths or {})
-        self._rebuild_cue_media_snap(sheet)
-        # ★ 用包内 `media[].has_alpha` 建 alpha 事实表（见 `__init__` 的说明）。
-        #   键是**解压后的实际路径**，与 `_cue_item()` 拿到的 `ps.clip_path` 同源。
-        self._cue_alpha = {}
-        if sheet is not None:
+        st = self._cue_state(layer)
+        self._clear_cue_state(st, layer=layer)
+        st.sheet = sheet
+        # ★ 2026-11-02：界面统一按**文件名**显示（`cue_page.sheet_label` 的口径）。
+        #   把路径也带出去，界面自己取 basename。
+        st.path = str(sheet_path or "")
+        if st.path:
             try:
-                for _m in (getattr(sheet, "media", None) or []):
-                    _pth = self._cue_media.get(getattr(_m, "clip_id", "") or "")
-                    if _pth:
-                        self._cue_alpha[str(_pth)] = bool(getattr(_m, "has_alpha", False))
+                _st = os.stat(st.path)
+                st.stat = (int(_st.st_mtime_ns), int(_st.st_size))
             except Exception:                                     # noqa: BLE001
-                self._cue_alpha = {}
+                st.stat = None
+        st.media = dict(media_paths or {})
+        st.media_snap, st.thumb_snap = self._build_cue_snaps(sheet, st.media)
+        st.alpha = self._build_cue_alpha(sheet, st.media)
         if track is None and sheet is not None:
             try:
                 track = sheet.track_by_identity(track_title, track_artist,
                                                 track_duration)
             except Exception:                                     # noqa: BLE001
                 track = None
-        self._cue_track = track
-        self._cue_bound_cache = None     # ★ 换表/换曲目 ⇒ 绑定关系变了，反查缓存必须失效
-        self._cue_bad_song_n = 0
-        self._cue_rt = None
+        st.track = track
+        st.rt = None
         if sheet is not None and track is not None:
             try:
-                self._cue_rt = _cr.CueRuntime(sheet, track,
-                                              media_paths=self._cue_media)
+                st.rt = _cr.CueRuntime(sheet, track, media_paths=st.media)
             except Exception:                                     # noqa: BLE001
-                self._cue_rt = None
+                st.rt = None
         if layer is not None:
-            layer.is_cuesheet = True
-            layer.cuesheet_id = str(sheet_id or getattr(sheet, "title", "") or "")
-            if not isinstance(getattr(layer, "_cue_players", None), dict):
-                layer._cue_players = {}
-        return self._cue_rt is not None
+            try:
+                layer.is_cuesheet = True
+                layer.cuesheet_id = str(sheet_id or getattr(sheet, "title", "") or "")
+                if st.path:
+                    layer.cuesheet_path = st.path
+                if not isinstance(getattr(layer, "_cue_players", None), dict):
+                    layer._cue_players = {}
+            except Exception:                                     # noqa: BLE001
+                pass
+        self._cue_refresh_mirror()
+        return st.rt is not None
 
-    def clear_cue_sheet(self, silent=False):
-        """卸下码表：关掉**所有** cue 解码器、清掉运行时状态。
+    def clear_cue_sheet(self, silent=False, layer=None):
+        """卸下码表。
 
+        · `layer` 给定时**只卸这一个图层**（别的码表图层继续跑自己的表）；
+          `layer=None` = 卸所有码表图层（引擎停止/退出路径）。
         · 图层本身的 `is_cuesheet` **保留**（它还是容器层，只是暂时没装表）；
         · 关闭顺序：先 `set_active(False)` 再 `close()`（9-30 事故根因防线）；
         · 返回 True（幂等：没装载时调用也安全）。
         """
-        self._cue_sheet = None
-        self._cue_sheet_path = ""        # ★ 2026-11-02：卸表 ⇒ 路径一并清（否则界面会显示上一张表的名字）
-        self._cue_track = None
-        self._cue_bound_cache = None     # ★ 卸表 ⇒ 反查缓存失效（铁律 11：两处独立复位）
-        self._cue_bad_song_n = 0
-        self._cue_rt = None
-        self._cue_media = {}
-        # 无锁快照一并复位（铁律 11：新增标志必须有 ≥2 处独立复位 —— 这里是卸表，
-        # 另一处是 `__init__`；装表会重新赋值）
-        self._cue_media_snap = ()
-        self._cue_thumb_snap = {}      # 包内缩略图快照（卸表 ⇒ 一并清空）
-        self._cue_active_snap = frozenset()
-        self._cue_alpha = {}
-        self._cue_pos_beats = None
-        self._cue_pos_src = ""
-        self._cue_sid = -1
-        self._cue_jumped = False
         closed = 0
+        if layer is not None:
+            closed = self._clear_cue_state(self._cue_state(layer), layer=layer)
+        else:
+            for lay in (getattr(self, "layers", None) or []):
+                if getattr(lay, "is_cuesheet", False):
+                    closed += self._clear_cue_state(self._cue_state(lay), layer=lay)
+            orphan = getattr(self, "_cue_orphan_state", None)
+            if orphan is not None:
+                self._clear_cue_state(orphan, layer=None)
+            # 没有任何图层在跑码表了 ⇒ 位置快照也一并复位（老行为）
+            if not self._cue_all_states():
+                self._cue_pos_beats = None
+                self._cue_pos_src = ""
+                self._cue_sid = -1
+                self._cue_jumped = False
+        self._cue_closed_last = int(closed or 0)
+        self._cue_refresh_mirror()
+        return True
+
+    def _cue_state(self, layer):
+        """取（必要时建）`layer` 的码表状态；`layer=None` = 兼容用的孤儿状态。"""
+        st = None
+        if layer is not None:
+            st = getattr(layer, "_cue_state", None)
+        else:
+            st = getattr(self, "_cue_orphan_state", None)
+        if st is None:
+            st = CueLayerState(policy=self._cue_new_policy())
+            if layer is None:
+                self._cue_orphan_state = st
+            else:
+                try:
+                    layer._cue_state = st
+                except Exception:                                 # noqa: BLE001
+                    pass
+        return st
+
+    def _cue_new_policy(self):
+        """每层一个 seek 策略实例（配置共享同一份 `cfg["cue"]`，见 `set_cue_seek_profile`）。"""
+        try:
+            cue_cfg = self.cfg.get("cue")
+            if not isinstance(cue_cfg, dict):
+                cue_cfg = {}
+                self.cfg["cue"] = cue_cfg
+            return CueSeekPolicy(cfg=cue_cfg)
+        except Exception:                                        # noqa: BLE001
+            return None
+
+    def _cue_all_states(self):
+        """所有"已装表"的码表状态 → `[(layer_or_None, CueLayerState), ...]`。"""
+        out = []
         for lay in (getattr(self, "layers", None) or []):
-            if not getattr(lay, "is_cuesheet", False):
+            st = getattr(lay, "_cue_state", None)
+            if st is not None and st.sheet is not None:
+                out.append((lay, st))
+        orphan = getattr(self, "_cue_orphan_state", None)
+        if orphan is not None and orphan.sheet is not None:
+            out.append((None, orphan))
+        return out
+
+    def _cue_runtime_layers(self):
+        return [l for l in (getattr(self, "layers", None) or [])
+                if getattr(l, "is_cuesheet", False)]
+
+    def _cue_total_media(self):
+        return sum(len(st.media) for _l, st in self._cue_all_states())
+
+    def _cue_any_runtime(self):
+        return any(st.rt is not None for _l, st in self._cue_all_states())
+
+    def _cue_any_track(self):
+        return any(st.track is not None for _l, st in self._cue_all_states())
+
+    def _cue_lead_state(self):
+        """**第一个有 `CueRuntime` 的码表图层状态**（位置源的基准，不是聚合镜像）。
+
+        为什么要单独一个（2026-12-01 现场 bug）：聚合镜像的口径是"第一个已装表图层"，
+        而"装了表"不等于"这首歌属于它"。多层绑定时镜像层可能正是本轮**不匹配**的那张
+        表（现场：canwe 在前、测试11 在后，放《揽月》）⇒ 镜像 `rt is None` ⇒
+        `_cue_pos_beat_len()` 退化 1.0、`_cue_bound_ids()` 可接受 id 集合为空 ⇒
+        位置被按"秒当拍"推进、认错歌护栏失效，**真正匹配的那层**反而拿到错拍位
+        （`rt.update` 返回空 states ⇒ 不出画）。位置源必须与"真正在跑的运行时"同源：
+        `CueRuntime.update()` 消费 `pos_beats` 的就是它。
+        """
+        for _lay, st in self._cue_all_states():
+            if st.rt is not None:
+                return st
+        return None
+
+    def _cue_lead_track(self):
+        """**第一个有曲目的码表图层状态**（认歌护栏的基准；理由同 `_cue_lead_state`）。"""
+        for _lay, st in self._cue_all_states():
+            if st.track is not None:
+                return st
+        return None
+
+    def _cue_refresh_mirror(self):
+        """重算引擎级聚合镜像（状态栏/HUD/诊断读它；渲染不读）。
+
+        口径 = **第一个已装载的码表图层**（按 `engine.layers` 顺序），没有就全 None。
+        `_cue_alpha` 是**所有层的并集**：键是解压后的素材绝对路径，不同包的路径不同，
+        不会互相覆盖（同一路径自然是同一文件、同一份 alpha 事实）。
+        """
+        first = None
+        alpha = {}
+        active = set()
+        for _lay, st in self._cue_all_states():
+            if first is None:
+                first = st
+            if st.alpha:
+                alpha.update(st.alpha)
+            active |= set(st.active_snap)
+        if first is None:
+            self._cue_sheet = None
+            self._cue_sheet_path = ""
+            self._cue_sheet_stat = None
+            self._cue_track = None
+            self._cue_rt = None
+            self._cue_media = {}
+            self._cue_media_snap = ()
+            self._cue_thumb_snap = {}
+            self._cue_active_snap = frozenset()
+            self._cue_alpha = alpha
+            return
+        self._cue_sheet = first.sheet
+        self._cue_sheet_path = first.path
+        self._cue_sheet_stat = first.stat
+        self._cue_track = first.track
+        self._cue_rt = first.rt
+        self._cue_media = first.media
+        self._cue_media_snap = first.media_snap
+        self._cue_thumb_snap = first.thumb_snap
+        self._cue_active_snap = frozenset(active)
+        self._cue_alpha = alpha
+
+    def _cue_stat_changed(self, st):
+        """这个图层的码表包在磁盘上变了吗？（取不到 stat / 文件没了 ⇒ False）"""
+        p = str(getattr(st, "path", "") or "")
+        old = getattr(st, "stat", None)
+        if not p or old is None:
+            return False
+        try:
+            s = os.stat(p)
+        except Exception:                                        # noqa: BLE001
+            return False
+        try:
+            return (int(s.st_mtime_ns), int(s.st_size)) != (int(old[0]), int(old[1]))
+        except (TypeError, ValueError):
+            return False
+
+    def _build_cue_snaps(self, sheet, media):
+        """按码表包建 `(素材路径元组, {路径(normcase): 包内缩略图})`。
+
+        ⚠ 顺序取**包内 `sheet.media` 的顺序**并按路径去重 —— 同一素材在多个片段里
+          复用是常态，不去重会出现一堆重复格子。
+        """
+        out, thumbs, seen = [], {}, set()
+        media = media or {}
+        for m in (getattr(sheet, "media", None) or []):
+            cid = str(getattr(m, "clip_id", "") or "")
+            p = media.get(cid)
+            if not p:
                 continue
+            k = os.path.normcase(str(p))
+            if k in seen:
+                continue
+            seen.add(k)
+            out.append(str(p))
+            try:
+                tp = str(sheet.thumb_path(cid) or "")
+                if tp and os.path.isfile(tp):
+                    thumbs[k] = tp
+            except Exception:                                     # noqa: BLE001
+                pass
+        return tuple(out), thumbs
+
+    def _build_cue_alpha(self, sheet, media):
+        """`{素材绝对路径: 包内 has_alpha}`（见 `_cue_item` 的 alpha 说明）。"""
+        alpha = {}
+        if sheet is None:
+            return alpha
+        media = media or {}
+        try:
+            for _m in (getattr(sheet, "media", None) or []):
+                _pth = media.get(getattr(_m, "clip_id", "") or "")
+                if _pth:
+                    alpha[str(_pth)] = bool(getattr(_m, "has_alpha", False))
+        except Exception:                                         # noqa: BLE001
+            return {}
+        return alpha
+
+    def _close_cue_layer(self, lay):
+        """关掉**这一个图层**的码表解码器/缓存（别的图层不受影响）。返回关了几个。"""
+        closed = 0
+        try:
             lay.cs_states = []
             lay.cs_active = False
             for q in list((getattr(lay, "_cue_players", None) or {}).values()):
@@ -6107,24 +6693,132 @@ class AutoVJEngine(QObject):
             lay._cue_last_frame = {}
             lay._cue_seek_state = {}
             lay._cue_sub_tmps = {}
-        self._cue_closed_last = closed
-        try:
-            if getattr(self, "_cue_policy", None) is not None:
-                self._cue_policy.reset()   # 卸表/换歌：清 in-flight / degraded / target
-        except Exception:                                     # noqa: BLE001
+        except Exception:                                         # noqa: BLE001
             pass
-        return True
+        return closed
+
+    def _clear_cue_state(self, st, layer=None):
+        """只清一个码表状态（不动别的图层）。`layer` 给定时连带关它的解码器。"""
+        if st is None:
+            return 0
+        st.sheet = None
+        st.path = ""
+        st.stat = None
+        st.track = None
+        st.rt = None
+        st.media = {}
+        st.media_snap = ()
+        st.thumb_snap = {}
+        st.active_snap = frozenset()
+        st.alpha = {}
+        st.bound_cache = None
+        st.bad_song_n = 0
+        st.bad_song_t = 0.0
+        st.sid = -1
+        st.jumped = False
+        st.tick_fail = 0
+        try:
+            if st.policy is not None:
+                st.policy.reset()      # 卸表/换歌：清 in-flight / degraded / target
+        except Exception:                                         # noqa: BLE001
+            pass
+        return 0 if layer is None else self._close_cue_layer(layer)
+
+    def cue_layer_status(self, layer):
+        """**某一个图层**的码表状态快照（界面卡片/缩略图按它刷新，不读全局镜像）。"""
+        st = self._cue_state(layer)
+        sheet = st.sheet
+        rt = st.rt
+        tr = st.track
+        idn = getattr(tr, "identity", None)
+        try:
+            res = sheet.aspect() if sheet is not None else (1920, 1080)
+        except Exception:                                         # noqa: BLE001
+            res = (1920, 1080)
+        return {
+            "loaded": sheet is not None,
+            "title": str(getattr(sheet, "title", "") or ""),
+            "path": str(getattr(st, "path", "") or ""),
+            "bound_id": str(getattr(layer, "cuesheet_id", "") or ""),
+            "bound_path": str(getattr(layer, "cuesheet_path", "") or ""),
+            "layer_name": str(getattr(layer, "name", "") or ""),
+            "tracks": len(getattr(sheet, "tracks", None) or []),
+            "res": res,
+            "track_title": str(getattr(idn, "title", "") or "") if idn else "",
+            "bpm": float(getattr(idn, "bpm", 0.0) or 0.0) if idn else 0.0,
+            "has_runtime": rt is not None,
+            # 本层运行时一共编排了多少片段（对话框「片段：N」用；不要读全局镜像）
+            "rt_items": int(getattr(rt, "n_items", 0) or 0) if rt is not None else 0,
+            "active": bool(getattr(layer, "cs_active", False)),
+            "n_states": len(getattr(layer, "cs_states", None) or []),
+            "sub_active": len([1 for _s in (getattr(layer, "cs_states", None) or [])
+                               if getattr(_s, "active", False)
+                               and not getattr(_s, "missing", False)]),
+            "media": list(st.media_snap),
+        }
+
+    def cue_layer_bindings_text(self):
+        """一行说明**每个码表图层各装的是哪张表**（启动取证/`layer_health.log` 用）。
+
+        ★ 2026-12-01：windowed exe 没有控制台，`print` 到不了日志文件；而"两个码表图层
+          是否各自装好了自己的表"是现场排查的第一问 ⇒ 启动时把这份快照写进
+          `layer_health.log`（见 `_cue_health`），每次启动一行，不再需要控制台。
+        """
+        parts = []
+        for lay in (getattr(self, "layers", None) or []):
+            if not getattr(lay, "is_cuesheet", False):
+                continue
+            try:
+                s = self.cue_layer_status(lay)
+            except Exception:                                 # noqa: BLE001
+                continue
+            name = str(s.get("layer_name") or "?")
+            pth = str(s.get("path") or s.get("bound_path") or "")
+            base = os.path.basename(pth) if pth else "未装表"
+            parts.append("%s=%s(%d轨%s)" % (name, base, int(s.get("tracks") or 0),
+                                              "，运行时就绪" if s.get("has_runtime") else "，未认曲目"))
+        return " | ".join(parts)
+
+    def cue_layer_binding_path(self, layer):
+        """本层应该显示的码表包路径：引擎已装的优先，否则配置绑定（再查索引）。"""
+        st = self._cue_state(layer)
+        if st.path:
+            return st.path
+        p = str(getattr(layer, "cuesheet_path", "") or "")
+        if p:
+            return p
+        cid = str(getattr(layer, "cuesheet_id", "") or "").strip()
+        if not cid:
+            return ""
+        try:
+            idx = self.cue_index()
+            ent = idx.find(cid) if hasattr(idx, "find") else None
+            if ent:
+                return str((ent or {}).get("path") or "")
+        except Exception:                                         # noqa: BLE001
+            pass
+        return cid
 
     def cuesheet_status(self):
-        """只读状态快照（UI 状态栏 / 自检用；**不参与渲染**，也不改任何状态）。"""
+        """只读状态快照（UI 状态栏 / 自检用；**不参与渲染**，也不改任何状态）。
+
+        ★ 2026-12-01：顶层字段是**聚合镜像**（第一个已装表的图层，保持老调用方兼容），
+          新增 `"layers"` = 每个码表图层各自的状态（`cue_layer_status()`）。
+          多图层后"到底装了什么"必须按层看，别再拿顶层 `path/title` 当唯一事实。
+        """
         sheet = getattr(self, "_cue_sheet", None)
         rt = getattr(self, "_cue_rt", None)
         track = getattr(self, "_cue_track", None)
         idn = getattr(track, "identity", None)
         lays = [l for l in (getattr(self, "layers", None) or [])
                 if getattr(l, "is_cuesheet", False)]
+        layers = []
+        for l in lays:
+            try:
+                layers.append(self.cue_layer_status(l))
+            except Exception:                                     # noqa: BLE001
+                pass
         # ★ 2026-10-18：把"此刻有几层在画"暴露出去（HUD/日志都用它回答"多层到底有没有生效"）。
-        #   容器层一帧里可能同时画多个子层，用户光看画面难判断是"只有一层"还是"多层都在"。
         n_states = n_act = 0
         for l in lays:
             for ps in (getattr(l, "cs_states", None) or []):
@@ -6132,7 +6826,7 @@ class AutoVJEngine(QObject):
                 if getattr(ps, "active", False) and not getattr(ps, "missing", False):
                     n_act += 1
         return {
-            "loaded": sheet is not None,
+            "loaded": any(x.get("loaded") for x in layers),
             "title": str(getattr(sheet, "title", "") or ""),
             # ★ 2026-11-02：包文件名（界面显示名统一用它，见 `set_cue_sheet` 的注释）
             "path": str(getattr(self, "_cue_sheet_path", "") or ""),
@@ -6140,7 +6834,7 @@ class AutoVJEngine(QObject):
             "res": (sheet.aspect() if sheet is not None else (1920, 1080)),
             "track_title": str(getattr(idn, "title", "") or "") if idn else "",
             "bpm": float(getattr(idn, "bpm", 0.0) or 0.0) if idn else 0.0,
-            "has_runtime": rt is not None,
+            "has_runtime": any(x.get("has_runtime") for x in layers),
             "rt_layers": int(getattr(rt, "n_layers", 0) or 0) if rt is not None else 0,
             "rt_items": int(getattr(rt, "n_items", 0) or 0) if rt is not None else 0,
             "bound_layers": [l.name for l in lays],
@@ -6148,6 +6842,7 @@ class AutoVJEngine(QObject):
             "sub_states": n_states,
             "sub_active": n_act,
             "closed_last": int(getattr(self, "_cue_closed_last", 0) or 0),
+            "layers": layers,
         }
 
     def cue_index(self, refresh=False):
@@ -6279,17 +6974,49 @@ class AutoVJEngine(QObject):
                     return self._cue_song_id_of(p)
         return None
 
-    def _cue_pos_beat_len(self):
+    def cue_sheet_disk_changed(self, layer=None):
+        """码表包在磁盘上变了吗？（码表管理「刷新」/重扫后用来决定要不要重载）
+
+        · `layer` 给定 ⇒ 只判这个图层装的那张表；`None` ⇒ 任一层变了就 True。
+        · 没装表、装载时拿不到 stat（`stat is None`）、包已不存在 ⇒ False，
+          由调用方按"无法判定"处理（不重载，避免把正常播放打断）；
+        · 判据 = `(mtime_ns, size)` 任一变化。替换/重新导出 `.ercue` 一定会变。
+        """
+        if layer is not None:
+            return self._cue_stat_changed(self._cue_state(layer))
+        for _lay, st in self._cue_all_states():
+            if self._cue_stat_changed(st):
+                return True
+        return False
+    def _cue_pos_beat_len(self, layer=None):
         """算 `pos_beats` 用的一拍秒数 —— **必须与 `CueRuntime.beat_len` 同源**。
 
-        结构上直接读 `self._cue_rt.beat_len`：它就是 `update()` 消费 `pos_beats` 的那个
-        对象，读它就不可能出现"算位置用一种拍长、选片段用另一种"。
-        表没装（rt 为 None）⇒ 退化值 `1.0`（= `cuesheet.DEGENERATE_BEAT_LEN`）。
+        ★ 2026-12-01：改成读 `_cue_lead_state()` = **第一个有运行时的图层**，而不是
+          "第一个已装表图层"的聚合镜像 —— 镜像层可能正是本轮不匹配的那张表（现场：
+          canwe 在前、测试11 在后），它的 `rt` 为 None ⇒ 拍长退化 1.0 ⇒ 位置按秒推进，
+          真正匹配的那层拿到错拍位而不出画。
+        仍然是"读 `CueRuntime.beat_len`"而不是从 bpm 现算，避免 2026-10-17 那个
+        「bpm=0 的码表位置被放大 2.5 倍」bug 复活。都没有 ⇒ 退化值 `1.0`。
+
+        ★ 2026-12-01 二次修正：多图层时**每个图层可以有自己的拍长**（各表 bpm 不同）。
+          `layer` 给定 ⇒ 只读该层 `CueRuntime.beat_len`（`_cuesheet_tick` / 按层诊断用）；
+          `None` ⇒ 沿用"第一个有运行时的图层"（位置源 `feed()` 的 feed 口径，不要乱改）。
+          位置源本身只存**秒**的等价物：`pos_beats × tracker.beat_len`，各层再除以
+          自己的拍长 ⇒ 一个位置可以安全地喂给拍长不同的表（见 `_cuesheet_tick`）。
 
         ⚠ 别改回"从码表 bpm / 曲库网格 bpm 现算"：那正是 2026-10-17 那个
           「bpm=0 的码表位置被放大 2.5 倍」bug 的来源（详见 `_cue_auto_position` 注释）。
         """
-        rt = getattr(self, "_cue_rt", None)
+        if layer is not None:
+            try:
+                rt = getattr(self._cue_state(layer), "rt", None)
+            except Exception:                                    # noqa: BLE001
+                rt = None
+        else:
+            lead = self._cue_lead_state()
+            rt = getattr(lead, "rt", None) if lead is not None else None
+            if rt is None:
+                rt = getattr(self, "_cue_rt", None)
         try:
             bl = float(getattr(rt, "beat_len", 0.0) or 0.0)
         except (TypeError, ValueError):
@@ -6310,10 +7037,24 @@ class AutoVJEngine(QObject):
         ⚠ 保守：判据与认歌同一套（fp_id → file_md5 → meta_id → 名+艺人+时长≤2s），
           **不**把整库都放进去 —— 别的歌仍然必须被护栏拒掉。
         """
-        tr = getattr(self, "_cue_track", None)
+        lead = self._cue_lead_track()
+        tr = getattr(lead, "track", None) if lead is not None else None
+        holder = lead
+        if tr is None:
+            tr = getattr(self, "_cue_track", None)      # 退化：聚合镜像（老单层路径）
+            holder = self
+        return self._cue_ids_for(tr, holder)
+
+    def _cue_ids_for(self, tr, holder):
+        """给定某条 track，算 `(主 id, 可接受 id 集合)`；缓存挂在 `holder`（层状态/引擎）上。
+
+        ★ 2026-12-01：从 `_cue_bound_ids()` 抽出来 —— 多图层共用同一套判据，但**各层
+          各算各的**（护栏按层取、不再用"第一个有 track 的层"当全体白名单）。
+        """
         if tr is None:
             return None, frozenset()
-        cache = getattr(self, "_cue_bound_cache", None)
+        cache = getattr(holder, "bound_cache", None) if holder is not self \
+            else getattr(self, "_cue_bound_cache", None)
         if cache is not None and cache[0] is tr:
             return cache[1], cache[2]
         primary = self._cue_lookup_song_id(tr)
@@ -6335,8 +7076,152 @@ class AutoVJEngine(QObject):
         except Exception:                                        # noqa: BLE001
             pass
         frozen = frozenset(ids)
-        self._cue_bound_cache = (tr, primary, frozen)
+        if holder is not self:
+            try:
+                holder.bound_cache = (tr, primary, frozen)   # 该层自己的缓存
+            except Exception:                                    # noqa: BLE001
+                pass
+        self._cue_bound_cache = (tr, primary, frozen)        # 镜像缓存（兼容）
         return primary, frozen
+
+    def _cue_layer_ids(self, lay):
+        """某个图层**自己**的可接受 sid 集合（`(主 id, 集合)`；没绑定 ⇒ `(None, 空集)`）。
+
+        护栏 / "本层是否参与这首歌"只用这一份 —— 绝不拿别层 track 当本层白名单。
+        """
+        st = self._cue_state(lay)
+        return self._cue_ids_for(getattr(st, "track", None), st)
+
+    def _cue_layer_foreign_song(self, lay, sid=None):
+        """当前认到的歌**不属于本层码表**吗？（是 ⇒ 本层正常静默，不是错误）
+
+        判据只看**本层自己**的 track / 可接受集合：
+          · 还没认到歌（`sid < 0`）、本层还没绑定曲目、本层集合为空（老码表没指纹）
+            ⇒ 都不算"别的歌"（无法证明，按老行为照常参与）；
+          · 本层 track 的集合非空、且当前 sid 不在里面 ⇒ 本层这首歌不参与演出。
+        `sid` 缺省读 `self._cue_sid`（`_cue_auto_position` 每 0.2s 写入）。
+        """
+        if sid is None:
+            try:
+                sid = int(getattr(self, "_cue_sid", -1) or -1)
+            except (TypeError, ValueError):
+                sid = -1
+        try:
+            sid = int(sid)
+        except (TypeError, ValueError):
+            sid = -1
+        if sid < 0:
+            return False
+        try:
+            st = self._cue_state(lay)
+            if getattr(st, "track", None) is None:
+                return False
+            ids = self._cue_layer_ids(lay)[1]
+        except Exception:                                        # noqa: BLE001
+            return False
+        return bool(ids) and sid not in ids
+
+    def _cue_accept_ids(self):
+        """本帧认到的歌允许属于**任一**码表图层的曲目（各层可接受集合的并集）。
+
+        ★ 2026-12-01 现场事故（《揽月》放到 233s 画面消失）：旧护栏取
+          `_cue_lead_track()` = 第一个有 track 的层 —— canwe 层 sticky 的旧歌
+          (`Can We Believe`) 当了全体白名单 ⇒ 正在放的《揽月》全被拒（why=no_pos）。
+          多图层时位置只要**某一层**认这个 sid 就是合法位置；某层不认只说明这一层
+          这首歌静默（由 `_cuesheet_tick` 按层过滤），绝不是"认错歌"。
+        没有图层带 track ⇒ 退回聚合镜像（老单层路径）；空集 ⇒ 不启用护栏。
+        """
+        ids = set()
+        any_track = False
+        for lay in (getattr(self, "layers", None) or []):
+            if not getattr(lay, "is_cuesheet", False):
+                continue
+            try:
+                st = self._cue_state(lay)
+            except Exception:                                    # noqa: BLE001
+                continue
+            if getattr(st, "track", None) is None:
+                continue
+            any_track = True
+            try:
+                ids |= set(self._cue_layer_ids(lay)[1])
+            except Exception:                                    # noqa: BLE001
+                pass
+        if not any_track:
+            return set(self._cue_bound_song_ids())
+        return ids
+
+    def _cue_layers_need_bind(self):
+        """还有码表图层**没认出曲目**吗？（换歌后绑定的重试条件）
+
+        ★ 2026-12-01：旧重试条件只看 `not self._cue_any_runtime()` —— 只要**任意**
+          一层有 runtime 就再也不重试 ⇒ 另一层（比如 canwe）会永久挂着 sticky 的旧
+          track，或被卸表后再也绑不回来。改成"任一层没 track/没 rt 就该重试"，
+          由调用方用次数上限防止无限刷。
+        """
+        for lay in (getattr(self, "layers", None) or []):
+            if not getattr(lay, "is_cuesheet", False):
+                continue
+            try:
+                st = self._cue_state(lay)
+            except Exception:                                    # noqa: BLE001
+                continue
+            if getattr(st, "sheet", None) is None:
+                continue
+            if getattr(st, "track", None) is None or getattr(st, "rt", None) is None:
+                return True
+        return False
+
+    def _cue_reconcile_tracks(self, sid, live=None):
+        """换歌后：把**绑的不是这首歌**的层卸掉 track（正常静默，不是错误）。
+
+        ★ 2026-12-01：sticky track 的直接成因 —— 换歌时若 `_cue_track_query*()` 拿不到
+          查询参数（`_cue_auto_bind` 整段跳过），旧 track 会一直挂着，下一首的护栏/
+          拍长/诊断全按旧歌走。这里用**认到的 sid 本身**兜底对账：
+            · 只有**至少一层认这个 sid** 时才动手（否则可能是指纹认错歌，别乱拆）；
+            · 本层集合非空且不含 sid ⇒ 卸掉本层 track（卸表保留，放回原曲能重新绑）；
+            · 不做 IO、不限流日志由 `_cue_health` 自带 10s 限流。
+        返回被卸掉的层数。
+        """
+        try:
+            sid = int(sid)
+        except (TypeError, ValueError):
+            return 0
+        if sid < 0:
+            return 0
+        lays = live if live is not None else [
+            lay for lay in (getattr(self, "layers", None) or [])
+            if getattr(lay, "is_cuesheet", False)]
+        accepted = False
+        for lay in lays:
+            try:
+                if getattr(self._cue_state(lay), "track", None) is None:
+                    continue
+                ids = self._cue_layer_ids(lay)[1]
+            except Exception:                                    # noqa: BLE001
+                continue
+            if ids and sid in ids:
+                accepted = True
+                break
+        if not accepted:
+            return 0
+        n = 0
+        for lay in lays:
+            try:
+                st = self._cue_state(lay)
+                tr = getattr(st, "track", None)
+                if tr is None:
+                    continue
+                ids = self._cue_layer_ids(lay)[1]
+                if ids and sid not in ids:
+                    self._cue_unbind_track(layer=lay)
+                    n += 1
+            except Exception:                                    # noqa: BLE001
+                continue
+        if n:
+            self._cue_health("码表图层按曲目对账：%d 个图层本层码表不含这首歌（sid=%s）⇒ 本层静默"
+                             % (n, sid))
+        return n
 
     def _cue_bound_song_id(self):
         """当前绑定曲目 → **主** `song_id`（诊断/日志用；护栏请用 `_cue_bound_song_ids()`）。
@@ -6628,6 +7513,51 @@ class AutoVJEngine(QObject):
                        float(getattr(self, "_cue_dark_max", 0.0) or 0.0),
                        int(getattr(self, "_cue_dark_n", 0) or 0),
                        _ev, _tier))
+            # ★ 2026-12-01：**按层明细**（多层绑定时镜像只反映第一层，现场排查不够）。
+            #   格式：`名:包/认到的曲目/rt=有无/it=活动item/总item/sub=本帧子层状态数/pos=本层拍位/why=按层原因`；
+            #   固定追加在行尾，不改既有字段顺序（既有解析脚本不破）。
+            #   ★ 2026-12-01（用户按日志误读"cur=2 就是有两个画面在演"）：`cur` 改名
+            #     `sub`（= 本帧子层**状态**数，含尚未激活的），另给 `it=活动/总` ——
+            #     `it=0/2` 才表示"这条曲目此刻没内容"。2026-12-01 前 `cur=` 是同一数值。
+            try:
+                _parts = []
+                for _lay in (getattr(self, "layers", None) or []):
+                    if not getattr(_lay, "is_cuesheet", False):
+                        continue
+                    _st = getattr(_lay, "_cue_state", None)
+                    _cid = ""
+                    _ttl = "-"
+                    _has_rt = 0
+                    _n_it = 0
+                    _n_act = 0
+                    _tpos = None
+                    _twhy = "-"
+                    if _st is not None:
+                        _cid = os.path.basename(str(getattr(_st, "path", "") or ""))
+                        _idn2 = getattr(getattr(_st, "track", None), "identity", None)
+                        if _idn2 is not None:
+                            _ttl = str(getattr(_idn2, "title", "") or "?")[:12]
+                        _has_rt = 1 if getattr(_st, "rt", None) is not None else 0
+                        try:
+                            _n_it = int(getattr(getattr(_st, "rt", None), "n_items", 0) or 0)
+                        except (TypeError, ValueError):
+                            _n_it = 0
+                        _tpos = getattr(_st, "tick_pos", None)
+                        _twhy = str(getattr(_st, "tick_why", "") or "-")
+                        try:
+                            for _ps in (getattr(_lay, "cs_states", None) or []):
+                                if getattr(_ps, "active", False) and not getattr(_ps, "missing", False):
+                                    _n_act += 1
+                        except Exception:                        # noqa: BLE001
+                            _n_act = 0
+                    _parts.append("%s:%s:%s/rt=%d/it=%d/%d/sub=%d/pos=%s/why=%s" % (
+                        str(getattr(_lay, "name", "") or "")[:12], _cid or "-", _ttl,
+                        _has_rt, _n_act, _n_it, len(getattr(_lay, "cs_states", None) or []),
+                        ("%.1f" % _tpos) if _tpos is not None else "-", _twhy))
+                if _parts:
+                    line += " | layers=" + " ; ".join(_parts)
+            except Exception:                                    # noqa: BLE001
+                pass
             path = storage_join(str(data_root()), "cue_health.log")
             _d = os.path.dirname(path)
             if _d and not os.path.isdir(_d):
@@ -6656,10 +7586,17 @@ class AutoVJEngine(QObject):
           （`_cue_bound_song_ids()`）—— 同一首音乐在本机可能有两个 id（码表包里那版 +
           曲库里那版），只认一个会把其中一版判成"另一首歌"⇒ 不出画。
           集合为空 ⇒ **不启用护栏**（退回"照跟"），绝不让护栏变成"永远不跟"的新故障。
+
+        ★★ 2026-12-01（现场事故：《揽月》放到 233s 画面消失，why=no_pos）：
+          旧护栏用 `_cue_lead_track()` = **第一个有 track 的层**当全体白名单 —— canwe 层
+          sticky 的旧歌把《揽月》拒了。现在白名单取**各层并集**（`_cue_accept_ids()`）：
+          任意一层认这个 sid ⇒ 位置合法（该层出画，别的层由 tick 按层静默）；
+          所有层都不认、且集合非空、sid≥0 ⇒ 才是真的认错歌 ⇒ 仍然拦。
+          （没绑定的层不贡献集合 ⇒ 全都没绑时集合为空 ⇒ 护栏不启用，与旧行为一致。）
         """
         if pb is None:
             return None
-        want = self._cue_bound_song_ids()
+        want = self._cue_accept_ids()
         if want and sid >= 0 and sid not in want:
             self._cue_bad_song_log(sid, want)
             return None
@@ -6679,7 +7616,7 @@ class AutoVJEngine(QObject):
                 shown = ",".join(str(int(x)) for x in sorted(want))
             except TypeError:
                 shown = str(want)
-            self._cue_health("认到另一首歌（song_id=%s，本表绑定 %s）⇒ 码表暂不跟位（累计 %d 次）"
+            self._cue_health("认到另一首歌（song_id=%s，各层绑定 %s）⇒ 码表暂不跟位（累计 %d 次）"
                              % (sid, shown, n))
         except Exception:                                        # noqa: BLE001
             pass
@@ -6886,14 +7823,14 @@ class AutoVJEngine(QObject):
                 bpm = 0.0
         return (60.0 / bpm) if bpm > 0 else 1.0
 
-    def _cue_match_track_local(self, query):
-        """在**当前已装的**码表里按 `query` 重新认曲目 ⇒ `(是否就是当前曲目, 认到的 TrackEntry)`。
+    def _cue_match_track_local(self, query, layer=None):
+        """在**该图层已装的**码表里按 `query` 重新认曲目 ⇒ `(是否就是当前曲目, 认到的 TrackEntry)`。
 
         为什么要它：同一张 `.ercue` 里有多首歌时，换歌必须重绑曲目（见 `_cue_auto_bind`）。
-        这里只查已加载的 `_cue_sheet`，**不读盘、不解压**。
+        这里只查该层已加载的码表，**不读盘、不解压**。
         """
-        tr_cur = getattr(self, "_cue_track", None)
-        sheet = getattr(self, "_cue_sheet", None)
+        st = self._cue_state(layer)
+        sheet = st.sheet
         if sheet is None:
             return False, None
         try:
@@ -6905,95 +7842,191 @@ class AutoVJEngine(QObject):
                 fp_id=str(q.get("fp_id", "") or ""),
                 file_name=str(q.get("file_name", "") or ""),
                 file_md5=str(q.get("file_md5", "") or ""))
-        except Exception:                                        # noqa: BLE001
+        except Exception:                                         # noqa: BLE001
             return False, None
         if tr is None:
             return False, None
-        return (tr is tr_cur), tr
+        return (tr is st.track), tr
 
-    def _cue_rebind_track(self, tr):
-        """**同一张码表内换曲目**：只重建运行时，一个解码器都不关。
+    def _cue_rebind_track(self, tr, layer=None):
+        """**同一张码表内换曲目**：只重建该层的运行时，一个解码器都不关。
 
-        为什么不直接 `set_cue_sheet()` 重装：那条路会 `clear_cue_sheet()` ⇒ 把该图层
-        所有码表解码器关掉（下次要重开，70~690ms 首帧黑）——换歌时完全没必要。
+        为什么不直接 `set_cue_sheet()` 重装：那条路会清掉该层所有码表解码器
+        （下次要重开，70~690ms 首帧黑）——换歌时完全没必要；而且多图层下更要
+        保证"只动这一层"。
         """
         if tr is None:
             return False
-        self._cue_track = tr
-        self._cue_bound_cache = None
-        self._cue_bad_song_n = 0
-        self._cue_bad_song_t = 0.0
-        self._cue_rt = None
+        st = self._cue_state(layer)
+        st.track = tr
+        st.bound_cache = None
+        st.bad_song_n = 0
+        st.bad_song_t = 0.0
+        st.rt = None
         try:
             import cuesheet_runtime as _cr
-            self._cue_rt = _cr.CueRuntime(self._cue_sheet, tr,
-                                          media_paths=self._cue_media)
+            st.rt = _cr.CueRuntime(st.sheet, tr, media_paths=st.media)
         except Exception as e:                                    # noqa: BLE001
             self._cue_health("换曲目失败（%s）：%s: %s"
                              % (getattr(getattr(tr, "identity", None), "title", "?"),
                                 type(e).__name__, e))
-            self._cue_rt = None
+            st.rt = None
         # 片段全换了 ⇒ seek 状态（落地/降级/节流）必须清空，否则新片段继承旧状态
         try:
-            if getattr(self, "_cue_policy", None) is not None:
-                self._cue_policy.reset()
+            if st.policy is not None:
+                st.policy.reset()
         except Exception:                                         # noqa: BLE001
             pass
-        return self._cue_rt is not None
+        self._cue_refresh_mirror()
+        return st.rt is not None
 
     def _cue_auto_bind(self, path, query):
-        """**只跟随已装载的那张码表**（用户 2026-10-30：「灰掉的不会应用到演出的扫描对齐中」）。
+        """**逐层**跟随各自已装载的码表（用户 2026-10-30：「灰掉的不会应用到演出的扫描对齐中」）。
 
-        规则（与旧版的差别在第 3 条，这是本次改动的全部意义）：
-          1. 已装载表 + 曲目属于它     → 只重建运行时（`_cue_rebind_track`，不关解码器）
-          2. 已装载表 + 曲目不属于它   → **停用编排**（`_cue_unbind_track`），**不换表**
-          3. **没装载任何表**          → **不自动装**（旧版会遍历全库挑一张装上）
+        规则与旧版一致，只是从"全局一张表"变成"每个码表图层一张表"：
+          1. 已装表 + 曲目属于它     → 只重建该层运行时（`_cue_rebind_track`，不关解码器）
+          2. 已装表 + 曲目不属于它   → **停用该层编排**（`_cue_unbind_track`），**不换表**
+          3. **该层没装表**          → **不自动装**（旧版会遍历全库挑一张装上）
           4. 不再写 `cfg["cue"]["prefer"]`：没有"自动挑表"这一步了
              （`choose_sheet()` 仍供码表页的手动多选使用）
 
         为什么必须改：旧版第一行是 `hits = self.cue_sheets_for_track(**query)` ——
         **全库遍历所有码表**，命中就 `set_cue_sheet()`。曲库里躺 5 张表的歌时，
         放一首只属于"灰表"的歌，那张表会被自动装上并接管画面 ⇒ 演出中随时可能
-        被别的表抢走对齐，现场不可控（用户原话见上）。
+        被别的表抢走对齐，现场不可控。多图层下更没有理由让 A 层的歌去动 B 层。
 
         ⚠ 代价（用户已知并接受）：忘记在码表页装载/绑定曲目时，放歌**没有码表编排
           画面**，走普通能量驱动的自动切换。码表页「装载 / 绑定曲目」是唯一表来源。
         """
-        if getattr(self, "_cue_sheet", None) is None:
-            return False                       # 3. 没表 ⇒ 不自动装（严格隔离）
-        _same, _tr = self._cue_match_track_local(query)
-        if _same:
-            return True                        # 1a. 表与曲目都对 ⇒ 什么都不做
-        if _tr is not None:
-            return self._cue_rebind_track(_tr)  # 1b. 同一张表内换曲目
-        # 2. 这首歌不属于当前表 ⇒ 停用编排，绝不拿上一首的去对这首
-        self._cue_unbind_track()
-        return False
+        live = [l for l in self._cue_runtime_layers()
+                if getattr(self._cue_state(l), "sheet", None) is not None]
+        if not live:
+            return False                       # 3. 每层都没表 ⇒ 不自动装（严格隔离）
+        any_ok = False
+        for lay in live:
+            _same, _tr = self._cue_match_track_local(query, layer=lay)
+            if _same:
+                any_ok = True                  # 1a. 表与曲目都对 ⇒ 什么都不做
+                continue
+            if _tr is not None:
+                if self._cue_rebind_track(_tr, layer=lay):
+                    any_ok = True              # 1b. 同一张表内换曲目
+                    self._cue_health("码表图层「%s」认到曲目：%s"
+                                     % (getattr(lay, "name", "?") or "?",
+                                        str(getattr(getattr(_tr, "identity", None),
+                                                    "title", "?") or "?")))
+                continue
+            # 2. 这首歌不属于这一层绑的表 ⇒ 停用该层编排，绝不拿上一首的去对这首
+            # ★ 2026-12-01：已经静默的层（对账时卸过 track）不再重复记日志 ——
+            #   多层各绑一张表是正常配置，放另一层的歌不是错误，别刷告警。
+            _had_track = getattr(self._cue_state(lay), "track", None) is not None
+            self._cue_unbind_track(layer=lay)
+            if _had_track:
+                self._cue_health("码表图层「%s」停用编排：这首歌不属于本层码表（%s）"
+                                 % (getattr(lay, "name", "?") or "?",
+                                    os.path.basename(str(getattr(
+                                        self._cue_state(lay), "path", "") or "")) or "-"))
+        return any_ok
 
-    def _cue_unbind_track(self):
-        """停用当前**曲目**的编排（**不卸表**）：表还挂着，等下一首属于它的歌。
+    def _cue_unbind_track(self, layer=None):
+        """停用**某个图层当前曲目**的编排（**不卸表**）：表还挂着，等下一首属于它的歌。
 
-        为什么单独一个方法：`clear_cue_sheet()` 会把该图层的码表解码器全关掉
-        （下次重开要 70~690ms 首帧黑），而"这首不在本表里"只是暂时没词，
+        为什么单独一个方法：清整层（`clear_cue_sheet(layer=...)`）会关掉该层的
+        码表解码器（下次重开要 70~690ms 首帧黑），而"这首不在本表里"只是暂时没词，
         表本身还是演出中的那张 ⇒ 只清曲目运行时，不动表与素材。
 
         清的全是**曲目级**状态，与 `_cue_rebind_track()` 的复位项对齐（铁律 11：
-        新增状态必须有 ≥2 处独立复位 —— 这里与 `set/clear_cue_sheet`、`__init__` 三处）。
+        新增状态必须有 ≥2 处独立复位）。
+        """
+        st = self._cue_state(layer)
+        try:
+            st.track = None
+            st.bound_cache = None
+            st.rt = None
+            st.bad_song_n = 0
+            st.bad_song_t = 0.0
+        except Exception:                                         # noqa: BLE001
+            pass
+        try:
+            if st.policy is not None:
+                st.policy.reset()
+        except Exception:                                         # noqa: BLE001
+            pass
+        self._cue_refresh_mirror()
+        return True
+
+    def _cue_pos_trusted(self, sid, off, now, ref_t=None):
+        """码表**首次定位**前的「位置可信」闸门：防离群识别偏移把码表整段带飞。
+
+        背景（2026-12-01 现场，用户：歌才放到第 2~8 秒，副屏「测试11」层就出画）：
+          指纹在歌开头偶发**离群 offset**——实测 191.84 / 191.89 / 430.03 秒，而同窗
+          chroma 复核分只有 0.16~0.22（正常命中 ≥0.65）。`CuePositionTracker` 的
+          **首次锁定**直接采用 offset，于是 `pb≈447~475 拍`，恰好落进《揽月》BGA 的
+          窗口（at_beats 446.86~778.07）⇒ 提前出画约 6 秒；等 `CUE_SEEK_DEBOUNCE`
+          的远跳纠正回来，用户已经看到"歌刚开始就放副歌画面"。
+
+        判据（与 `_grid_observe()` 的首次锁定同一思路，见 GRID_CONSIST_*）：
+          在最近 `CUE_LOCK_HIST` 个识别窗里，存在一对窗口 (t1,off1),(t2,off2) 满足
+            |(off2-off1) - dt*rate| <= CUE_LOCK_CONSIST_TOL + CUE_LOCK_CONSIST_SLOPE*dt
+          即：**原曲时间轴在按挂钟速率推进** ⇒ 这组偏移是真的。
+          离群值（真值 5s 却报 191s）与任何相邻窗都差 180s 以上，永远配不上。
+          · 同一识别窗（`recognized_t` 不变）的 0.2s 轮询复用上次结论，不重复计数；
+          · 窗间隔 > `CUE_LOCK_MAX_DT` ⇒ 不配对（识别断档 / seek，旧锚不可信）；
+          · offset 不前进（暂停、向后 seek）⇒ 暂时不锁定（码表静默，恢复推进后 1~2 窗内锁定）。
+
+        只影响**尚未锁定这首歌**的阶段（调用方用 `sid != _cue_pos_song` 判）；已锁定曲目
+        上的离群样本仍由 tracker 自己的远跳判据消化，不在此处拦截。
+        未可信时调用方**不喂 tracker**、码表静默 —— 静默 2~4 秒远好于画错 6 秒。
         """
         try:
-            self._cue_track = None
-            self._cue_bound_cache = None
-            self._cue_rt = None
-            self._cue_bad_song_n = 0
-            self._cue_bad_song_t = 0.0
-        except Exception:                                        # noqa: BLE001
-            pass
+            sid = int(sid)
+        except (TypeError, ValueError):
+            return False
         try:
-            if getattr(self, "_cue_policy", None) is not None:
-                self._cue_policy.reset()
-        except Exception:                                        # noqa: BLE001
-            pass
-        return True
+            off = float(off)
+        except (TypeError, ValueError):
+            return False
+        if sid < 0 or off < 0.0:
+            self._cue_lock_hist = []
+            return False
+        try:
+            rt = float(ref_t or 0.0)
+        except (TypeError, ValueError):
+            rt = 0.0
+        try:
+            now = float(now or 0.0)
+        except (TypeError, ValueError):
+            now = 0.0
+        if rt <= 0.0:
+            rt = now                       # 缺识别时间戳 ⇒ 用轮询时刻去重/计间隔
+        _rate = 1.0
+        try:
+            _rate = float(getattr(self._cue_pos_tracker, "rate", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            _rate = 1.0
+        if not (0.5 <= _rate <= 2.0):
+            _rate = 1.0
+        hist = list(getattr(self, "_cue_lock_hist", None) or [])
+        if hist and hist[0][0] != sid:
+            hist = []                      # 换歌：旧歌的窗全部作废
+        if hist and rt <= float(hist[-1][2]) + 1e-6:
+            # 同一识别窗（0.2s 轮询会重复看到它）：不重复入队，结论按现有窗口重算
+            self._cue_lock_hist = hist
+        else:
+            hist.append((sid, off, rt))
+            if len(hist) > CUE_LOCK_HIST:
+                del hist[0:len(hist) - CUE_LOCK_HIST]
+            self._cue_lock_hist = hist
+        ok = False
+        for _i in range(len(hist) - 1):
+            for _j in range(_i + 1, len(hist)):
+                dt = float(hist[_j][2]) - float(hist[_i][2])
+                if not (0.05 < dt <= CUE_LOCK_MAX_DT):
+                    continue
+                _diff = (float(hist[_j][1]) - float(hist[_i][1])) - dt * _rate
+                if abs(_diff) <= CUE_LOCK_CONSIST_TOL + CUE_LOCK_CONSIST_SLOPE * dt:
+                    ok = True
+        return ok
 
     def _cue_auto_position(self):
         """低频轮询指纹识别结果 → 拍位（**0.2s 一次，绝不进 `_compose`**）。
@@ -7067,6 +8100,7 @@ class AutoVJEngine(QObject):
             except Exception:                                # noqa: BLE001
                 pass
             self._cue_pos_song = -1
+            self._cue_sid = -1
             self._cue_diag(-1, 0, off, "lost", None, now)
             self.set_cue_position(None, "fp")
             return ("lost", None)
@@ -7152,9 +8186,31 @@ class AutoVJEngine(QObject):
                 _off_feed = float(off) + _lat * max(0.5, min(2.0, float(trk.rate or 1.0)))
             except (TypeError, ValueError):
                 _off_feed = off
+        # ★★★ 2026-12-01（回归修复：歌才放到 2~8 秒，副屏「测试11」层就把《揽月》BGA 画了）：
+        #   指纹偶发**离群 offset**（现场实测 191.84 / 191.89 / 430.03 秒，真值 2~8 秒），
+        #   tracker 首次锁定直接采信 ⇒ pb≈447~475 拍正好落进 BGA 窗（446.9 起）⇒ 提前出画
+        #   约 6 秒。修法：**还没锁定这首歌**时，位置必须由两个独立识别窗互相印证才建立
+        #   （`_cue_pos_trusted`，判据同 `_grid_observe`）。未印证 ⇒ 本帧不喂 tracker、
+        #   码表静默（why=no_pos），而不是画错误内容。已锁定曲目不受影响（HOLD_N/freewheel）。
+        if sid >= 0 and int(sid) != int(getattr(self, "_cue_pos_song", -1) or -1):
+            if not self._cue_pos_trusted(sid, off, now, _t_rec):
+                self._cue_sid = int(sid)
+                self._cue_diag(sid, votes, off, "sync", None, now)
+                # 静默：不接管位置（`src` 用独立值，避免被 tick 当成自动拍位换算）
+                self.set_cue_position(None, "fp_sync")
+                return ("sync", None)
         status, pb, song = trk.feed(sid, _off_feed, votes, now, beat_len=bl)
+        # ★ 2026-12-01：记住"此刻认到的歌"—— 按层护栏/按层静默只看这一份，
+        #   不再全层共用"第一个有 track 的层"。短暂丢票（hold/lost）期间 tracker
+        #   仍保留旧 song_id ⇒ 已锁定的层继续参与（沿用 HOLD_N 窗口），恢复后无缝继续。
+        if song is not None and song >= 0:
+            try:
+                self._cue_sid = int(song)
+            except (TypeError, ValueError):
+                pass
         if status in ("ok", "switch") and song != self._cue_pos_song:
             self._cue_pos_song = song
+            self._cue_bind_tries = 0
             q = self._cue_track_query(path) if path else {}
             # ★ 本机没有这个文件（= 码表包里带来的指纹 ⇒ 合成 id，`_cue_song_path` 返回 ""）：
             #   改用 `cfg["cue"]["fp_songs"]` 反查认歌参数，再走**同一个** `_cue_auto_bind()`。
@@ -7172,6 +8228,15 @@ class AutoVJEngine(QObject):
                         bl = nb
                         trk.set_beat_len(nb)
                         pb = trk.pos_beats_at(now)
+            # ★ 2026-12-01（事故现场：canwe 层 track 一直挂着旧歌 ⇒ 揽月全被护栏拒）：
+            #   换歌时即使 `q` 为空也要用**认到的 sid** 对账，卸掉绑着别的歌的层的 track。
+            #   卸表保留：放回本层表里那首时，下一次换歌会重新绑上（见下方重试）。
+            #   护栏本身已改为**各层并集**（`_cue_accept_ids()`）：任意一层认这个 sid ⇒
+            #   位置合法，其余层在 `_cuesheet_tick` 里按层静默（`why=other`）。
+            try:
+                self._cue_reconcile_tracks(song)
+            except Exception:                                # noqa: BLE001
+                pass
         # ★★ 认错歌的护栏（用户 2026-10-17 追问「识别错了怎么办」）：
         #   指纹偶尔会认成另一首歌（重复段落 / 翻唱 / 同一首的不同版本）。若照跟，绘出来的
         #   位置是**那首歌**的秒数，码表会整段乱跳。这里要求"识别到的 song_id 必须**属于**
@@ -7184,10 +8249,17 @@ class AutoVJEngine(QObject):
         # ★★ 2026-10-17（铁律 0）：**已认出歌但表/曲目仍未绑上** ⇒ 每 2s 重试一次。
         #   一次绑定失败（包刚移动/索引未就绪/瞬时异常）不能永久停 —— 否则用户看到
         #   `sheet=1 track=None rt=0` 一直不动，且没有任何日志。
-        if (song >= 0 and self._cue_rt is None and status != "lost"
+        # ★ 2026-12-01：条件从"所有层都没有 runtime"改成"**任一层**没绑上"（另一层有
+        #   runtime 时旧条件永远不重试 ⇒ canwe 层的 sticky track 再也纠不回来），
+        #   并给每次换歌最多 3 次机会（成功/换歌清零），避免永远绑不上的层每 2s 刷日志。
+        if (song >= 0 and self._cue_layers_need_bind() and status != "lost"
+                and int(getattr(self, "_cue_bind_tries", 0) or 0) < 3
                 and now >= float(getattr(self, "_cue_rebind_t", 0.0) or 0.0)):
             self._cue_rebind_t = now + 2.0
-            _q2 = self._cue_track_query(path) if path else self._cue_track_query_by_sid(song)
+            self._cue_bind_tries = int(getattr(self, "_cue_bind_tries", 0) or 0) + 1
+            _q2 = self._cue_track_query(path) if path else {}
+            if not _q2:
+                _q2 = self._cue_track_query_by_sid(song)
             if _q2:
                 self._cue_auto_bind(path, _q2)
         pb = self._cue_accept_pos(sid, pb)
@@ -7200,16 +8272,27 @@ class AutoVJEngine(QObject):
                 self._cue_fw_rate = float(rate) if rate and rate > 0 else 1.0
             except (TypeError, ValueError):
                 self._cue_fw_pos = None
-        elif (getattr(self, "_cue_fw_pos", None) is not None and self._cue_rt is not None
-                and self._cue_track is not None):
+            # 记下产出这个拍位用的全局拍长（tick 按层换算用；见 `_cue_pos_bl`）
+            try:
+                self._cue_pos_bl = float(bl or 0.0)
+            except (TypeError, ValueError):
+                self._cue_pos_bl = 0.0
+        elif (getattr(self, "_cue_fw_pos", None) is not None
+                and self._cue_any_runtime() and self._cue_any_track()):
             _dt = now - float(self._cue_fw_t or 0.0)
             # ★ 释放条件只有三个（等于"真丢了"）：没歌/换歌、静音太久、超过滑行上限。
             #   只要还是同一首、还有声音 ⇒ **继续滑行**，绝不因为"识别卡了几秒"就卸画面。
+            # ★ 2026-12-01：短暂 lost（`sid` 掉到 -1 但上一首已锁定、还有声音）也继续
+            #   滑行 —— 现场"识别抖一下码表就没了"的另一个来源；真没声音在前面 2s
+            #   静音分支就 return 了，所以这里不会无限跟。
             _silent = _f(getattr(st, "silent_sec", None), 0.0)
-            _alive = (sid >= 0) and (_silent <= 3.0) and (_dt <= CUE_FREEWHEEL_MAX)
+            _last_sid = int(getattr(self, "_cue_sid", -1) or -1)
+            _alive = ((sid >= 0 or _last_sid >= 0) and (_silent <= 3.0)
+                      and (_dt <= CUE_FREEWHEEL_MAX))
             if _alive:
                 _bl = self._cue_pos_beat_len() or 1.0
                 pb = float(self._cue_fw_pos) + _dt * float(self._cue_fw_rate or 1.0) / _bl
+                self._cue_pos_bl = float(_bl)
                 _fw = True
             else:
                 self._cue_fw_pos = None      # 真丢 ⇒ 允许卸画面
@@ -7229,68 +8312,44 @@ class AutoVJEngine(QObject):
                 return True
         return False
 
-    def _rebuild_cue_media_snap(self, sheet):
-        """按码表包重建 `_cue_media_snap` + `_cue_thumb_snap`（装表时调用一次）。
+    def _rebuild_cue_media_snap(self, sheet, layer=None):
+        """按码表包重建**某图层**的素材/缩略图快照并返回 `st.media_snap`。
 
-        ⚠ 顺序取**包内 `sheet.media` 的顺序**并按路径去重 —— 同一个素材在多个片段里
-          复用是常态，不去重会出现一堆重复格子。
-        ⚠ 这里同时清空 `_cue_active_snap`：刚装上表时 nothing is playing yet。
-        ★★★ 2026-11-06（用户：「素材缩略图不是已经打包在码表导出包里面了吗」）：
-          是 —— `.ercue` 里有 `thumbs/<clip_id>.png`，`cuesheet.load()` 已经幂等解到
-          `<包>.thumbs/` 并填好 `sheet.thumbs`。所以这里顺手建一张
-          `{素材路径(normcase): 缩略图 png 路径}` 快照，图层行**直接用包内小图**，
-          不再去解码视频重新生成（那样又慢、又可能和码表里看到的不是同一帧）。
-          老包没有 `thumbs/` ⇒ 快照为空 ⇒ 退回"后台补生成"（行为不变）。
+        ⚠ 顺序取包内 `sheet.media` 顺序并按路径去重（见 `_build_cue_snaps`）。
         """
-        out, thumbs, seen = [], {}, set()
-        media = (getattr(self, "_cue_media", None) or {})
-        for m in (getattr(sheet, "media", None) or []):
-            cid = str(getattr(m, "clip_id", "") or "")
-            p = media.get(cid)
-            if not p:
-                continue
-            k = os.path.normcase(str(p))
-            if k in seen:
-                continue
-            seen.add(k)
-            out.append(str(p))
-            try:
-                tp = str(sheet.thumb_path(cid) or "")
-                if tp and os.path.isfile(tp):
-                    thumbs[k] = tp
-            except Exception:                                     # noqa: BLE001
-                pass
-        self._cue_media_snap = tuple(out)
-        self._cue_thumb_snap = thumbs
-        self._cue_active_snap = frozenset()
-        return self._cue_media_snap
+        st = self._cue_state(layer)
+        st.media_snap, st.thumb_snap = self._build_cue_snaps(sheet, st.media)
+        st.active_snap = frozenset()
+        self._cue_refresh_mirror()
+        return st.media_snap
 
-    def cue_thumb_map(self):
+    def cue_thumb_map(self, layer=None):
         """码表包内自带的素材缩略图：`{素材路径(normcase): png 绝对路径}`。
 
-        只读一次引用（`_rebuild_cue_media_snap` 整体替换，绝不原地改）⇒ 无需加锁
-        （铁律 13）。返回副本，调用方随便用。
+        `layer` 给定 ⇒ 这个图层装的那张表的缩略图；`None` ⇒ 聚合镜像（老调用兼容）。
         """
-        d = getattr(self, "_cue_thumb_snap", None)
+        # ★ layer 给定时读 CueLayerState 的槽名 `thumb_snap`；None 才读聚合镜像 `_cue_thumb_snap`。
+        d = (self._cue_state(layer).thumb_snap if layer is not None
+             else getattr(self, "_cue_thumb_snap", None))
         return dict(d) if isinstance(d, dict) else {}
 
-    def cue_media_paths(self):
-        """码表图层要显示在行里的素材路径（按**码表包内顺序**去重）。
+    def cue_media_paths(self, layer=None):
+        """码表包内的素材路径（**包内顺序**，已去重）。
 
-        ★★★ 2026-11-06（用户：「码表图层在右边把这个码表里面缩略图显示出来」）：
-          码表图层的素材来自 `.ercue` 包，**不在** `lay.clips` 里 —— 所以这一行的素材格
-          一直是空的。这里返回装表时算好的**无锁快照**（`_cue_media_snap`）。
-        ⚠ 只读一次引用赋值，不遍历任何"可能正在变"的结构（铁律 13）。
+        `layer` 给定 ⇒ 这个图层装的那张表的素材；`None` ⇒ 聚合镜像（老调用兼容）。
         """
-        return list(getattr(self, "_cue_media_snap", ()) or ())
+        st = self._cue_state(layer) if layer is not None else self
+        d = getattr(st, "media_snap", None)
+        return list(d) if d else []
 
-    def cue_active_media(self):
-        """此刻**正在使用**的码表素材路径集合（已 normcase，供格子打黄底）。
+    def cue_active_media(self, layer=None):
+        """当前正在画的素材路径（normcase 集合）。
 
-        数据源是 `_cuesheet_tick` 每帧整体赋值的 `_cue_active_snap`（frozenset 赋值在 GIL
-        下原子），GUI 侧不会看到"半更新"的中间态。
+        `layer` 给定 ⇒ 该层；`None` ⇒ **所有层并集**（老调用兼容）。
         """
-        return set(getattr(self, "_cue_active_snap", frozenset()) or ())
+        st = self._cue_state(layer) if layer is not None else self
+        d = getattr(st, "active_snap", None)
+        return frozenset(d or ())
 
     def _cue_set_active(self, lay, paths):
         """把该层缓存里的播放器按需激活（**两个缓存都必须遍历**）。
@@ -7344,7 +8403,6 @@ class AutoVJEngine(QObject):
             except Exception:                                      # noqa: BLE001
                 return 1.0
         return 0.0
-        return 0.0
 
     def set_cue_seek_profile(self, name):
         """设置「定位档位」：`auto` / `conservative` / `off`（立即生效，并落盘）。
@@ -7360,11 +8418,15 @@ class AutoVJEngine(QObject):
             self.cfg.save()
         except Exception:                                        # noqa: BLE001
             pass
-        pol = getattr(self, "_cue_policy", None)
-        if pol is not None:
+        # ★ 2026-12-01：每层一个策略实例 ⇒ 逐层改
+        pols = [getattr(self, "_cue_policy", None)]
+        pols += [st.policy for _l, st in self._cue_all_states()]
+        for pol in pols:
+            if pol is None:
+                continue
             try:
                 pol.cfg["seek_profile"] = n
-            except Exception:                                    # noqa: BLE001
+            except Exception:                                # noqa: BLE001
                 pass
         return n
 
@@ -7393,104 +8455,156 @@ class AutoVJEngine(QObject):
             pass
 
     def _cuesheet_tick(self, snap=None):
-        """每帧：把「当前拍位」解释成「每个码表图层此刻该显示什么」—— **只算，不画**。
+        """每帧：把「当前拍位」解释成**每个码表图层各自**该显示什么 —— 只算，不画。
 
-        三个"不接管"条件（任一 ⇒ 清空 `cs_states`，退回普通图层行为）：
-          ① 没有装载码表 / 没认到曲目（`_cue_rt is None`）；
+        ★ 2026-12-01：码表状态每图层一份（`CueLayerState`）⇒ 每个码表图层用**自己的**
+          `CueRuntime` 推进自己的片段序列、自己的解码器与 seek 策略；**共用的只有位置源**
+          （同一场演出、同一首歌、同一个拍位）。旧实现把同一份 `states` 赋给所有码表
+          图层 ⇒ 多屏时后装的表把前面屏幕的顶掉。
+
+        逐层的"不接管"条件（任一 ⇒ 该层清空 `cs_states`，退回普通图层行为）：
+          ① 该层没装表 / 没认到曲目（`st.rt is None`）；
           ② 没有可靠拍位（`_cue_pos_beats is None`）—— 宁可不画，也绝不猜位置；
-          ③ 没有可见的码表图层（小眼睛关掉 ⇒ 连算都不算）。
-        **零副作用**：只调纯逻辑 `CueRuntime.update()`，不建解码器、不 seek、不做 IO（那些是 S6 的事）。
-        **异常安全**：内部任何异常都不冒泡（否则一帧崩=全线崩）⇒ 限流记一条 + 本帧清空 +
-        下一帧继续尝试（不做永久关闭）。
+          ③ 该层不可见（小眼睛关掉 ⇒ 连算都不算）。
+        **零副作用**：只调纯逻辑 `CueRuntime.update()`，不建解码器、不 seek、不做 IO
+        （那些是 S6 的事）。异常只清空**出错的那一层**（不连累别的层），限流记一条。
         """
         lays = [l for l in self.layers if getattr(l, "is_cuesheet", False)]
         if not lays:
             return                                    # ★ 没有码表图层：零成本直接返回
-        vis = [l for l in lays if getattr(l, "visible", True)]
-        rt = self._cue_rt
-        pos = self._cue_pos_beats
-        # ★★★ 2026-10-18（用户："识别的延迟问题，给码表层演出加 0.5s 的提前"）
-        #   放在这里（`update()` 的唯一入口）而不是位置层：
-        #     · 这里的 `rt.beat_len` 一定可用（退化 0 的情况已排除），换算准确；
-        #     · 只影响"演出"（选片段 + play_sec + 播放器落点），不污染位置层的误差计算。
-        #   要调就改 `CUE_LEAD_SEC`（秒）。
-        if pos is not None:
-            try:
-                _bl1 = float(getattr(rt, "beat_len", 0.0) or 0.0)
-                if _bl1 > 1e-6:
-                    pos = float(pos) + float(CUE_LEAD_SEC) / _bl1
-            except (TypeError, ValueError):
-                pass
+        pos0 = self._cue_pos_beats
+        # ★ 2026-10-18：把**输入音乐的播放速率**一并传进去 —— 码表把播放器倍速写成
+        #   `it.speed × 它`，于是"位置源"和"播放器"共用同一个时间基，音乐降速/变速时
+        #   不会结构性越差越远（详见 `CueRuntime.update` 里的注释）。取不到就是 1.0。
+        _r = 1.0
+        try:
+            # ⚠ 必须 `getattr(self, "_cue_pos_tracker", None)` 两层取：直接写
+            #   `getattr(self._cue_pos_tracker, ...)` 在桩对象上没有该属性时仍会抛。
+            _trk = getattr(self, "_cue_pos_tracker", None)
+            _r = float(getattr(_trk, "rate", 1.0) or 1.0)
+        except (TypeError, ValueError, AttributeError):
+            _r = 1.0
+        _fw = bool(getattr(self, "_cue_fw_on", False))
         # ★ 2026-10-18（真机联调）：记住"本帧为什么没接管"，供 `_cue_diag` 输出。
-        #   码表图层**闪出普通图层**只有三条路径：没表 / 没位置 / 没可见层。
-        #   不把这条记下来，现场只能看到 `sub=0`，分不清是哪一种。
-        if rt is None:
-            self._cue_tick_why = "no_rt"
-        elif pos is None:
-            self._cue_tick_why = ("no_pos_fw" if getattr(self, "_cue_fw_on", False)
-                                  else "no_pos")
-        elif not vis:
-            self._cue_tick_why = "hidden"
-        else:
-            self._cue_tick_why = ""
-        if rt is None or pos is None or not vis:
-            for lay in lays:
+        why = ""
+        any_on = False
+        # ★ 2026-12-01：位置源只存"拍位"这一种单位，但每张表可以有**自己的拍长**。
+        #   仅当拍位是**自动跟拍**产出的（`src == "fp"`，见 `_cue_auto_position` 记的
+        #   `_cue_pos_bl`）才换算：`pos_beats × _cue_pos_bl` = 已播秒数 ⇒ 再除以本层
+        #   `rt.beat_len` 得本层拍位。两层 bpm 不同也各自对得上（现场 canwe / 测试11
+        #   就是两张不同 bpm 的表）。手动起拍（`wallclock`）/探针工具直接喂的位置按
+        #   1:1 消费，保持旧行为（它们喂的本来就是目标层自己的拍位）。
+        _bl_g = 0.0
+        if str(getattr(self, "_cue_pos_src", "") or "") == "fp":
+            try:
+                _bl_g = float(getattr(self, "_cue_pos_bl", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                _bl_g = 0.0
+            if _bl_g <= 1e-6:                     # 老路径/桩：退回当前 lead 拍长
+                _bl_g = float(self._cue_pos_beat_len() or 1.0)
+        for lay in lays:
+            st = self._cue_state(lay)
+            rt = st.rt
+            states = []
+            on = False
+            st.tick_pos = None
+            # 逐层"本帧不接管"的原因（`layers=` 段逐层输出；全局 why 只取第一个，
+            # 与旧行为一致，兼容既有日志解析）。
+            if not getattr(lay, "visible", True):
+                lw = "hidden"
+            elif self._cue_layer_foreign_song(lay):
+                # ★ 2026-12-01：别的层正在放的歌不属于本层码表 ⇒ 本层正常静默。
+                #   不拿本层 track 当护栏、不记错误告警（换歌瞬间常见）。
+                lw = "other"
+            elif pos0 is None:
+                # `fp_sync` = 首次定位/换歌定位的「可信确认」窗口（见 _cue_pos_trusted）：
+                # 位置尚未确认，码表按设计静默；与真正的「没有位置」区分开，避免误读成 no_pos 故障。
+                if _fw:
+                    lw = "no_pos_fw"
+                elif str(getattr(self, "_cue_pos_src", "") or "") == "fp_sync":
+                    lw = "sync"
+                else:
+                    lw = "no_pos"
+            elif rt is None:
+                lw = "no_rt"
+            else:
+                lw = ""
+            st.tick_why = lw or "-"
+            if lw:
+                why = why or lw
+            if not lw:
+                # ★★★ 2026-10-18（用户："识别的延迟问题，给码表层演出加 0.5s 的提前"）
+                #   放在这里（`update()` 的唯一入口）而不是位置层：
+                #     · 本层 `rt.beat_len` 一定可用（退化 0 的情况已排除），换算准确；
+                #     · 只影响"演出"（选片段 + play_sec + 播放器落点），不污染位置层。
+                #   要调就改 `CUE_LEAD_SEC`（秒）。
+                try:
+                    _bl = float(getattr(rt, "beat_len", 0.0) or 0.0)
+                    if _bl > 1e-6:
+                        _scale = (_bl_g / _bl) if _bl_g > 1e-6 else 1.0
+                        _p = float(pos0) * _scale + float(CUE_LEAD_SEC) / _bl
+                    else:
+                        _p = float(pos0)
+                    st.tick_pos = _p
+                    states = rt.update(_p, rate=_r)
+                    st.jumped = bool(getattr(rt, "jumped", False))
+                    st.tick_fail = 0
+                    on = True
+                except Exception as e:                    # noqa: BLE001
+                    st.tick_fail = int(getattr(st, "tick_fail", 0) or 0) + 1
+                    st.jumped = False
+                    self._cue_health(
+                        "码表解释失败（图层 %s 连续 %d 次，已跳过本帧）：%s: %s"
+                        % (getattr(lay, "name", "?"), st.tick_fail,
+                           type(e).__name__, e))
+                    states = []
+                    on = False
+            if on:
+                # 每帧按"当前片段 + 过渡中片段 + 预加载的下一个"算活跃路径 ——
+                # 解码器有界的前提（见 `_cue_get_player` 的逐出逻辑）。
+                paths = {ps.clip_path for ps in states
+                         if getattr(ps, "active", False)
+                         and getattr(ps, "clip_path", "")
+                         and not getattr(ps, "missing", False)}
+                try:
+                    st.active_snap = frozenset(
+                        os.path.normcase(str(_pp)) for _pp in paths)
+                except Exception:                         # noqa: BLE001
+                    st.active_snap = frozenset()
+                lay.cs_states = states
+                lay.cs_active = True
+                self._cue_set_active(lay, paths)
+                any_on = True
+            else:
+                st.active_snap = frozenset()
                 if lay.cs_states:
                     lay.cs_states = []
                 lay.cs_active = False
-                self._cue_set_active(lay, set())   # ★ 不接管 ⇒ 全部失活（别让解码器白烧 CPU）
-            self._cue_active_snap = frozenset()    # ★ 快照同步清空（GUI 黄底随之熄灭）
-            return
+                self._cue_set_active(lay, set())   # 不接管 ⇒ 全失活（别让解码器白烧 CPU）
+        self._cue_tick_why = "" if any_on else why
+        # ★ 无锁快照（GUI 黄底）：所有层的并集，整体赋值（frozenset 在 GIL 下原子）。
         try:
-            # ★ 2026-10-18：把**输入音乐的播放速率**一并传进去 —— 码表把播放器倍速
-            #   写成 `it.speed × 它`，于是"位置源"和"播放器"共用同一个时间基，
-            #   音乐降速/变速时不会结构性越差越远（详见 `CueRuntime.update` 里的注释）。
-            #   取不到就是 1.0（与改动前逐值一致）。
-            _r = 1.0
-            try:
-                # ⚠ 必须 `getattr(self, "_cue_pos_tracker", None)` 两层取：
-                #   直接写 `getattr(self._cue_pos_tracker, ...)` 在桩对象上没有该属性时
-                #   仍然会抛 AttributeError（外层 getattr 的默认值救不了它）。
-                _trk = getattr(self, "_cue_pos_tracker", None)
-                _r = float(getattr(_trk, "rate", 1.0) or 1.0)
-            except (TypeError, ValueError, AttributeError):
-                _r = 1.0
-            states = rt.update(pos, rate=_r)
-            self._cue_jumped = bool(getattr(rt, "jumped", False))
-            self._cue_tick_fail = 0
-        except Exception as e:                                    # noqa: BLE001
-            # ★ 绝不冒泡：清空本帧 + 限流记一次 + 下帧继续试（不永久关）
-            self._cue_tick_fail = int(getattr(self, "_cue_tick_fail", 0) or 0) + 1
-            self._cue_jumped = False
-            self._cue_health("码表解释失败（连续 %d 次，已跳过本帧）：%s: %s"
-                             % (self._cue_tick_fail, type(e).__name__, e))
+            active = set()
             for lay in lays:
-                lay.cs_states = []
-                lay.cs_active = False
-            self._cue_active_snap = frozenset()   # ★ 解释失败 ⇒ 快照清空（界面不留假高亮）
-            return
-        on_any = bool(states)
-        # ★ 每帧按"当前片段 + 过渡中片段 + 预加载的下一个"算活跃路径 —— 解码器有界的前提
-        paths = {ps.clip_path for ps in states
-                 if getattr(ps, "active", False) and getattr(ps, "clip_path", "")
-                 and not getattr(ps, "missing", False)}
-        # ★ 无锁快照：GUI 图层行只读它来打黄底（见 `cue_active_media`）。
-        #   frozenset 整体赋值在 GIL 下原子 ⇒ 界面不会读到"半更新"的集合。
-        try:
-            self._cue_active_snap = frozenset(os.path.normcase(str(_p)) for _p in paths)
-        except Exception:                                         # noqa: BLE001
+                active |= set(self._cue_state(lay).active_snap)
+            self._cue_active_snap = frozenset(active)
+        except Exception:                                 # noqa: BLE001
             self._cue_active_snap = frozenset()
         # ★★★ 2026-10-18（用户："码表偶尔会突然消失零点几秒"）——**帧级暗场计时**。
-        #   为什么必须单独做：`_cue_diag` 是 **2s 一行**，抓不到"不出画持续了多久"
-        #   （88 个采样里那 1 行 `sub=3/0` 到底是 16ms 还是 400ms，完全看不出来）。
-        #   这里逐帧累计：码表本该出画（有 rt、有位置、层可见）但**没有任何子层在画**
-        #   的连续时长，记最大值 + ≥50ms 的次数。热路径只做几个浮点运算，无锁、无 IO。
+        #   逐帧累计"码表本该出画（有 rt、层可见）但没有任何子层在画"的连续时长，
+        #   记最大值 + ≥50ms 的次数。热路径只做几个浮点运算，无锁、无 IO。
         try:
             _now = time.perf_counter()
-            # "该出画却没出画"：表已装上（rt 有）、层可见，但没有任何子层在画。
-            # ⚠ 必须包含 `pos is None` 的情形 —— 那正是 `_cuesheet_tick` 提前 return、
-            #   把 `cs_states` 清空、码表层整块消失（= 切出普通图层）的路径。
-            _dark = bool(rt is not None and vis) and not on_any
+            _dark = False
+            for lay in lays:
+                if (getattr(lay, "visible", True)
+                        and getattr(self._cue_state(lay), "rt", None) is not None
+                        and not getattr(lay, "cs_active", False)
+                        # ★ 2026-12-01：本层码表**不含**当前这首歌 ⇒ 静默是正常的，
+                        #   不能算"码表消失"（否则双表时每次放另一层的歌都报暗场）。
+                        and not self._cue_layer_foreign_song(lay)):
+                    _dark = True
+                    break
             if _dark:
                 if getattr(self, "_cue_dark_t0", None) is None:
                     self._cue_dark_t0 = _now
@@ -7503,13 +8617,8 @@ class AutoVJEngine(QObject):
                         self._cue_dark_max = _dur
                     if _dur >= 0.05:          # 50ms 以上才计数（1~2 帧属正常过渡）
                         self._cue_dark_n = int(getattr(self, "_cue_dark_n", 0) or 0) + 1
-        except Exception:                                     # noqa: BLE001
+        except Exception:                                 # noqa: BLE001
             pass
-        for lay in lays:
-            on = bool(getattr(lay, "visible", True)) and on_any
-            lay.cs_states = states if on else []
-            lay.cs_active = on
-            self._cue_set_active(lay, paths if on else set())
 
     def _cue_item(self, lay, path, xform=None):
         """按路径取（并缓存）**真实 MediaItem**，并把码表的 `xform` 套上去。
@@ -7577,7 +8686,9 @@ class AutoVJEngine(QObject):
         except Exception:                                         # noqa: BLE001
             pass
 
-        pol = getattr(self, "_cue_policy", None)
+        pol = getattr(self._cue_state(lay), "policy", None)
+        if pol is None:
+            pol = getattr(self, "_cue_policy", None)
         st = None
         # ★★ 2026-10-17：**静态图/动图播放器没有 `position()`**（`ImagePlayer`），
         #   而 policy 每一步都要读它 ⇒ 旧写法每帧抛 AttributeError ⇒ 被下面的 except 吞掉
@@ -7695,16 +8806,24 @@ class AutoVJEngine(QObject):
         cache[ps.lyr_id] = img            # 只存引用，不拷贝（解码线程每帧产出新 QImage）
         return img
 
-    def _cue_sheet_view(self, W, H):
+    def _cue_sheet_view(self, W, H, lay=None):
         """码表画布在输出画布里的**等比 contain 区域** → `(w, h, ox, oy)`。
 
         ★ 2026-11-18：ERCUE 预览按码表自己的 `res_w/res_h` 做 cover/contain；
           ERAVJ 之前直接用输出画布尺寸 ⇒ 4:3/竖屏/2:1 码表在 16:9 输出上
           位置和裁切都会变。现在把码表子层画到同比例的子画布、居中留黑边，
           输出屏比例与码表一致时（w,h)==(W,H)，行为不变。
+        ★ 2026-12-01：按**该图层自己装的表**算比例（多图层各表可有不同画布）；
+          `lay=None` 时退回聚合镜像（老调用/测试替身兼容）。
         """
+        sheet = None
         try:
-            aw, ah = self._cue_sheet.aspect()
+            sheet = self._cue_state(lay).sheet if lay is not None else \
+                getattr(self, "_cue_sheet", None)
+        except Exception:                                         # noqa: BLE001
+            sheet = getattr(self, "_cue_sheet", None)
+        try:
+            aw, ah = sheet.aspect()
             ar = float(aw) / float(ah) if ah else 0.0
         except Exception:                                        # noqa: BLE001
             ar = 0.0
@@ -7720,6 +8839,25 @@ class AutoVJEngine(QObject):
         w2 = max(2, min(int(W), int(w2)))
         h2 = max(2, min(int(H), int(h2)))
         return w2, h2, (W - w2) // 2, (H - h2) // 2
+
+    def _cue_layer_for_screen(self, sid=""):
+        """该输出屏上的第一个码表图层（给 `_collect` 选 contain 比例用）；没有就 None。"""
+        want = str(sid or "")
+        fallback = None
+        for lay in (getattr(self, "layers", None) or []):
+            if not getattr(lay, "is_cuesheet", False):
+                continue
+            if fallback is None:
+                fallback = lay
+            if not want:
+                continue
+            try:
+                sc = self._layer_screen(lay)
+                if sc is not None and str(sc.get("id") or "") == want:
+                    return lay
+            except Exception:                                     # noqa: BLE001
+                continue
+        return fallback
 
     def _draw_cuesheet_layer(self, p, lay, W, H, snap, subtract_jobs):
         """把码表图层的所有激活子层画到画布上（按 z 升序 = 后画的在上）。
@@ -9236,6 +10374,7 @@ class AutoVJEngine(QObject):
         self._plan_rev_ready = -1
         self._latest_frame = None
         self._render_route_frames = {}
+        self._render_job_sids = set()
         for cli in clis:
             if cli is None:
                 continue
@@ -9274,6 +10413,61 @@ class AutoVJEngine(QObject):
         self._render_retry_at = now + 1.0
         return False
 
+    def _render_engine_frame_sids(self, specs=None):
+        """一屏一进程渲染时，引擎侧仍必须拿到成品整帧的屏 id 集合。
+
+        原生显示（`display>=0`）会让渲染子进程直接用 FBO 上屏，不再为该屏写
+        共享内存回传整帧（省一次 1080p 读回）。但原生接管并不等于引擎不再需要
+        这块屏的成品帧：NDI 路由由引擎发送；切分屏（`type="split"`）永远只按 uv
+        裁源屏成品帧、自己不渲染；Qt 输出窗也要整帧。2026-12-01 现场：主屏打开
+        「显示器输出」后主屏帧断供，切分屏 Spout 与预览一起冻住。
+        因此这里按「当前仍由引擎消费的帧」精确放开 capture，未使用的屏继续省读回。
+        """
+        need = set()
+        plan = getattr(self, "_out_cfg", None)
+        if not plan:
+            return need
+        for _sid in (getattr(self, "_display_route_ids", None) or ()):
+            if str(_sid or ""):
+                need.add(str(_sid))
+        staged = set(getattr(self, "_stage_spout_sids", None) or ())
+        staged |= set(getattr(self, "_render_job_sids", None) or ())
+        render = bool(getattr(self, "_render_active", False))
+        if specs is None:
+            try:
+                specs = self._route_specs()
+            except Exception:                                  # noqa: BLE001
+                specs = []
+        for _sid, _kind, _name, _sp, _nd in specs:
+            sid = str(_sid or "")
+            kind = str(_kind or "")
+            # 渲染子进程没有切分屏的合成任务，切分屏只能由引擎裁完再发。
+            engine_sends_sp = bool(_sp) and (sid not in staged
+                                             or (render and kind == "split"))
+            if _nd or engine_sends_sp:
+                need.add(sid)
+            if kind == "split":
+                # 切分屏没有自己的渲染任务；只有引擎仍要消费它的画面时（Spout/NDI/
+                # Qt 输出窗/演出台预览卡片）才需要源屏的成品帧，否则继续省读回。
+                if not (_sp or _nd or sid in need
+                        or getattr(self, "_route_thumb_consumers", False)):
+                    continue
+                try:
+                    _src = output_model.source_screen(
+                        plan, output_model.screen_by_id(plan, sid))
+                except Exception:                              # noqa: BLE001
+                    _src = None
+                _srcid = str((_src or {}).get("id") or "")
+                if not _srcid:
+                    try:
+                        _srcid = str(
+                            (output_model.main_screen(plan) or {}).get("id") or "")
+                    except Exception:                          # noqa: BLE001
+                        _srcid = ""
+                if _srcid:
+                    need.add(_srcid)
+        return need
+
     def _render_proc_tick(self, snap):
         """把当前场景写进共享内存并投给一屏一进程渲染器。成功返回 True。"""
         handoff = getattr(self, '_render_cpu_handoff', None)
@@ -9298,7 +10492,16 @@ class AutoVJEngine(QObject):
             _specs = self._route_specs()
         except Exception:                                      # noqa: BLE001
             _specs = []
+        # ★ 2026-12-01：原生显示接管某屏后，仍需为「引擎侧还要用到成品帧」的屏
+        #   保留回传（切分屏裁源屏、NDI、Qt 输出窗）。详见 _render_engine_frame_sids。
+        _need_sids = self._render_engine_frame_sids(_specs)
         t0 = time.perf_counter()
+        # ★ 2026-11-30（用户：多屏预览卡卡顿）：缩略图按 `ui.preview.fps` 独立
+        #   限流 —— 只有本 tick 到点时才让子进程读回缩略图；其余 tick 只发
+        #   整帧/Spout，预览卡不会再把发送阶段挤到 90~290ms。
+        _thumb_on = (bool(getattr(self, "_route_thumb_consumers", False))
+                     and not bool(getattr(self, "_gui_covered", False)))
+        self._thumb_gate = bool(_thumb_on and self._thumbs_due())
         all_ids = [str(getattr(l, "lid", "")) for l in self.layers]
         jobs = []
         try:
@@ -9313,7 +10516,8 @@ class AutoVJEngine(QObject):
                              "layers": self._main_screen_layers(),
                              "main": True, "display": bool(_md >= 0),
                              "capture": bool(getattr(self, "_single_out_full", False)
-                                             or _md < 0),
+                                             or _md < 0
+                                             or (_msid and _msid in _need_sids)),
                              "display_monitor": _md if _md >= 0 else 0,
                              "alpha": bool(getattr(self, "_alpha_out", False))})
             _hidden = set(getattr(self, "_hidden_sids", None) or ())
@@ -9341,7 +10545,7 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": sid, "screen": s, "canvas": cv,
                              "layers": self._out_layers_by_ids(ids),
                              "main": False, "display": bool(_sd >= 0),
-                             "capture": bool(_sd < 0),
+                             "capture": bool(_sd < 0 or sid in _need_sids),
                              "display_monitor": _sd if _sd >= 0 else 0,
                              "alpha": bool((getattr(self, "_screen_alpha", None)
                                             or {}).get(sid, False))})
@@ -9388,8 +10592,14 @@ class AutoVJEngine(QObject):
                     OW, OH = W, H
                 OW, OH = int(OW), int(OH)
 
+                # ★ 2026-11-30：缩略图尺寸跟 `ui.preview.res` 走（960/640/320 长边），
+                #   交给渲染子进程按目标尺寸读回；引擎侧不再二次缩放。
+                _tw, _th = (self._thumb_target_size(OW, OH)
+                            if self._thumb_gate else (0, 0))
+
                 try:
-                    cue_view = self._cue_sheet_view(W, H)
+                    cue_view = self._cue_sheet_view(
+                        W, H, self._cue_layer_for_screen(job.get("sid") or ""))
                 except Exception:                             # noqa: BLE001
                     cue_view = None
                 reasons = []
@@ -9412,8 +10622,8 @@ class AutoVJEngine(QObject):
                     # 主屏显示关闭时仍要合成并回传预览，只是不开原生窗。
                     "display": bool(job.get("display")),
                     "preview": bool(job["main"]),
-                    "thumbnail": (bool(getattr(self, "_route_thumb_consumers", False))
-                                  and not bool(getattr(self, "_gui_covered", False))),
+                    "thumbnail": bool(self._thumb_gate),
+                    "thumb_w": int(_tw), "thumb_h": int(_th),
                     "display_monitor": int(job.get("display_monitor") or 0),
                     "title": (("Easy Reality Output - "
                                + str((s or {}).get("name") or "输出"))
@@ -9506,6 +10716,9 @@ class AutoVJEngine(QObject):
                 self.native_display_changed.emit(self._gpu_native)
                 self._render_note("场景已恢复 GPU 合成")
             self._render_retry_at = 0.0
+            # 记录本 tick 已交给子进程的屏：这些屏的 Spout 由子进程直接发，引擎
+            # 不再重复建同名 SpoutOut（见 _send_multi_routes 的 staged 判定）。
+            self._render_job_sids = {str(sc.get("sid") or "") for sc in screens}
             self._gpu_stage_frames = int(getattr(self, "_gpu_stage_frames", 0)) + 1
             self._gpu_stage_ms = (time.perf_counter() - t0) * 1000.0
             _now = time.perf_counter()
@@ -9530,15 +10743,20 @@ class AutoVJEngine(QObject):
             #   GPU 子进程只有在 ndi/capture 时才写 sink；以前这里只给
             #   `_single_out_full` 轮询，多路窗口模式（display=-1）拿不到成品帧，
             #   输出窗就是黑的。现在只要存在 Qt 显示路由就轮询 sink。
+            _plan = getattr(self, "_out_cfg", None) or {}
             _need_full = bool(getattr(self, "_single_out_full", False)
                               or (getattr(self, "_display_route_ids", None) or set()))
-            try:
-                _plan = getattr(self, "_out_cfg", None) or {}
-                _need_full = _need_full or any(
-                    int((_s or {}).get("display", -2)) < 0
-                    for _s in (_plan.get("screens") or []))
-            except Exception:                              # noqa: BLE001
-                pass
+            if not _need_full:
+                # display=None（切分屏默认没有物理输出）按 -2 处理，等价「窗口模式」，
+                # 需要成品帧；以前 `int(None)` 抛异常被吞，结果取决于遍历顺序。
+                for _s in (_plan.get("screens") or []):
+                    try:
+                        _d = int((_s or {}).get("display", -2))
+                    except (TypeError, ValueError):
+                        _d = -2
+                    if _d < 0:
+                        _need_full = True
+                        break
             for _c in list((getattr(self, "_render_clients", None) or {}).values()):
                 try:
                     _th.update(_c.poll_thumbs() or {})
@@ -9549,15 +10767,73 @@ class AutoVJEngine(QObject):
                         _route_full.update(_c.poll_route_frames() or {})
                     except Exception:                  # noqa: BLE001
                         pass
-            if _th:
-                self._route_thumbs = _th
-                self._route_thumb_rev = int(getattr(self, "_route_thumb_rev", 0)) + 1
+            # 先用本 tick 的成品帧更新 `_render_route_frames`，下面的切分屏缩略图
+            # 与 `_send_multi_routes` 才能拿到同一帧。
             if _route_full:
                 self._render_route_frames = dict(_route_full)
                 self._display_frames = dict(_route_full)
                 _f = next(iter(_route_full.values()))
                 if _f is not None and not _f.isNull():
                     self._latest_output_frame = _f
+            # ★ 2026-12-01（用户现场：把切分屏绑到物理显示器后，那个输出窗全黑，
+            #   但同一块的 Spout 在 OBS 里正常）：
+            #   渲染子进程只为 `main`/`independent` 出 job，`type="split"` 没有
+            #   自己的成品帧 —— 只把 `_route_full` 拷进 `_display_frames` 时切分屏
+            #   的 sid 永远缺项，GUI 侧 `_on_display_windows_tick` 里
+            #   `frames.get(sid)` 是 None ⇒ 窗口建了却从不 `set_frame`。
+            #   Spout 侧不受影响，因为它走 `_send_multi_routes` 的
+            #   `_split_route_frame` 兜底。这里给「绑了物理显示器的切分屏」补一张
+            #   「源屏成品帧按 uv 裁切」，与 Spout 发送共用同一套裁剪。
+            #   合并而非整份替换：子进程只回传「有变化」的实体屏，切分屏这一帧
+            #   也不能被下一次整份替换抹掉（否则窗口逐帧闪黑）。
+            _disp_ids = set(getattr(self, "_display_route_ids", None) or ())
+            if _disp_ids:
+                _df = dict(getattr(self, "_display_frames", None) or {})
+                _df.update(_route_full)
+                for _sid in _disp_ids:
+                    try:
+                        _s = output_model.screen_by_id(_plan, _sid)
+                    except Exception:                  # noqa: BLE001
+                        _s = None
+                    if not _s or str(_s.get("type") or "") != "split":
+                        continue
+                    try:
+                        _sf = self._split_route_frame(_plan, _sid)
+                    except Exception:                  # noqa: BLE001
+                        _sf = None
+                    if _sf is not None and not _sf.isNull():
+                        _df[_sid] = _sf
+                self._display_frames = _df
+            # ★ 2026-11-30（用户：切分屏预览卡全黑）：渲染子进程只给
+            #   `main`/`independent` 出 job，`type="split"` 没有自己的帧和缩略图；
+            #   演出台输出页的每块屏卡片只读 `_route_thumbs` ⇒ 不在这里补一张，
+            #   那块卡片永远是黑的。切分屏 = 源屏成品帧按 uv 裁切，与路由发送同一套。
+            # ★ 2026-11-30（预览限流）：切分屏缩略图与实体屏同门槛 —— 只有本 tick
+            #   到点（`_thumb_gate`）才从成品帧裁一次；尺寸同样跟 `ui.preview.res`。
+            #   缺省 True：工具/测试夹具没有该属性时保持旧行为（每次都补图）。
+            if (bool(getattr(self, "_thumb_gate", True))
+                    and bool(getattr(self, "_route_thumb_consumers", True))
+                    and not bool(getattr(self, "_gui_covered", False))):
+                for _sid, _kind, _name, _sp, _nd in self._route_specs():
+                    if _kind != "split":
+                        continue
+                    try:
+                        _sf = self._split_route_frame(_plan, _sid)
+                        if _sf is not None and not _sf.isNull():
+                            _sw, _sh = thumb_target_size(
+                                getattr(self, "_preview_res", 1.0),
+                                _sf.width(), _sf.height())
+                            # 目标 ≥ 裁切尺寸时 `_preview_thumb` 只 copy，不放大。
+                            _th[_sid] = _preview_thumb(_sf, max(_sw, _sh))
+                    except Exception:                  # noqa: BLE001
+                        pass
+            if _th:
+                # 子进程只回传「本 tick 有变化」的屏；直接整份替换会让没变化的
+                # 卡片黑一帧（切分屏缩略图也会丢）。与上一份合并更稳。
+                _merged = dict(getattr(self, "_route_thumbs", None) or {})
+                _merged.update(_th)
+                self._route_thumbs = _merged
+                self._route_thumb_rev = int(getattr(self, "_route_thumb_rev", 0)) + 1
         except Exception:                                  # noqa: BLE001
             pass
         if cli is None:
@@ -9799,7 +11075,8 @@ class AutoVJEngine(QObject):
                     self._cp_cfg = None
                     return False
                 try:
-                    cue_view = self._cue_sheet_view(W, H)
+                    cue_view = self._cue_sheet_view(
+                        W, H, self._cue_layer_for_screen(job.get("sid") or ""))
                 except Exception:                             # noqa: BLE001
                     cue_view = None
                 desc = _collect(self, job["layers"], snap, W, H, cue_view=cue_view)
@@ -10109,6 +11386,17 @@ class AutoVJEngine(QObject):
         except (TypeError, ValueError):
             self._preview_res = 1.0
 
+    def set_thumb_fps(self, fps):
+        """输出页卡片缩略图的更新帧率（跟 `ui.preview.fps`，默认 30）。
+
+        ★ 2026-11-30：缩略图生成按这个值用单调时钟独立限流，不再跟 Spout/NDI
+          发送挤在同一 tick 里每帧都做；尺寸仍由 `set_preview_res` 决定。
+        """
+        try:
+            self._thumb_fps = max(5.0, min(60.0, float(fps)))
+        except (TypeError, ValueError):
+            self._thumb_fps = 30.0
+
     def set_gui_fps(self, fps):
         """GUI 发布帧率上限（预览面板可选 30/15）。
 
@@ -10200,7 +11488,14 @@ class AutoVJEngine(QObject):
             if str(plan.get("mode") or "multi") == "single":
                 return self._scene_unavailable("mode single")
             o = plan or {}
-            if o.get("ndi_enabled") or o.get("spout_enabled"):
+            # ★ 2026-11-30（用户：多屏模式下每块屏自己的 spout/ndi 才是开关，不看全局）：
+            #   活动配置里没有 `spout_enabled/ndi_enabled`（那是旧单路的 output 级字段，
+            #   由 `output_model.sync_legacy_output` 从主屏镜像而来）；多屏只按下面
+            #   逐屏 `spout`/`ndi` 判断。只有完全不带逐屏字段的旧计划才回退全局字段。
+            _per_screen = any(("spout" in sc or "ndi" in sc)
+                              for sc in (o.get("screens") or [])
+                              if isinstance(sc, dict))
+            if not _per_screen and (o.get("ndi_enabled") or o.get("spout_enabled")):
                 return self._scene_unavailable("legacy ndi/spout")
             for sc in o.get("screens") or []:
                 if sc.get("ndi") or sc.get("spout"):
@@ -10501,10 +11796,17 @@ class AutoVJEngine(QObject):
         #   不再走 "QImage → Spout 线程另开 GL 上下文"（那是 1080p 慢帧的来源）。
         _stage_sp = set()
         _maps = {}
-        if self._gpu_stage is not None or getattr(self, "_render_active", False):
+        _render_on = bool(getattr(self, "_render_active", False))
+        if self._gpu_stage is not None or _render_on:
             try:
                 for _sid, _kind, _name, _sp, _nd in self._route_specs():
                     if not _sp:
+                        continue
+                    if _render_on and str(_kind or "") == "split":
+                        # ★ 2026-12-01：一屏一进程渲染器只合成实体屏，没有切分屏
+                        #   任务；切分屏只能由引擎按 uv 裁源屏成品帧后自己发。若把
+                        #   它登记成「子进程直发」，引擎这一路就会被排除（且 sender
+                        #   被关掉），切分屏 Spout 直接哑火。
                         continue
                     if _kind == "combined":
                         # 单路时发送名属于主屏；渲染进程按主屏 sid 合成。
@@ -10994,12 +12296,9 @@ class AutoVJEngine(QObject):
             self._clear_canvas(cv)
             _cache[sid] = cv
             return cv
-        u0, v0, u1, v1 = screen.get("uv") or [0, 0, 1, 1]
-        sw, sh = source_frame.width(), source_frame.height()
-        sx = max(0, min(sw - 1, int(round(sw * float(u0)))))
-        sy = max(0, min(sh - 1, int(round(sh * float(v0)))))
-        tw = max(1, min(sw - sx, int(round(sw * (float(u1) - float(u0))))))
-        th = max(1, min(sh - sy, int(round(sh * (float(v1) - float(v0))))))
+        sx, sy, tw, th = split_crop_rect(screen.get("uv"),
+                                         source_frame.width(),
+                                         source_frame.height())
         # ⚠ 2026-11-10 真机回归：这里一度"优先用 screen['width'/'height'] 出图"，
         #   结果老配置里被写脏的 `w=47 / h=720`（UV 其实是全幅）直接把切分屏裁成
         #   一条 47 像素宽的竖条。**UV 才是权威**，尺寸只能由 UV 反算；
@@ -11032,6 +12331,86 @@ class AutoVJEngine(QObject):
         if t == "split":
             return self._split_frame(plan, s)
         return None
+
+    def _route_source_frame(self, plan, src):
+        """取源屏（主屏/独立屏）的成品帧：GPU 渲染走子进程回传帧，CPU 走合成画布。"""
+        sid = str((src or {}).get("id") or "")
+        if not sid:
+            return None
+        if getattr(self, "_render_active", False):
+            # 渲染模式下 CPU 画布不再合成（清空后一直透明），只能用子进程成品帧；
+            # 拿不到就返回 None，由调用方决定兜底，绝不把透明画布当画面发出去。
+            _f = self._render_route_frames.get(sid)
+            return _f if (_f is not None and not _f.isNull()) else None
+        try:
+            return self._route_frame(plan, sid, str((src or {}).get("type") or "main"))
+        except Exception:                                      # noqa: BLE001
+            return None
+
+    def _split_route_frame(self, plan, sid):
+        """切分屏的成品帧：源屏成品帧按本屏 `uv` 裁一块。
+
+        ★ 2026-11-30（用户：切分屏 Spout 收不到 / 预览黑）：渲染子进程只给
+          `main`/`independent` 出帧，`type="split"` 的屏没有自己的帧 ⇒ 路由发送
+          永远跳过、预览卡永远黑。切分屏的语义本来就是「源屏按 uv 裁切」，
+          所以在引擎侧用源屏成品帧现裁，发送和缩略图共用。
+        """
+        screen = output_model.screen_by_id(plan, sid)
+        if screen is None:
+            return None
+        try:
+            src = output_model.source_screen(plan, screen)
+        except Exception:                                      # noqa: BLE001
+            src = None
+        frame = self._route_source_frame(plan, src)
+        if frame is None:
+            # 源屏还没有成品帧（例如独立屏刚启动）：主屏兜底。
+            try:
+                _msid = str((output_model.main_screen(plan) or {}).get("id") or "")
+                if _msid:
+                    _mf = self._render_route_frames.get(_msid)
+                    if _mf is not None and not _mf.isNull():
+                        frame = _mf
+            except Exception:                                  # noqa: BLE001
+                frame = None
+        if frame is None or frame.isNull():
+            return None
+        try:
+            x, y, w, h = split_crop_rect(screen.get("uv"),
+                                         frame.width(), frame.height())
+            return frame.copy(x, y, w, h)
+        except Exception:                                      # noqa: BLE001
+            return None
+
+    def _thumb_interval(self):
+        """缩略图最小更新间隔：按 `ui.preview.fps`（`_gui_fps`）折算成单调时钟间隔。
+
+        与 `_publish_gui_frame` 一样留 15% 公差：引擎 tick 实际跑在 31~32fps 时，
+        按 1/30s 严格比较会每两 tick 才放行一次 ⇒ 缩略图掉到 15fps（现场症状）。
+        """
+        try:
+            fps = float(getattr(self, "_thumb_fps", 0.0)
+                        or getattr(self, "_gui_fps", 30.0) or 30.0)
+        except (TypeError, ValueError):
+            fps = 30.0
+        fps = max(5.0, min(60.0, fps))
+        return (1.0 / fps) * 0.85
+
+    def _thumbs_due(self):
+        """缩略图独立限流：只在间隔到点时生成，与 Spout/NDI 发送路径解耦。"""
+        try:
+            now = time.monotonic()
+            nxt = float(getattr(self, "_thumb_next_at", 0.0) or 0.0)
+            if now < nxt:
+                return False
+            self._thumb_next_at = now + self._thumb_interval()
+            return True
+        except Exception:                                      # noqa: BLE001
+            return True
+
+    def _thumb_target_size(self, src_w, src_h):
+        """按 `ui.preview.res` × 源屏分辨率推导缩略图尺寸（见 `thumb_target_size`）。"""
+        return thumb_target_size(getattr(self, "_preview_res", 1.0), src_w, src_h)
 
     def _preview_thumb_side(self, frame):
         """按**该屏输出分辨率** × preview.res 决定缩略图边长。
@@ -11068,7 +12447,9 @@ class AutoVJEngine(QObject):
         #   是否生成仍由 `_route_thumb_consumers`（输出页是否可见）控制。
         do_thumbs = (bool(getattr(self, "_route_thumb_consumers", True))
                      and not bool(getattr(self, "_gui_covered", False))
-                     and (self._thumb_tick % _every) == 0)
+                     # ★ 2026-11-30：改成按 `ui.preview.fps` 单调时钟限流（原来是
+                     #   每 tick 都生成 + `_thumb_every` 降频，和发送抢同一个 tick）。
+                     and self._thumbs_due())
         mode = str(plan.get("mode") or "multi")
         thumbs = {}
         frames = {}
@@ -11261,9 +12642,25 @@ class AutoVJEngine(QObject):
             except Exception:                                  # noqa: BLE001
                 _main_sid = ""
         for sid, kind, name, want_sp, want_nd in self._route_specs():
-            if (not _render and want_sp
-                    and str(sid) in (getattr(self, "_stage_spout_sids", None) or set())):
-                want_sp = False          # in-process GPU 合成器已直接发 FBO
+            _staged = str(sid) in (getattr(self, "_stage_spout_sids", None) or set())
+            if _render and str(sid) in (getattr(self, "_render_job_sids", None) or set()):
+                _staged = True      # 本 tick 已提交给子进程的屏：子进程负责直发 Spout
+            if _staged and _render and str(kind or "") == "split":
+                # ★ 2026-12-01：渲染子进程没有切分屏的合成任务（见
+                #   `_rebuild_output_plan`），切分屏这一路只能由引擎裁完再发。
+                #   计划重建晚于渲染启动时 `_stage_spout_sids` 可能还带着 split，
+                #   这里再兜一次，避免切分屏 Spout 被「子进程直发」排除掉。
+                _staged = False
+            if want_sp and _staged:
+                # ★ 2026-12-01（用户：主屏开「显示器输出」后主屏/切分屏 Spout 冻住）：
+                #   进程内 GPU 合成器或一屏一进程渲染器已在**同一个 GL 上下文**里
+                #   直接发这块屏的 Spout。旧代码写成 `not _render and ...`，渲染
+                #   模式反而绕过了这个排除 ⇒ 引擎又懒建一个同名 SpoutOut，Spout
+                #   接收端可能锁到引擎这个已没有新帧可发的 sender，画面就停住。
+                if (self._route_senders.get(sid) or {}).get("spout") is not None:
+                    # 关掉历史遗留的引擎侧同名 sender，避免重复注册。
+                    self._close_route_spout(sid)
+                want_sp = False
             if not (want_sp or want_nd):
                 continue
             _rs = _ROUTE_SEG.setdefault(str(name or sid),
@@ -11276,7 +12673,15 @@ class AutoVJEngine(QObject):
             else:
                 frame = self._route_frame(plan, sid, kind)
             if frame is None or frame.isNull():
-                continue
+                # ★ 2026-11-30（用户：切分屏 Spout 收不到 / 预览黑）：
+                #   渲染子进程只为「实体屏」出帧，`type="split"` 的切分屏没有自己的帧，
+                #   于是 `_render_route_frames` 里取不到 ⇒ 这一路永远不发、OBS 看不见。
+                #   切分屏的语义就是「源屏成品帧按 uv 裁一块」⇒ 这里现裁后再发；
+                #   不能再无条件 `continue`，否则补丁形同虚设。
+                if kind == "split":
+                    frame = self._split_route_frame(plan, sid)
+                if frame is None or frame.isNull():
+                    continue
             # ★★ 2026-11-25：每条路由**只做一次**私有快照；同帧的多条路由
             #   （主屏 + 复制屏）共用同一张。Spout/NDI 两个通道也共用。
             #   旧实现：每条路由各自 convertToFormat + 每个通道各自拷贝，
@@ -11770,7 +13175,7 @@ class AutoVJEngine(QObject):
                 _tc = time.perf_counter()
                 # ★ 2026-11-18：按码表画布比例 contain 到输出画布（与原预览一致）。
                 #   同比例时 ox=oy=0、w/h==W/H，直接画（零额外开销）。
-                _cw, _ch, _ox, _oy = self._cue_sheet_view(W, H)
+                _cw, _ch, _ox, _oy = self._cue_sheet_view(W, H, lay)
                 if (_cw, _ch) == (W, H):
                     self._draw_cuesheet_layer(p, lay, W, H, snap, subtract_jobs)
                 else:

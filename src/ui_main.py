@@ -3063,12 +3063,19 @@ class MainWindow(QMainWindow):
         return len(out)
 
     def _restore_cue_sheets(self):
-        """启动 300ms 后：把 `cfg["cue"]["sheets"]` 里登记过、且图层仍记着 `cuesheet_id` 的表装载回去。
+        """启动 300ms 后：把**每个码表图层各自绑定**的表装回引擎。
 
-        设计取舍：
-          · **只装表、不选曲目**（`track=None`）——曲目由认歌决定，那时会自动选；
-          · 表不在索引里 / 文件被移走 ⇒ 跳过并记一行，**绝不弹窗**（启动时打扰用户最讨厌）；
-          · 全程 try/except：一张表坏了不能影响别的图层，更不能影响启动。
+        ★ 2026-12-01（需求：码表按图层独立绑定）：引擎现在是每层各一份码表运行时
+          （`engine.set_cue_sheet(..., layer=lay)` / `CueLayerState`），所以逐层恢复：
+          每个 `is_cuesheet` 图层按自己的 `cuesheet_path`（老工程只有 `cuesheet_id`
+          文件名时按码表索引解析成完整路径并补写 `cuesheet_path`）装载自己的表，
+          两个图层同时跑、互不影响。
+          · 老工程迁移：更老版本把"唯一一张在用的表"存在 `cfg["cue"]` 的全局字段里
+            （`sheet_path` / `sheet` / `cuesheet`）——现在绑定是图层属性，迁移到
+            **第一个码表图层**，不报错、不丢配置。
+          · 只装表、不选曲目（`track=None`）——曲目由认歌决定，那时会自动选；
+          · 表不在索引里 / 文件被移走 ⇒ 跳过并记一行，**绝不弹窗**；
+          · 全程 try/except：一张表坏了不影响别的图层，更不影响启动。
         """
         try:
             ents = []
@@ -3076,46 +3083,90 @@ class MainWindow(QMainWindow):
                 ents = list((self.cfg["cue"] or {}).get("sheets") or [])
             except Exception:                                    # noqa: BLE001
                 ents = []
-            by_name = {}
-            for e in ents:
-                if isinstance(e, dict) and e.get("path"):
-                    by_name[os.path.basename(str(e["path"]))] = str(e["path"])
-            if not by_name:
-                return
             try:
                 media_dir = str((self.cfg["cue"] or {}).get("media_dir") or "")
             except Exception:                                    # noqa: BLE001
                 media_dir = ""
+            import cue_layer_sync as _cls
             import cuesheet as _cs
-            n_ok = 0
-            for lay in (getattr(self.engine, "layers", None) or []):
-                if not getattr(lay, "is_cuesheet", False):
-                    continue
+            lays = [lay for lay in (getattr(self.engine, "layers", None) or [])
+                    if getattr(lay, "is_cuesheet", False)]
+            if not lays:
+                return
+            # ★ 老工程迁移（全局唯一码表字段 → 第一个码表图层）
+            try:
+                legacy = ""
+                cue_cfg = self.cfg["cue"] or {}
+                for _k in ("sheet_path", "sheet", "cuesheet"):
+                    _v = str(cue_cfg.get(_k) or "").strip()
+                    if _v:
+                        legacy = _v
+                        break
+                bound = [l for l in lays
+                         if str(getattr(l, "cuesheet_id", "") or "").strip()
+                         or str(getattr(l, "cuesheet_path", "") or "").strip()]
+                if legacy and not bound:
+                    _p0 = _cls.resolve_path(legacy, ents)
+                    if _p0:
+                        _mig = lays[0]
+                        _mig.cuesheet_path = _p0
+                        _mig.cuesheet_id = os.path.basename(_p0)
+                        _mig.is_cuesheet = True
+                        print("[码表] 老工程迁移：全局码表 %s → 图层 %s"
+                              "（各层绑定独立，迁移到第一个码表图层）"
+                              % (os.path.basename(_p0), getattr(_mig, "name", "") or "?"))
+                        try:
+                            self.save_layers()
+                        except Exception:                        # noqa: BLE001
+                            pass
+            except Exception:                                    # noqa: BLE001
+                pass
+            n_ok, n_all = 0, 0
+            for lay in lays:
                 cid = str(getattr(lay, "cuesheet_id", "") or "").strip()
-                p = by_name.get(cid)
-                if not p or not os.path.isfile(p):
-                    if cid:
-                        print("[码表] 启动恢复跳过：%s（包不在索引/文件不存在）" % cid)
+                p = _cls.migrate_binding(lay, ents)
+                n_all += 1
+                if not p:
+                    print("[码表] 启动恢复跳过：图层 %s（%s）—— 包不在索引 / 文件不存在"
+                          % (getattr(lay, "name", "") or "?", cid or "未绑定"))
                     continue
                 try:
-                    overrides = (self.cfg["cue"] or {}).get("media_overrides", {}).get(p, {})
-                    sheet, info = _cs.load(p, media_dir=media_dir or None, media_overrides=overrides)
+                    overrides = ((self.cfg["cue"] or {})
+                                 .get("media_overrides", {}).get(p, {}))
+                    sheet, info = _cs.load(p, media_dir=media_dir or None,
+                                           media_overrides=overrides)
                     self.engine.set_cue_sheet(
                         sheet, media_paths=info.get("present_media") or {},
-                        track=None, layer=lay, sheet_id=cid)
+                        track=None, layer=lay,
+                        sheet_id=cid or os.path.basename(p), sheet_path=p)
                     n_ok += 1
+                    print("[码表] 图层 %s → %s（本层独立装载，%d 轨；不影响其他码表图层）"
+                          % (getattr(lay, "name", "") or "?", os.path.basename(p),
+                             len(getattr(sheet, "tracks", None) or [])))
                 except Exception as e:                            # noqa: BLE001
-                    print("[码表] 启动恢复失败：%s（%s: %s）" % (cid, type(e).__name__, e))
+                    print("[码表] 启动恢复失败：图层 %s（%s）（%s: %s）"
+                          % (getattr(lay, "name", "") or "?", cid or p,
+                             type(e).__name__, e))
             if n_ok:
-                print("[码表] 启动恢复 %d 张（等认歌后自动选曲目）" % n_ok)
-                # ★★ 2026-11-06：装表是在启动 300ms 后做的，而 `layers_panel.rebuild()` 早就
-                #   跑过了 ⇒ 码表图层的素材行**还是空的**（用户看到"码表行没有缩略图"）。
-                #   装完必须重填那一行（`sync_layer` 会按 `cue_media_paths()` 建格子）。
+                try:
+                    _txt = self.engine.cue_layer_bindings_text()
+                    if _txt:
+                        print("[码表] 各图层绑定：" + _txt)
+                        self.engine._cue_health("[码表] 各图层绑定：" + _txt)
+                except Exception:                          # noqa: BLE001
+                    pass
+                print("[码表] 启动恢复 %d/%d 张（每个码表图层各装各的表，同时运行）"
+                      % (n_ok, n_all))
+                # ★★ 2026-11-06：装表是在启动 300ms 后做的，而 `layers_panel.rebuild()`
+                #   早就跑过了 ⇒ 码表图层的素材行**还是空的**（用户看到"码表行没有缩略图"）。
+                #   装完必须重填那些行（`sync_layer` 会按 `cue_media_paths(lay)` 建格子）。
+                # ★ 2026-11-30：广播到**每一块屏**的面板（主屏只是其中一块）。
                 try:
                     for _i, _lay in enumerate(self.engine.layers):
                         if getattr(_lay, "is_cuesheet", False):
                             self._layers_call("refresh_header", _i)
                             self._layers_call("sync_layer", _i)
+                    self._layers_call("refresh_playing")
                 except Exception:                                # noqa: BLE001
                     pass
         except Exception:                                        # noqa: BLE001
@@ -5012,14 +5063,35 @@ class MainWindow(QMainWindow):
         except Exception:                                      # noqa: BLE001
             pass
         if not _cover:
-            self._update_preview(img, allow=not self._preview_covered())
-            _t2 = time.perf_counter()
+            # ★ 2026-12-01（用户：单屏模式用「窗口输出」时，不点那个输出窗，它的
+            #   帧率就掉到十几帧；点一下让它盖住主窗反而正常）：
+            #   输出窗**可见但没盖住主窗**时，GUI 线程每一帧仍在做预览缩放 +
+            #   多屏输出页卡片重绘（实测 4~9ms/帧），输出窗的贴图被同一线程拖慢。
+            #   预览和输出页只是辅助信息，这里限到 15fps，把 GUI 时间优先留给
+            #   输出窗；输出窗自己的 30fps 喂帧不受影响（上面已经贴过图）。
+            _ow_vis = False
             try:
-                os_obj = getattr(self, "output_studio", None)
-                if os_obj is not None:
-                    os_obj.on_frame()
-            except Exception:
-                pass
+                _ow_vis = bool(ow is not None
+                               and not getattr(self, "out_wins", None)
+                               and ow.isVisible())
+            except Exception:                                   # noqa: BLE001
+                _ow_vis = False
+            _now2 = time.perf_counter()
+            _aux_ok = True
+            if _ow_vis:
+                _aux_ok = (_now2 - float(getattr(self, "_aux_draw_t", 0.0) or 0.0)) >= (1.0 / 15.0)
+            if _aux_ok:
+                self._aux_draw_t = _now2
+                self._update_preview(img, allow=not self._preview_covered())
+                _t2 = time.perf_counter()
+                try:
+                    os_obj = getattr(self, "output_studio", None)
+                    if os_obj is not None:
+                        os_obj.on_frame()
+                except Exception:
+                    pass
+            else:
+                _t2 = time.perf_counter()
         else:
             _t2 = time.perf_counter()
         _t3 = time.perf_counter()

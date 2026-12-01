@@ -23,6 +23,7 @@ def scheduler(monkeypatch, mode):
     host.ALIGN_MIN_OFFSET = AutoVJEngine.ALIGN_MIN_OFFSET
     host._bt_log_t = clock[0]
     for name in ("_beat_pos", "_align_width", "_bar_off", "_current_interval",
+                 "_section_beat_len", "_section_next_due",
                  "_next_switch_due", "_auto_switch_tick"):
         setattr(host, name, MethodType(getattr(AutoVJEngine, name), host))
     return host, layer, clips, clock

@@ -1,6 +1,6 @@
 """Real GL pixel comparisons; no production config, audio or media is opened."""
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -260,6 +260,10 @@ def test_supported_scene_recovers_after_temporary_fallback(monkeypatch):
         _apply_color=lambda *args,**kwargs:None,_prepare_postfx=lambda *args,**kwargs:None)
     host._close_render_client = lambda reason: AutoVJEngine._close_render_client(host,reason)
     host._defer_render_scene = lambda reason: AutoVJEngine._defer_render_scene(host,reason)
+    # 2026-12-01：`_render_proc_tick()` 新增「原生显示接管后仍要回传哪些屏」的判定
+    # （见 engine._render_engine_frame_sids），假宿主需要绑定真实实现。
+    host._render_engine_frame_sids = MethodType(
+        AutoVJEngine._render_engine_frame_sids, host)
     assert not AutoVJEngine._render_proc_tick(host,{})
     assert not host._render_active and host._render_retry_at > 0
     assert not submissions
