@@ -151,7 +151,12 @@ DEFAULTS = {
         #   "BPM 倍频修正"（朋友提交）——引擎按此范围把识别到的原始 BPM
         #   自动折算到常用区间。旧配置里残留的 mode/manual_bpm/midi_* 会被忽略。
         "tempo": {"octave_enabled": False, "octave_low": 100.0, "octave_high": 180.0},
-        "source_type": "system",      # system / mic / linein
+                # ★ 2026-11-30（1.5 Beta1）：新增 netwav = 网络 WAV 拉流（HTTP）。
+        #   取值：system / mic / linein / asio / lan / netwav。
+        #   netwav 时 `device_name` 不是设备名而是 **URL**（如 192.168.1.20:8080
+        #   或 http://192.168.1.20:8080/live.wav）：碟机开启「设置 → 服务 →
+        #   直播推流」后直接 HTTP 拉流，省掉一条音频线（实现见 src/net_audio.py）。
+        "source_type": "system",      # system / mic / linein / asio / lan / netwav
         "device_name": "",            # 与 source_type 配对的设备名（仅当前音源类型）
         # 按音源类型分别记住上次用的设备：{"system": "...", "mic": "..."}
         # 必须分开存 —— 设备名是分类型的（扬声器 vs 麦克风），混在一起会出现

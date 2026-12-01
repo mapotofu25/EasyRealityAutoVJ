@@ -30,6 +30,7 @@ from beat_sync import PlaybackStart
 #   都要用；放函数内每块 import 会走一次 sys.modules 查找（热路径，不划算）。
 import lan_audio
 import lan_audio_recv
+import net_audio
 
 BLOCK = 1024
 
@@ -921,6 +922,11 @@ class AudioState:
         # ★ 局域网音频（自研协议）：非空 = 连接失败原因（**不回退**，见 _run_lan）
         self.lan_failed = ""
         self.lan_info = ""          # 一行状态（对端地址 / 采样率 / 深度 / 丢包），界面显示
+        # ★ 2026-11-30（1.5 Beta1）：网络 WAV 拉流（EngineX Live Stream / 任意 HTTP WAV 流）。
+        #   与局域网音频同样的约定：失败**不回退**系统声音（用户要的就是对端声音），
+        #   状态文案分「错误」与「一行信息」两路，界面照 lan_* 的样子显示。
+        self.net_failed = ""
+        self.net_info = ""          # 一行状态（地址 / 采样率 / 连接次数 / 缓冲深度），界面显示
         # ---- 行为模式自动选择所需的实时指标 ----
         self.onset_density = 0.0    # 瞬态密度：每秒打击次数（近 4s 窗口）
         self.bpm_stab = 0.0         # BPM 稳定性 0..1
@@ -992,6 +998,7 @@ class AudioState:
                 "asio_failed": self.asio_failed,
                 # 局域网音频状态（界面显示"连没连上 / 延迟多少 / 丢了多少"）
                 "lan_failed": self.lan_failed, "lan_info": self.lan_info,
+                "net_failed": self.net_failed, "net_info": self.net_info,
                 "recognized_song_id": self.recognized_song_id,
                 "recognized_offset": self.recognized_offset,
                 "recognized_rate": self.recognized_rate,
@@ -2558,7 +2565,9 @@ class AudioEngine:
             #   局域网音源的失败/状态文案若不清，会跨"切换设备"残留 ——
             #   用户从「局域网音频」切到系统声音再切回来，界面会先闪一下旧错误。
             self.state.lan_failed = ""
-            self.state.lan_info = ""
+            self.state.lan_info = ""      # ★ 停止/切换后不再挂着局域网状态文案
+        self.state.net_failed = ""
+        self.state.net_info = ""
         self._submit(lambda sc: self._run(sc, source_type, device_name, mono, sr, gen,
                                           ch0, ch1))
 
@@ -2573,8 +2582,10 @@ class AudioEngine:
         self._gen += 1                      # 当前采集在下次检查时退出
         with self.state.lock:
             self.state.running = False
-            self.state.lan_failed = ""      # ★ 停止后不再挂着局域网错误文案
-            self.state.lan_info = ""
+            self.state.lan_failed = ""
+            self.state.lan_info = ""      # ★ 停止后不再挂着局域网状态文案
+        self.state.net_failed = ""
+        self.state.net_info = ""
 
     def shutdown(self):
         self._gen += 1
@@ -3922,6 +3933,24 @@ class AudioEngine:
             print("[局域网音频] %s" % err)
             return                          # ⚠ 不自动回退系统声音：用户明确要的是对端声音，
                                             #   悄悄换成本机系统声音会让他以为"连上了"（更糟）
+        # ---- 网络 WAV 拉流（EngineX Live Stream / 任意 HTTP WAV 流）：独立分支 ----
+        # ★ 2026-11-30（1.5 Beta1，用户要求）：碟机「设置 → 服务 → 直播推流」开启后，
+        #   这台机器直接 HTTP 拉 `http://<碟机IP>:8080/live.wav`，省掉一条音频线。
+        #   `device_name` 在这一路是 URL（也接受只写 host[:port]，自动补 /live.wav）。
+        #   失败**不回退**系统声音：用户要的就是对端声音，悄悄换成本机声卡更糟。
+        if source_type == "netwav":
+            err = None
+            try:
+                err = self._run_netwav(st, device_name, mono, sr, gen)
+            except Exception as e:                             # noqa: BLE001
+                err = "%s: %s" % (type(e).__name__, e)
+            if err is None:
+                return                      # 正常跑完了（切设备/停止）
+            with st.lock:
+                st.net_failed = err
+                st.error = "网络音频不可用：%s" % err
+            print("[网络音频] %s" % err)
+            return
         # ---- ASIO 低延迟输入：**独立分支**，不碰 soundcard ----
         # ⚠ 失败必须优雅回退：ASIO 是**单客户端独占**的，VirtualDJ / DAW 占着就一定开不了，
         #   这时候绝不能"报个错就完了"——演出不能停，自动退回系统声音（WASAPI）。
@@ -4071,6 +4100,59 @@ class AudioEngine:
             dev.stop()
         return None
 
+    def _run_netwav(self, st, device_name, mono, sr, gen):
+        """网络 WAV 拉流（HTTP）采集分支。
+
+        `device_name` 是 URL：`192.168.1.20:8080`、`http://192.168.1.20:8080/live.wav`，
+        或带 `?buffer=120&format=pcm` 的完整地址；只写主机时自动补 `/live.wav`。
+        返回 None = 正常跑完（切设备/停止）；返回字符串 = 出错原因。
+        """
+        from net_audio import NetWavDevice, normalize_url
+        url = (device_name or "").strip()
+        if not url:
+            return "没有填写网络音频地址（例如 192.168.1.20:8080）"
+        try:
+            url = normalize_url(url)
+        except ValueError as e:                                # noqa: BLE001
+            return str(e)
+        try:
+            dev = NetWavDevice(url)
+        except Exception as e:                                 # noqa: BLE001
+            return "%s: %s" % (type(e).__name__, e)
+        if not dev.start():
+            return dev.error or ("无法打开 %s" % url)
+        # 等第一块音频（最多 8s）—— 拿到才知道真实采样率/声道
+        wait_until = time.perf_counter() + 8.0
+        while time.perf_counter() < wait_until:
+            if self._gen != gen:
+                dev.stop()
+                return None
+            if dev.samplerate:
+                break
+            time.sleep(0.02)
+        if not dev.samplerate:
+            snap = dev.snapshot()
+            dev.stop()
+            if snap.get("error"):
+                return ("连不上 %s（%s）。请确认碟机「设置 → 服务 → 直播推流」已开启、"
+                        "两台设备在同一局域网，防火墙放行 TCP %s。"
+                        % (url, snap["error"], url.rsplit(":", 1)[-1].split("/")[0]))
+            return ("%s 连上了，但 8 秒内没有收到音频 —— 碟机可能没在放歌，"
+                    "或播放端缓冲还没开始（EngineX 默认先攒 120ms）。" % url)
+        use_sr = int(sr) if sr else int(dev.samplerate)
+        with st.lock:
+            st.device_desc = "网络音频 ← %s（%dHz）" % (url, dev.samplerate)
+            st.error = ""
+            st.net_failed = ""
+            st.net_info = ""
+            st.running = True
+        try:
+            self._capture_loop(dev, mono, use_sr, gen, wrap_native=False)
+        finally:
+            dev.stop()
+            with st.lock:
+                st.net_info = ""
+        return None
     def _capture_loop(self, mic, mono, sr, gen, wrap_native=True, native_pkt=None):
         """采集主循环。`wrap_native=False` 时**不**对 mic 做 wasapi 包装。
 
@@ -4238,6 +4320,8 @@ class AudioEngine:
             # ⚠ 这个 capture 循环是**所有音源共用**的 ⇒ 断流告警只能对局域网音源生效，
             #   否则用声卡时也会误报"没收到局域网音频包"。
             _is_lan_mic = isinstance(mic, lan_audio_recv.LanDevice)
+            # 网络 WAV 拉流同样需要断流告警（同一套“≥1.5s 清电平 / ≥3s 报错”的约定）
+            _is_net_mic = isinstance(mic, net_audio.NetWavDevice)
             while self._gen == gen:   # 只在自己这一代有效；切换设备后立即退出
                 try:
                     # ★★ 变化触发诊断（2026-10-07）：把 NDI 音频门控两个量写进取证日志。
@@ -4308,12 +4392,52 @@ class AudioEngine:
                                         st.lan_info = ""
                             except Exception:                          # noqa: BLE001
                                 pass
+                        # ---- 网络音频断流（与局域网同一套阈值）----
+                        if _is_net_mic:
+                            try:
+                                _gap = time.perf_counter() - _lan_last_t
+                                if _gap >= 1.5 and not _lan_gap_cleared:
+                                    _lan_gap_cleared = True
+                                    with st.lock:
+                                        st.level = 0.0
+                                        st.energy = 0.0
+                                        _sp = getattr(st, "spectrum", None)
+                                        if _sp is not None:
+                                            try:
+                                                _sp[:] = 0.0
+                                            except Exception:      # noqa: BLE001
+                                                pass
+                                if _gap >= 3.0 and not _lan_gap_warned:
+                                    _lan_gap_warned = True
+                                    with st.lock:
+                                        st.net_failed = (
+                                            "已经 %.0f 秒没有收到网络音频数据了。"
+                                            "请检查碟机是否还在放、网络是否断开，"
+                                            "以及在碟机「设置 → 服务 → 直播推流」里是否仍为开。"
+                                            % _gap)
+                                        st.net_info = ""
+                            except Exception:                          # noqa: BLE001
+                                pass
                         if _empty_streak > 3:
                             time.sleep(0.003 if _empty_streak > 30 else 0.001)
                         continue
                     err_streak = 0
                     _empty_streak = 0
                     _blk_ok += 1
+                    # ★ 网络音频状态行（≈每秒刷新一次，给音源对话框显示）
+                    if _is_net_mic and (_blk_ok % 30) == 1:
+                        try:
+                            _ns = mic.snapshot()
+                            with st.lock:
+                                st.net_info = (
+                                    "网络音频 %s｜%s Hz %dch｜连接 %d 次｜重连 %d｜缓冲 %.0fms"
+                                    % (_ns.get("url") or "?", _ns.get("sr") or 0,
+                                       _ns.get("channels") or 0, _ns.get("connects") or 0,
+                                       _ns.get("reconnects") or 0, _ns.get("depth_ms") or 0.0))
+                                st.net_failed = "" if not _ns.get("error") else (
+                                    "网络音频流已断开，正在重连：%s" % _ns.get("error"))
+                        except Exception:                          # noqa: BLE001
+                            pass
                     # 原始峰值（软件增益前）：给音源对话框做“已削波”提示。
                     try:
                         _pk = float(np.max(np.abs(data))) if getattr(data, "size", 0) else 0.0
