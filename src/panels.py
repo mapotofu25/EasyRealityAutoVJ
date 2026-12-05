@@ -5326,7 +5326,7 @@ class LayerStackPanel(QWidget):
         if not (0 <= idx < len(self.main.engine.layers)):
             return
         self.main.engine.layers[idx].speed = float(s)
-        self.main.save_layers()
+        self.main.save_layers(idx, refresh_playing=False)
 
     def _set(self, idx, attr, val):
         if not (0 <= idx < len(self.main.engine.layers)):
@@ -5335,19 +5335,20 @@ class LayerStackPanel(QWidget):
             self.main.set_solo(idx, bool(val))     # 独奏互斥：只能有一个图层 Solo
             return
         setattr(self.main.engine.layers[idx], attr, val)
-        self.main.save_layers()
+        # 可见性/alpha/lock 不改变“当前素材”高亮，只刷这一行头。
+        self.main.save_layers(idx, refresh_playing=False)
 
     def _set_opacity(self, idx, v):
         if not (0 <= idx < len(self.main.engine.layers)):
             return
         self.main.engine.layers[idx].opacity = v / 100.0
-        self.main.save_layers()
+        self.main.save_layers(idx, refresh_playing=False)
 
     def _set_blend(self, idx, blend):
         if not (0 <= idx < len(self.main.engine.layers)):
             return
         self.main.engine.layers[idx].blend = blend
-        self.main.save_layers()
+        self.main.save_layers(idx, refresh_playing=False)
 
     def _fill_row(self, idx, lay):
         pos = self._pos_of(idx)
@@ -5524,15 +5525,30 @@ class LayerStackPanel(QWidget):
             btn_role = getattr(f, "_btn_role", None)
             if btn_role is not None:
                 btn_role.setText(T("前景") if lay.role == "fg" else T("背景"))
-                btn_role.setStyleSheet(
-                    self._role_style(lay.role, bool(getattr(f, "_compact_hdr", False))))
+                _role_css = self._role_style(
+                    lay.role, bool(getattr(f, "_compact_hdr", False)))
+                if getattr(btn_role, "_role_css_cache", None) != _role_css:
+                    btn_role._role_css_cache = _role_css
+                    btn_role.setStyleSheet(_role_css)
             # 自动层边框/底色跟随类型与角色变化（⚠ 档位不能被刷新冲掉）
             f._lay = lay
-            f.setStyleSheet(self._header_style(lay, bool(getattr(f, "_compact_hdr", False))))
+            # ★ 2026-12-04：setStyleSheet 会重 polish 整个行头子树。可见性/透明度/
+            #   混合模式变化时样式串通常没变，跳过能省掉多屏下每行一次的 polish。
+            _hdr_css = self._header_style(lay, bool(getattr(f, "_compact_hdr", False)))
+            if getattr(f, "_hdr_css_cache", None) != _hdr_css:
+                f._hdr_css_cache = _hdr_css
+                f.setStyleSheet(_hdr_css)
 
     # ---- 播放高亮：所有正在播放的素材（含过渡中的上一个）都高亮 ----
     def refresh_playing(self, only_idx=None):
         """给"正在使用的素材"打金黄底。`only_idx` 给定时只刷这些引擎索引的行。"""
+        # ★ 2026-12-04：隐藏页/隐藏面板不需要每 1 秒遍历全部素材格。
+        #   重新显示后 1s 内定时器会补一次；切换素材时也会主动刷新。
+        #   测试里的 panel 是 SimpleNamespace（没有 isVisible），用 getattr 兜底。
+        _vis = getattr(self, "isVisible", None)
+        if callable(_vis) and not _vis():
+            return
+
         def _key(p):
             return os.path.normcase(str(p or ""))
 
@@ -5544,6 +5560,9 @@ class LayerStackPanel(QWidget):
         for pos, (_, grid) in enumerate(self.rows):
             i = self._idx_of(pos)          # ★ 行位置 → 引擎索引（过滤后两者不等）
             if _want and i not in _want:
+                continue
+            _gvis = getattr(grid, "isVisible", None)
+            if callable(_gvis) and not _gvis():
                 continue
             if i >= len(self.main.engine.layers):
                 continue
@@ -7077,7 +7096,8 @@ class ImageAdjustDialog(I18nDialog):
         except Exception:                                      # noqa: BLE001
             return
         try:
-            self.main.save_layers()
+            # 只落盘 + 刷新当前素材格；裁剪变换不改图层头。
+            self.main.save_layers(-1, refresh_playing=False)
         except Exception:                                      # noqa: BLE001
             pass
         try:

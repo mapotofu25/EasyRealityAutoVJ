@@ -63,6 +63,11 @@ cmd = [
     #   不显式声明就会在 exe 里 ImportError（而且会被 except 吞掉 ⇒ 静默失效）。
     "--hidden-import", "bandfeat",
     "--hidden-import", "match_engine",
+    # 段落类型模型是 lazy import；显式列出，防止 exe 里静默退回规则版。
+    "--hidden-import", "phrase_struct",
+    "--hidden-import", "type_model",
+    "--hidden-import", "type_grammar",
+    "--hidden-import", "scan_core",
     "--hidden-import", "postprocess",
     "--hidden-import", "colorfx",
     "--hidden-import", "i18n",
@@ -169,6 +174,8 @@ cmd = [
     #   （operator new/delete 在 asiohost.cpp 里自带垫片），所以不需要额外带 libstdc++。
     "--add-binary", os.path.join(SRC, "_asiohost.dll") + os.pathsep + ".",
     "--add-data", os.path.join(ROOT, "assets", "models") + os.pathsep + "assets" + os.path.sep + "models",
+    # 段落类型模型（type_model.py 在 _MEIPASS/models/ 查找；缺了会退回规则版）
+    "--add-data", os.path.join(SRC, "models") + os.pathsep + "models",
 ]
 # —— 应用图标（★ 仅图标相关；文件缺失则自动跳过，绝不影响打包）——
 #   --icon 写入 exe 文件图标；--add-data 让运行时能在 _MEIPASS/assets/autovj.ico 取到。

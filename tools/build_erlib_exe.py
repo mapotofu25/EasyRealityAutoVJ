@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 r"""打包 erlib 独立小软件（DJ 端曲库分析器）。
 
 ## 体积的关键一招
@@ -52,6 +52,9 @@ _HIDDEN = [
     #   （算能量段落用）⇒ 静态分析看不到 ⇒ 不显式声明的话，打包后扫描出来的歌
     #   **sections 恒为空**（导入到演出机就没有段落色带/不按段落切素材）。
     "sections",
+    "phrase_struct",
+    "type_model",
+    "type_grammar",
     # ★ 2026-10-27：波形数据层 + 标记控件（ERALIB 经 pathex=[AutoVJ/src] 复用共享模块）。
     #   detail.py 里 `from waveform_mark import WaveformMarkWidget` 是延迟 import；
     #   scanner/format/imported_lib 里 `import waveform` 也是延迟 import ⇒ 必须显式声明。
@@ -107,6 +110,14 @@ def _model_datas():
         for dirpath, _dn, fns in os.walk(d):
             rel = os.path.relpath(dirpath, base)
             dest = os.path.join("assets", "models", rel)
+            for fn in fns:
+                out.append((os.path.join(dirpath, fn), dest))
+    # Shipped 6-class phrase-type model (numpy-only runtime; ~8 KB).
+    local = os.path.join(SRC, "models")
+    if os.path.isdir(local):
+        for dirpath, _dn, fns in os.walk(local):
+            rel = os.path.relpath(dirpath, local)
+            dest = os.path.join("models", rel)
             for fn in fns:
                 out.append((os.path.join(dirpath, fn), dest))
     return out
@@ -248,7 +259,7 @@ def main():
         sz = os.path.getsize(old_exe)
         print("\n构建完成（**单文件**）：%s" % old_exe)
         print("  体积：%.1f MB" % (sz / 1e6))
-        print("  ⚠ onefile：每次启动会先解压到临时目录，首次约 5~15 秒（有启动画面）")
+        print("  ! onefile：每次启动会先解压到临时目录，首次约 5~15 秒（有启动画面）")
     else:
         print("\n★ 产物缺失：%s" % old_exe)
         return 1

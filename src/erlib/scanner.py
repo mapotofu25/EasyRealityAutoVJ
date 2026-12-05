@@ -364,6 +364,27 @@ class Scanner:
                                 {"grid": grid, "grid_manual": {}}) or None)
                     if _sg:
                         secs, secs_raw = _sg, _sgr
+                        # ★ 2026-12-06：与 ERLIB 对齐 —— 类型模型训练用的是
+                        #   scan_core 的规范分段 + raw 八拍段；先统一分段，
+                        #   再只对 raw 做类型标注，显示/播放也用 raw。
+                        try:
+                            import scan_core as _scan_core
+                            _sgc, _sgrc = _scan_core.segments_for_signal(
+                                sig, sr, _d2, grid, _feats)
+                            if _sgc:
+                                secs, secs_raw = _sgc, (_sgrc or _sgc)
+                        except Exception:                    # noqa: BLE001
+                            pass
+                        try:
+                            import phrase_struct as _ps
+                            _gm2 = _sec.grid_from_meta(
+                                {"grid": grid, "grid_manual": {}}) or grid
+                            secs = [dict(s) for s in (secs_raw or secs)]
+                            secs_raw = _ps.annotate_sections_model(
+                                secs_raw, _f2, _gm2, defrag=False)
+                            secs = [dict(s) for s in (secs_raw or secs)]
+                        except Exception:                    # noqa: BLE001
+                            pass
                 del _f2
             except Exception:                                    # noqa: BLE001
                 pass

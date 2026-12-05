@@ -33,6 +33,8 @@ BLOCK_BEATS = 8.0
 _ALLOWED = (1, 2, 4, 6, 7, 8)
 _LAM = float(os.environ.get("ERLIB_STRUCT_LAM", "3.2"))
 _MERGE_SAME = float(os.environ.get("ERLIB_STRUCT_MERGE", "0.22"))
+#: 48/56 拍（6/7 块，12/14 小节）是少见长度；轻微惩罚让 8/16/32/64 拍优先。
+LEN_PENALTY = {6: 0.35, 7: 0.35}
 #: 段落语法软先验：32/64 拍（4/8 块）不加分，8/16 过渡少量加分，
 #: 最近一次 structure_edges_hybrid 选中的模式（仅诊断用；生产用 EdgeList.mode）。
 LAST_MODE = "general"
@@ -67,7 +69,7 @@ def block_features(f, dur, ga, bl):
     return feats
 
 
-def _dp_cuts(X, lam=_LAM, allowed=_ALLOWED):
+def _dp_cuts(X, lam=_LAM, allowed=_ALLOWED, len_penalty=None):
     """DP：最小化段内 SSE + lam×段数，返回块下标切点（含 0 与 n）。"""
     n = len(X)
     if n <= 1:
@@ -86,7 +88,8 @@ def _dp_cuts(X, lam=_LAM, allowed=_ALLOWED):
                 continue
             m = cs[j] - cs[i]
             sse = sq[j] - sq[i] - float((m * m).sum()) / L
-            cost = best[i] + sse + lam
+            extra = lam * float(len_penalty.get(L, 0.0)) if len_penalty else 0.0
+            cost = best[i] + sse + lam + extra
             if cost < best[j]:
                 best[j] = cost
                 back[j] = i
@@ -145,7 +148,7 @@ def structure_edges(f, dur, ga, bl):
         feats["rms"],
     ]).T
     X = (X - X.mean(0)) / (X.std(0) + 1e-9)
-    cuts = _dp_cuts(X)
+    cuts = _dp_cuts(X, len_penalty=LEN_PENALTY)
 
     def cls(i, j):
         seg = slice(int(i), int(j))

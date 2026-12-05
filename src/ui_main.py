@@ -491,6 +491,7 @@ class MainWindow(QMainWindow):
         #   全部打标后自动熄灭。独立计时器：演出中也要提示，不能跟 btn_run 的停表。
         self._scan_breath_t0 = time.perf_counter()
         self._scan_breath_n = -1
+        self._scan_breath_count_t = 0.0
         self._scan_breath_active = False
         self._scan_breath_timer = QTimer(self)
         self._scan_breath_timer.setInterval(80)
@@ -2399,10 +2400,18 @@ class MainWindow(QMainWindow):
             它们会进代理检测/扫描，只是不写标签
           · 已 `scanned` 的不算（老配置回退看 tags/score）
         """
-        try:
-            n = len(pick_unscanned(self.library))
-        except Exception:                                      # noqa: BLE001
-            n = 0
+        # ★ 2026-12-04：这个定时器 80ms 一跳，旧实现每次都全库 `pick_unscanned`
+        #   （624 个素材循环 + `is_scanned`）。库大时 12.5Hz 的全库扫描会持续占用
+        #   GUI 线程，点击事件只能排队。计数不需要这么实时：最多 2 秒刷一次，
+        #   呼吸动画仍按 80ms 走。
+        now = time.perf_counter()
+        if now - float(getattr(self, "_scan_breath_count_t", 0.0) or 0.0) >= 2.0:
+            self._scan_breath_count_t = now
+            try:
+                self._scan_breath_n = len(pick_unscanned(self.library))
+            except Exception:                                  # noqa: BLE001
+                self._scan_breath_n = 0
+        n = int(getattr(self, "_scan_breath_n", 0) or 0)
         btns = [b for b in (getattr(self, "btn_scan", None),
                             getattr(self, "btn_scan_compact", None)) if b is not None]
         if n <= 0:
@@ -2784,8 +2793,8 @@ class MainWindow(QMainWindow):
     def set_solo(self, idx, on):
         return self._settings_ctrl.set_solo(idx, on)
 
-    def save_layers(self):
-        return self._settings_ctrl.save_layers()
+    def save_layers(self, idx=None, refresh_playing=True):
+        return self._settings_ctrl.save_layers(idx, refresh_playing)
 
     def set_intensity(self, i):
         # 下拉索引 0=关闭 / 1~4=低~极高；配置存 -1 / 0~3
@@ -4056,8 +4065,8 @@ class MainWindow(QMainWindow):
         lay.role = role
         if getattr(lay, "auto_mode", False):
             self.engine._refresh_auto_layers(self.audio.state.snapshot(), force=True)
-        self._layers_call("refresh_header", idx)
-        self.save_layers()
+        # save_layers(idx) 会广播 refresh_header；这里不再单独刷一遍。
+        self.save_layers(idx)
 
     def toggle_layer_role(self, idx):
         """图层头角色按钮点击：前景 ↔ 背景"""
@@ -5308,7 +5317,8 @@ class MainWindow(QMainWindow):
         #   只保留倍频开关与范围；状态由引擎每 tick 算好，这里无锁读。
         octave = (self.engine.ui_snapshot() or {}).get("octave", {})
         self.octave_controls.update_status(octave)
-        self.lbl_section.update_audio(snap)
+        self.lbl_section.update_audio(
+            snap, section_info=getattr(self.engine, "_sec_info", None))
         self.lbl_bpm.setText(self._bpm_text(snap) + self._rate_text(snap))
         self.lbl_energy.setText(f"{tr('energy')} {snap['energy']:.2f}")
         self.lbl_cpu.setText(f"CPU {cpu_percent():.0f}%")

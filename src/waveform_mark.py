@@ -738,24 +738,49 @@ class WaveformMarkWidget(QWidget):
                 # 边界竖线：带顶 → 波形顶
                 p.setPen(QPen(QColor(_c[0], _c[1], _c[2], 190), 1.5))
                 p.drawLine(int(_x0), int(_by0), int(_x0), int(plot_top))
-                # 文字：段够宽才写。>92px 写「段名 0.96」，>46px 只写数值
+                # 文字：>92px 写「段名 0.96」，46~92px 写「短名 0.96」，
+                # 28~46px 只写短名，窄段保留能量数字/4拍提示。
+                _short = {"intro": "Intro", "outro": "Outro", "groove": "Groove",
+                          "build": "Build", "drop": "Drop", "breakdown": "Break",
+                          "break": "Break", "verse": "Verse", "chorus": "Chorus"}
+                _abbr = {"intro": "In", "outro": "Out", "groove": "Gr",
+                         "build": "Bu", "drop": "Dr", "breakdown": "Bk",
+                         "break": "Bk", "verse": "Ve", "chorus": "Ch"}
+                _sn = _short.get(str(_s.get("type") or ""), "")
+                _ab = _abbr.get(str(_s.get("type") or ""), _sn)
+
+                def _tag(rect, txt, size):
+                    """White text on a semi-transparent black rounded label."""
+                    _f = p.font()
+                    _f.setPointSizeF(size)
+                    p.setFont(_f)
+                    _br = p.fontMetrics().boundingRect(txt)
+                    _tw = min(float(rect.width()), float(_br.width()) + 8.0)
+                    _th = max(12.0, float(_br.height()) + 4.0)
+                    _tx = float(rect.x())
+                    _ty2 = float(rect.center().y() - _th / 2.0)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(0, 0, 0, 178))
+                    p.drawRoundedRect(QRectF(_tx, _ty2, _tw, _th), 3.0, 3.0)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QColor(255, 255, 255, 242))
+                    p.drawText(QRectF(_tx + 3.0, _ty2, max(1.0, _tw - 6.0), _th),
+                               int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                               txt)
+
                 if _bw >= 46.0:
                     _nm = str(_s.get("name") or "")
-                    _txt = ("%s %.2f" % (_nm, _e)) if _bw >= 92.0 and _nm else ("%.2f" % _e)
-                    p.setPen(QColor(226, 232, 240, 235))
-                    _f = p.font()
-                    _f.setPointSizeF(7.5)
-                    p.setFont(_f)
-                    p.drawText(QRectF(_x0 + 3.0, _ty - 11.0, _bw - 5.0, 12.0),
-                               int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                               _txt)
+                    if _bw >= 92.0 and _nm:
+                        _txt = "%s %.2f" % (_nm, _e)
+                    elif _sn:
+                        _txt = "%s %.2f" % (_sn, _e)
+                    else:
+                        _txt = "%.2f" % _e
+                    _tag(QRectF(_x0 + 3.0, _ty - 11.0, _bw - 5.0, 12.0), _txt, 7.5)
+                elif _bw >= 28.0 and _ab:
+                    _tag(QRectF(_x0 + 1.0, _ty - 10.0, _bw - 2.0, 11.0), _ab, 6.5)
                 elif _bw >= 9.0 and _bl0 > 0 and (_a1 - _a0) <= 4.6 * _bl0:
-                    p.setPen(QColor(255, 255, 255, 235))
-                    _f = p.font()
-                    _f.setPointSizeF(6.5)
-                    p.setFont(_f)
-                    p.drawText(QRectF(_x0 - 2.0, _ty - 10.0, _bw + 4.0, 11.0),
-                               int(Qt.AlignmentFlag.AlignCenter), "4\u62cd")
+                    _tag(QRectF(_x0 - 2.0, _ty - 10.0, _bw + 4.0, 11.0), "4\u62cd", 6.5)
 
         # ---- 3b) 拍网（浅灰）/ 八拍头（更亮）—— 画在波形**之上**，否则会被彩色填充盖住
         bl = self._beat_len()

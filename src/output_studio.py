@@ -2146,6 +2146,19 @@ class OutputStudio(QWidget):
         self.sync_engine()
         self._sync_main_output_route()
 
+    def refresh_layer_chips(self):
+        """图层名/可见性变了：只重绘现有卡片上的 chips，不重建卡片。
+
+        ★ 2026-12-04：`save_layers()` 原来调 `refresh_all()`，而它会把所有
+        `ScreenCard` 删掉重建；多屏下每次拖不透明度/点可见都要重建 N 张卡，
+        是点击卡顿的放大器。卡片 `paintEvent` 本来就会重读 `layer_names_for()`，
+        这里只需要 `update()`。
+        """
+        for i in range(self.cards_layout.count()):
+            w = self.cards_layout.itemAt(i).widget()
+            if isinstance(w, ScreenCard):
+                w.update()
+
     def refresh_all(self):
         cfg = self.active_config()
         if not cfg:
@@ -2420,11 +2433,18 @@ class OutputStudio(QWidget):
         except Exception:
             pass
 
-    def select_screen(self, sid):
+    def select_screen(self, sid, force=False):
+        # ★ 2026-12-04：重复点已选中的屏不再全量重建右侧设置/图层列表。
+        #   现场很多“点一下卡一下”是点在已选中的屏幕块上触发的；这一步
+        #   原本会重填屏参数、重建显示器下拉、polish 整个右列。
+        #   需要强制刷新的调用方传 force=True。
+        sid = str(sid or "")
+        if not force and sid and sid == str(getattr(self, "selected_id", "") or ""):
+            return
         cfg = self.active_config()
         if not cfg:
             return
-        self.selected_id = str(sid or "")
+        self.selected_id = sid
         s = OM.screen_by_id(cfg, self.selected_id) or OM.main_screen(cfg)
         if s is not None:
             self.selected_id = s.get("id")

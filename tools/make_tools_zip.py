@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-r"""打「工具集」1.3 压缩包 —— ERLIB / 音频发送端 / NDI自检 / 音源诊断 合成一个 zip。
+r"""打「工具集」1.5 压缩包 —— ERLIB 1.5 / 音频发送端 1.0 / NDI自检 / 音源诊断 合成一个 zip。
 
 包内结构：
     工具集/
@@ -22,10 +22,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE = os.path.dirname(ROOT)
 LEGACY = r"P:\ERAVJ"
 OUT_DIR = os.path.join(ROOT, "发行版")
-OUT = os.path.join(OUT_DIR, "EasyReality_Tools_1.3.zip")
+OUT = os.path.join(OUT_DIR, "EasyReality_Tools_1.5.zip")
 TOP = "工具集"
 
-README_TXT = r"""Easy Reality — 工具集 1.3（2026.11.26）
+README_TXT = r"""Easy Reality — 工具集 1.5（2026.12.06）
 ================================================================
 主程序 EasyRealityAutoVJ 和码表编辑器 EasyRealityCue 有各自独立的包，
 这个包里是配套工具。四个软件怎么配合：
@@ -39,8 +39,9 @@ README_TXT = r"""Easy Reality — 工具集 1.3（2026.11.26）
 1) ERLIB曲库分析.exe          跑在 DJ 机（单文件版，双击即可）
    选文件夹 -> 开始扫描 -> 勾选 -> 导出 .eravjlib。
    扫出来的东西：封面 / 音频指纹 / 节拍网格 / BPM / 能量段落。
-   1.3 新增：歌曲详情页可以手动标记 Build Up（**可标多个**：每次点一下按钮标一个，
-   双击标记可取消），随 .eravjlib 一起导出，演出端导入后按这些标记做 Build Up 闪白。
+   1.5 更新：段落类型模型升级为 9 类（intro/outro/build/drop/breakdown/
+   break/groove/verse/chorus），新增 mid/low 短 drop→breakdown、breakdown
+   能量上限、build 长度规则；扫描统一 raw 8 拍段。Build Up 标记保留。
    导出时**不带音频文件**，演出机拿这个包就能认出正在放的是哪首。
    单文件版首次启动会解压到程序所在目录，稍等几秒。
 
@@ -72,7 +73,8 @@ ITEMS = [
     (os.path.join(LEGACY, "EasyReality_音频发送端", "dist_sender",
                   "EasyReality_音频发送端.exe"),
      "EasyReality_音频发送端.exe"),
-    (os.path.join(WORKSPACE, "ERLIB_曲库分析", "ERLIB曲库分析_1.3正式版.exe"),
+    (os.path.join(WORKSPACE, "ERLIB_曲库分析", "dist_erlib_1.5final",
+                  "ERLIB曲库分析.exe"),
      "ERLIB曲库分析.exe"),
     (os.path.join(LEGACY, "AutoVJ", "NDI局域网测试", "NDI接收自检.exe"),
      "NDI接收自检.exe"),

@@ -1,6 +1,6 @@
 Easy Reality AutoVJ 1.5 正式版 — User Guide
 ====================================
-Version 2026.12.01.19
+Version 2026.12.06.04
 
 1. What this is
 ---------------

@@ -214,18 +214,18 @@ class SongDetailDialogBase(QDialog):
         bar.addWidget(self.btn_resec)
 
         if self.ENABLE_BUILD_UP:
-            self.btn_build = QPushButton("标记 Build Up")
+            self.btn_build = QPushButton("标记 Build Up 演出段")
             self.btn_build.setCheckable(True)
             self.btn_build.setToolTip(
                 "点一下后在波形上移动：洋红色 32 拍段落会跟随鼠标并吸附八拍线；\n"
                 "在波形上单击确定（一次只放一个）；要标多个就再点一次按钮；\n"
-                "双击已标记的段落可取消该段；点其他位置或 Esc 取消。")
+                "双击已标记的段落可取消该段；点其他位置或 Esc 取消。\n只有手动标记的 Build Up 演出段，AutoVJ 才会演出这一段闪白。")
             self.btn_build.clicked.connect(self._toggle_build_up)
             bar.addWidget(self.btn_build)
             self.lbl_build_hint = QLabel("（双击标记可取消）")
             self.lbl_build_hint.setStyleSheet("color:#888;font-size:11px;")
             bar.addWidget(self.lbl_build_hint)
-            self.lbl_build = QLabel("Build Up：未标记")
+            self.lbl_build = QLabel("Build Up 演出段：未标记")
             self.lbl_build.setStyleSheet("color:#ff6ae6;")
             bar.addWidget(self.lbl_build)
         v.addLayout(bar)
@@ -1124,7 +1124,7 @@ class SongDetailDialogBase(QDialog):
             return
         if not checked:
             self.wave.cancel_build_up()
-            self.btn_build.setText("标记 Build Up")
+            self.btn_build.setText("标记 Build Up 演出段")
             return
         if self.wave._beat_len() <= 0:
             self.btn_build.setChecked(False)
@@ -1134,14 +1134,14 @@ class SongDetailDialogBase(QDialog):
             return
         self.wave.begin_build_up(32)
         self.btn_build.setText("点击波形确定…")
-        self.lbl_build.setText("Build Up：移动鼠标选起点，单击波形确定；Esc 取消")
+        self.lbl_build.setText("Build Up 演出段：移动鼠标选起点，单击波形确定；Esc 取消")
         self.lbl_build.setStyleSheet("color:#ffd166;")
 
     def _on_build_up_cancelled(self):
         if not self.ENABLE_BUILD_UP:
             return
         self.btn_build.setChecked(False)
-        self.btn_build.setText("标记 Build Up")
+        self.btn_build.setText("标记 Build Up 演出段")
         self._update_build_label()
 
     def _on_build_up_changed(self, bu):
@@ -1153,7 +1153,7 @@ class SongDetailDialogBase(QDialog):
         self._after_build_up_saved()
         self.wave.set_build_ups(lst)
         self.btn_build.setChecked(False)
-        self.btn_build.setText("标记 Build Up")
+        self.btn_build.setText("标记 Build Up 演出段")
         self._update_build_label()
 
     def _update_build_label(self):
@@ -1161,7 +1161,7 @@ class SongDetailDialogBase(QDialog):
             return
         lst = self.wave.build_ups()
         if not lst:
-            self.lbl_build.setText("Build Up：未标记")
+            self.lbl_build.setText("Build Up 演出段：未标记")
             self.lbl_build.setStyleSheet("color:#ff6ae6;")
             return
 
@@ -1171,10 +1171,10 @@ class SongDetailDialogBase(QDialog):
 
         if len(lst) == 1:
             bu = lst[0]
-            self.lbl_build.setText("Build Up：%s · %d拍"
+            self.lbl_build.setText("Build Up 演出段：%s · %d拍"
                                    % (_fmt_time(bu), int(bu.get("beats") or 32)))
         else:
-            self.lbl_build.setText("Build Up：%d 个标记（%s … %s）"
+            self.lbl_build.setText("Build Up 演出段：%d 个标记（%s … %s）"
                                    % (len(lst), _fmt_time(lst[0]), _fmt_time(lst[-1])))
         self.lbl_build.setStyleSheet("color:#ff6ae6;")
 
@@ -1186,7 +1186,7 @@ class SongDetailDialogBase(QDialog):
                         and obj is not self.wave and obj is not self.btn_build):
                     self.wave.cancel_build_up()
                     self.btn_build.setChecked(False)
-                    self.btn_build.setText("标记 Build Up")
+                    self.btn_build.setText("标记 Build Up 演出段")
             except Exception:                                    # noqa: BLE001
                 pass
         return super().eventFilter(obj, ev)
@@ -1197,7 +1197,7 @@ class SongDetailDialogBase(QDialog):
                 and self.wave.mode() == "buildup"):
             self.wave.cancel_build_up()
             self.btn_build.setChecked(False)
-            self.btn_build.setText("标记 Build Up")
+            self.btn_build.setText("标记 Build Up 演出段")
             ev.accept()
             return
         super().keyPressEvent(ev)

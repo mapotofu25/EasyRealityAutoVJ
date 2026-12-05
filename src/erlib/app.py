@@ -42,9 +42,9 @@ from erlib.scanner import AUDIO_EXT, Scanner                        # noqa: E402
 
 WORK_NAME = "erlib_scan.eravjlib"
 APP_TITLE = "ERLIB曲库分析"
-# ★ 2026-11-08：对外版本通道（RC3 → RC4）。只加在主窗标题上，
+# ★ 2026-12-04：对外版本通道 1.5 正式版（内置 6 类乐句类型模型）。只加在主窗标题上，
 #   `APP_TITLE` 保持原样 —— 弹窗文案与黑盒脚本的窗口查找都按它匹配。
-APP_CHANNEL = "RC4"
+APP_CHANNEL = "1.5 正式版"
 
 # ★ 2026-11-12（用户反馈「打包后点进去没有之前的歌曲」）：启动诊断日志。
 #   main() 里打开日志文件后把写函数放进 _BOOT，界面/数据加载路径可以随时 _blog()；
@@ -978,7 +978,11 @@ class ErlibWindow(QMainWindow):
                 base = os.path.dirname(paths[0])
             if base and os.path.isdir(base):
                 self._set_root(base)
-        if not self.root or not os.path.isdir(self.root):
+        # ★ 2026-12-04：显式文件列表（导入文件/拖拽/重新分析）不依赖 root 仍然存在。
+        #   工作库可能是在临时目录扫的，root 被删后重新分析仍应能用每首歌的 src_path。
+        if not self.root and paths:
+            self._set_root(os.path.dirname(paths[0]))
+        if not paths and (not self.root or not os.path.isdir(self.root)):
             QMessageBox.information(self, APP_TITLE, "先选一个曲库文件夹，或直接把音乐拖进来。")
             return
         if self.scan_th is not None and self.scan_th.isRunning():

@@ -640,11 +640,16 @@ class SettingsOutputController:
             return
         for i, lay in enumerate(_mw.engine.layers):
             lay.solo = bool(on) if i == idx else False
-        _mw._layers_call("refresh_header")
         _mw.save_layers()
 
-    def save_layers(self):
-        """图层属性变化后持久化"""
+    def save_layers(self, idx=None, refresh_playing=True):
+        """图层属性变化后持久化。
+
+        `idx` 给定时只刷新该图层的头（多屏下广播到每块屏的同一索引）；
+        不给则刷新全部（加/删/换序/改名等结构性变化）。
+        `refresh_playing=False` 用于可见性/透明度/混合等**不影响当前素材高亮**的
+        轻量属性，省掉每块屏整行重扫。
+        """
         _mw = self._mw
         _mw.engine.push_layers_to_cfg_now()
         _mw.cfg.save()
@@ -652,14 +657,16 @@ class SettingsOutputController:
         #   （可见性/透明度/混合/名称/Solo…）都要**广播**刷新，不能只刷当前那块。
         #   这里是最集中的收口（`_set` / `_set_opacity` / `_set_blend` / 改名都走它）。
         try:
-            _mw._layers_call("refresh_header")
-            _mw._layers_call("refresh_playing")
+            _mw._layers_call("refresh_header", idx)
+            if refresh_playing:
+                _mw._layers_call("refresh_playing")
         except Exception:                                         # noqa: BLE001
             pass
         try:
             os_obj = getattr(_mw, "output_studio", None)
             if os_obj is not None and os_obj.isVisible():
-                os_obj.refresh_all()
+                # 卡片 chips 只重绘，不删卡重建（多屏下重建是点击卡顿的放大器）。
+                os_obj.refresh_layer_chips()
         except Exception:
             pass
 

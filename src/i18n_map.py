@@ -217,6 +217,10 @@ ZH2EN = {
         "Live audio estimate for display only. Confirmation takes a few seconds; "
         "overlapping tracks, jumps or insufficient evidence may show Listening. "
         "Does not control clip switching or effects.",
+    "优先显示曲库段落表；没有段表或位置时回退到实时音源估计。此提示不控制素材切换或效果。":
+        "Shows the stored library section when available; falls back to the live "
+        "audio estimate when there is no section or position. Does not control "
+        "clip switching or effects.",
     "当前节奏：不自动切换（手动）": "Current rhythm: no auto switching (manual)",
     "跟随段落「{}」": "following section \"{}\"",
     "还有 {} 拍": "{} beats to go",

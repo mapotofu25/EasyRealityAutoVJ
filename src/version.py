@@ -24,9 +24,14 @@ except Exception:                      # 源码模式 / 未经打包
 #   省掉一条音频线；其余沿用 1.4 的行为。
 # ★ 2026-12-01：1.5 正式版 —— 1.4 之后的正式版本：新增网络 WAV 拉流音源，并收尾
 #   码表逐层绑定、切分屏输出/Spout、HUD 倒数、扫描与悬停预览性能等修复。
+# ★ 2026-12-06：1.5 fix3 —— 同步 ERLIB 段落类型模型/自动层频闪规则，
+#   修正 mid/low drop、breakdown 能量上限、intro/outro/build 禁闪等。
+# ★ 2026-12-06：1.5 fix —— 右下角状态栏段落显示优先读取曲库段表
+#   （与 ERLIB/引擎同一份 type/name），无段表/位置时回退实时音源估计。
+#   fix2/fix3/fix4 是内部构建轮次；对外版本号统一显示「1.5 fix」。
 APP_OFFICIAL = True
 APP_CHANNEL = ""
-APP_VERSION = "1.5 正式版"
+APP_VERSION = "1.5 fix"
 APP_VERSION_NUM = BUILD_VER or "dev"     # 仅供版本比较/日志，不直接展示
 APP_BUILD = BUILD_DATE or ""
 APP_SEQ = BUILD_SEQ

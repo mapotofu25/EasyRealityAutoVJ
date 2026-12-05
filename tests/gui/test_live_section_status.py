@@ -61,6 +61,18 @@ def test_status_is_live_display_only_and_clears_stale_or_stopped_input(section_w
     assert label.text() == prefix + ("未采集" if language == "zh" else "not capturing")
 
 
+def test_stored_section_takes_priority_over_live_estimate(section_window):
+    window, label, language, _ = section_window
+    prefix = "段落：" if language == "zh" else "Section: "
+    snapshot = {"running": True, "display_section": asdict(SectionEstimate("drop", 100))}
+    label.update_audio(snapshot, now=100.5, section_info={
+        "state": "ok", "type": "breakdown", "name": "Breakdown 3"})
+    assert label.text() == prefix + "Breakdown 3"
+    # No stored type (old library) -> live estimate remains the fallback.
+    label.update_audio(snapshot, now=100.5, section_info={"state": "ok"})
+    assert label.text() == prefix + "Drop"
+
+
 def test_language_switch_does_not_restore_old_dynamic_label(section_window):
     window, label, _, _ = section_window
     snapshot = {"running": True, "display_section": asdict(SectionEstimate("build", 100))}

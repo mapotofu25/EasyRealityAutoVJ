@@ -40,6 +40,8 @@ import threading
 
 import numpy as np
 
+from phrase_struct import PHRASE_TYPES, PHRASE_TYPE_LABELS
+
 # ★ 2026-11-18：扫描是多线程的（AutoVJ 最多 8 线程，ERLIB 4 线程）。
 #   原来 `_LAST_FOLD_ANCHOR` / `f_glob` 是进程级全局 ⇒ A 歌的折锚点/特征会被
 #   B 歌的线程取走，同一文件因线程调度不同算出不同段落。改成 thread-local，
@@ -223,6 +225,9 @@ def normalize(raw, dur=0.0, grid=None, beats=None):
             "tier": tier,
             "name": str(it.get("name") or "")[:24],
         }
+        typ = str(it.get("type") or "").strip().lower()
+        if typ in PHRASE_TYPES:
+            rec["type"] = typ
         tms = it.get("trans_ms", None)
         if tms is not None:
             try:
@@ -314,6 +319,80 @@ def energy_of(secs, sec, default=None):
 def tier_of(secs, sec, default=None):
     _i, r = section_at(secs, sec)
     return default if r is None else str(r["tier"])
+
+
+def section_is_drop(row):
+    """是否按 drop 段处理：**tier=high 优先**，其次 type=drop，最后旧名字。
+
+    tier 是能量口径的稳定判据；type v1 是启发式，不能因为 type 判成
+    build/groove 就把原本 high 的 drop 行为压掉。反过来，mid/low 段只有
+    type=drop 才新增触发，不再靠名字里的 "drop" 误触发。
+    """
+    if not isinstance(row, dict):
+        return False
+    tier = str(row.get("tier") or "").strip().lower()
+    if tier == "high":
+        return True
+    typ = str(row.get("type") or "").strip().lower()
+    if typ:
+        return typ == "drop"
+    return "drop" in str(row.get("name") or "").lower()
+
+
+#: 频闪策略（2026-12-06 用户确认）：
+#:   intro/outro/build —— 严格禁用频闪；
+#:   drop              —— 频闪优先；
+#:   其余/无 type      —— 按能量随机，不额外管频闪（频闪仍按高动态参与）。
+FLASH_DENY_TYPES = frozenset(("intro", "outro", "build"))
+
+
+def section_flash_policy(row):
+    """返回 ``"deny"`` / ``"prefer"`` / ``"neutral"``。
+
+    ``section_is_drop`` 是给逐拍交替用的 tier 优先判据，不能拿来做频闪门控。
+    这里只认显式 type；没有 type 的旧库回到 neutral（按能量随机，保留旧行为）。
+    """
+    if not isinstance(row, dict):
+        return "neutral"
+    typ = str(row.get("type") or "").strip().lower()
+    if typ in FLASH_DENY_TYPES:
+        return "deny"
+    if typ == "drop":
+        # 只有高能量 drop 才强制频闪；mid/low drop 多半是分析偏差，
+        # 回到能量档选材（mid/low 本身也进不了高动态池）。
+        tier = str(row.get("tier") or "").strip().lower()
+        return "prefer" if tier == "high" else "neutral"
+    return "neutral"
+
+
+def section_allows_flicker(row):
+    """兼容入口：``deny`` 之外都允许频闪。"""
+    return section_flash_policy(row) != "deny"
+
+
+def section_material_tier(row, next_row=None):
+    """段落最终用于选材的动态档（不改变段落本身的 tier/显示）。
+
+    规则：
+      * breakdown：永远不选高动态；高能量段封顶到 mid。
+      * build：下一段是高能量 drop 时，本段强制 mid（drop 前 32 拍）。
+      * drop：只有高能量 drop 留 high；mid/low drop 回到自身档位。
+      * 其余：按段落自身 tier。
+    """
+    if not isinstance(row, dict):
+        return "mid"
+    tier = str(row.get("tier") or "mid").strip().lower()
+    if tier not in ("low", "mid", "high"):
+        tier = "mid"
+    typ = str(row.get("type") or "").strip().lower()
+    if typ == "breakdown" and tier == "high":
+        return "mid"
+    if typ == "build" and isinstance(next_row, dict):
+        nxt_typ = str(next_row.get("type") or "").strip().lower()
+        nxt_tier = str(next_row.get("tier") or "").strip().lower()
+        if nxt_typ == "drop" and nxt_tier == "high":
+            return "mid"
+    return tier
 
 
 def make_default(dur, n=4, grid=None):
@@ -962,6 +1041,10 @@ def grid_from_meta(meta):
       ⇒ 所有乐句判断慢一倍 ⇒ 用户看到的就是 **"偏差了三拍"** + 整首只切出 2 段。
 
     `anchor`（第一拍的时刻）不受 BPM 影响 —— 重拍的位置不变，只是拍长变了。
+
+    变速曲：``grid["segments"]`` 原样带出，供 ``phrase_struct._beat_len_at``
+    取局部拍长。手动 BPM 覆盖时它是整曲统一拍长，旧的自动分段不再适用，
+    因此不沿用。
     """
     if not isinstance(meta, dict):
         return None
@@ -987,7 +1070,13 @@ def grid_from_meta(meta):
             bpm_a = float(g.get("bpm") or 0.0)
         except (TypeError, ValueError):
             bpm_a = 0.0
-        return {"anchor": a, "beat_len": bl, "bpm": bpm_a}
+        out = {"anchor": a, "beat_len": bl, "bpm": bpm_a}
+        segs = g.get("segments") if isinstance(g, dict) else None
+        if isinstance(segs, (list, tuple)):
+            kept = [dict(s) for s in segs if isinstance(s, dict)]
+            if kept:
+                out["segments"] = kept
+        return out
     return None
 
 
@@ -3593,21 +3682,44 @@ def _ssm_relocate(xs, nov, ga, gbl):
     return out, used
 
 
+def recompute_section_energies(xs, f, grid=None):
+    """按段自身边界重算 energy/tier/name，保留 ``type``。
+
+    供 ``phrase_struct.defrag_sections`` 在改边界后调用；口径与
+    ``segments_from_edges`` 完全一致。
+    """
+    cur, dt = smooth_curve(f)
+    if cur is None or dt <= 1e-9:
+        return xs
+    _ga, gbl, gok = _grid_ctx(grid)
+    return _recompute_segment_energies(xs, f, cur, dt, gbl if gok else 0.0)
+
+
 def _renumber_names(xs):
-    """按 tier 顺序重编段名（drop / 中段 / 过渡 / 前奏 / 尾奏）。"""
+    """按 type 优先、否则按 tier 重编段名（drop / 中段 / 过渡 / 前奏 / 尾奏）。"""
     h = m = l = 0
+    type_counts = {}
     for k, x in enumerate(xs):
+        typ = str(x.get("type") or "").strip().lower()
+        if typ in PHRASE_TYPES:
+            type_counts[typ] = type_counts.get(typ, 0) + 1
+            label = PHRASE_TYPE_LABELS.get(typ, typ)
+            if typ in ("intro", "outro"):
+                x["name"] = label
+            else:
+                x["name"] = "%s %d" % (label, type_counts[typ])
+            continue
         t = x.get("tier")
         if t == "high":
             h += 1
             x["name"] = "drop %d" % h
         elif t == "mid":
             m += 1
-            x["name"] = "中段 %d" % m
+            x["name"] = "Mid %d" % m
         else:
             l += 1
-            x["name"] = ("前奏" if k == 0 else
-                         "尾奏" if k == len(xs) - 1 else "过渡 %d" % l)
+            x["name"] = ("Intro" if k == 0 else
+                         "Outro" if k == len(xs) - 1 else "Trans %d" % l)
     return xs
 
 
@@ -5572,8 +5684,10 @@ def _drop_onset_fix(segs, cur, rms, dt, ga, bl):
 
 
 # 64 拍段按前后半音色差切 32+32（用户要求），ERLIB_RULE_TIMBRE_SPLIT=0 可关。
+# 2026-12-04：最终 64 拍段的实测 dB-L2 距离中位数 0.616（8 首，p25 0.292，
+# p75 1.093）；旧默认 4.0 基本不切。默认降到 0.6，让“明显不同”的那一半切开。
 RULE_TIMBRE_SPLIT = os.environ.get("ERLIB_RULE_TIMBRE_SPLIT", "1") != "0"
-_TIMBRE_SPLIT_DIST = float(os.environ.get("ERLIB_TIMBRE_SPLIT_DIST", "4.0"))
+_TIMBRE_SPLIT_DIST = float(os.environ.get("ERLIB_TIMBRE_SPLIT_DIST", "0.6"))
 
 
 # 连续 drop 按 64 拍重切，ERLIB_RULE_RECUT_DROPS=0 可关。
@@ -5695,35 +5809,48 @@ def _recut_drop_runs(segs, ga, bl):
     return out
 
 
-def _timbre_half_dist(f, t0, t1, dt):
-    """两半段的音色（8 频带频谱形状）差异，dB 的 L2；用来判断 64 拍段中间是否该切一刀。"""
+def timbre_profile_db(f, t0, t1, dt):
+    """`[t0,t1)` 的 8 频带 dB 形状向量（减掉整体电平，去掉响度差）。"""
     eb = f.get("Eband")
     if eb is None or dt <= 0:
         return None
-    mid = 0.5 * (float(t0) + float(t1))
-    outs = []
-    for a, b in ((t0, mid), (mid, t1)):
-        i0 = max(0, int(round(float(a) / dt)))
-        i1 = max(i0 + 5, int(round(float(b) / dt)))
-        if i1 > len(eb):
-            return None
-        block = eb[i0:i1]
-        if block.shape[0] < 5:
-            return None
-        outs.append(10.0 * np.log10(block.mean(axis=0) + 1.0))
-    p0, p1 = outs
-    # 只比「形状」：各自减掉整体电平，避免把响度差当成音色差
-    d = (p0 - p0.mean()) - (p1 - p1.mean())
+    i0 = max(0, int(round(float(t0) / dt)))
+    i1 = max(i0 + 5, int(round(float(t1) / dt)))
+    if i1 > len(eb):
+        return None
+    block = eb[i0:i1]
+    if block.shape[0] < 5:
+        return None
+    p = 10.0 * np.log10(block.mean(axis=0) + 1.0)
+    return p - p.mean()
+
+
+def timbre_dist_spans(f, a0, a1, b0, b1, dt):
+    """两段音色形状的 dB L2 距离；任何一段取不到特征时返回 None。"""
+    p0 = timbre_profile_db(f, a0, a1, dt)
+    p1 = timbre_profile_db(f, b0, b1, dt)
+    if p0 is None or p1 is None:
+        return None
+    d = p0 - p1
     return float(np.sqrt(np.mean(d ** 2)))
 
 
-def _split_timbre_halves(segs, f, cur, dt, ga, bl):
+def _timbre_half_dist(f, t0, t1, dt):
+    """两半段的音色（8 频带频谱形状）差异，dB 的 L2；用来判断 64 拍段中间是否该切一刀。"""
+    mid = 0.5 * (float(t0) + float(t1))
+    return timbre_dist_spans(f, t0, mid, mid, t1, dt)
+
+
+def _split_timbre_halves(segs, f, cur, dt, ga, bl, thr=None):
     """★ 2026-11-16（用户要求，做加法）：64 拍的段如果前后两半音色明显不同，就从中间切成 32+32。
 
     只加一条边界，不改任何已有的档位/能量/其它边界：两半沿用原段的 tier/energy/name，
-    名字由外层 `_renumber_names` 统一重编。
+    名字由外层 `_renumber_names` 统一重编。``thr`` 默认用模块常量，便于最终后处理复用同一判据。
     """
-    if not segs or not bl or _TIMBRE_SPLIT_DIST <= 0:
+    if not segs or not bl:
+        return segs
+    thr = _TIMBRE_SPLIT_DIST if thr is None else float(thr)
+    if thr <= 0:
         return segs
     out = []
     for s in segs:
@@ -5732,7 +5859,7 @@ def _split_timbre_halves(segs, f, cur, dt, ga, bl):
             out.append(s)
             continue
         d = _timbre_half_dist(f, s["t0"], s["t1"], dt)
-        if d is None or d < _TIMBRE_SPLIT_DIST:
+        if d is None or d < thr:
             out.append(s)
             continue
         t0, t1 = float(s["t0"]), float(s["t1"])

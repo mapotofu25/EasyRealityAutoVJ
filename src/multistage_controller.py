@@ -40,6 +40,24 @@ def _msgbox():
     return getattr(mod, "QMessageBox", QMessageBox) if mod is not None else QMessageBox
 
 
+def _set_right_frame_style(rf, css):
+    """只在边框样式串真的变化时 setStyleSheet。
+
+    `QFrame#stageRightFrame` 的 stylesheet 会重 polish 整个右侧设置列；
+    `_sync_multi_right` 在选屏、按屏改参数、刷新时都会被调用，但多数时候
+    边框色没变。缓存后重复调用不再烧一次 polish。
+    """
+    if rf is None:
+        return
+    try:
+        if getattr(rf, "_border_css_cache", None) == css:
+            return
+        rf._border_css_cache = css
+        rf.setStyleSheet(css)
+    except Exception:                                      # noqa: BLE001
+        pass
+
+
 class MultiStageController:
     """封装多屏工作区切换、按屏分块布局调整、输出配置切换与屏幕参数编辑栏。"""
 
@@ -1160,7 +1178,7 @@ class MultiStageController:
             rf.setParent(None)
             _mw._stage_main_split.insertWidget(1, rf)
             _mw._stage_main_split.setSizes([1150, 360])
-            rf.setStyleSheet("")
+            _set_right_frame_style(rf, "")
             _mw._stage_right.setEnabled(True)
             _mw.lbl_multi_scope.hide()
             try:
@@ -2050,11 +2068,11 @@ class MultiStageController:
                 _cur = _om.screen_by_id(cfg, str(getattr(st, "selected_id", "") or "")) \
                     or _om.main_screen(cfg)
                 try:
-                    rf.setStyleSheet(
-                        "QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}"
-                        % _om.effective_color(cfg, _cur))
+                    _css = ("QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}"
+                            % _om.effective_color(cfg, _cur))
                 except Exception:                              # noqa: BLE001
-                    rf.setStyleSheet("")
+                    _css = ""
+                _set_right_frame_style(rf, _css)
                 # ★ BUG-D 波2：**切分屏没有自己的素材流** ⇒「演出行为」四项置灰
                 #   （节奏/灵敏度/节拍网格），并给一行说明；「画面效果」保持可用。
                 #   ⚠ 选回 main/independent 必须恢复可用 —— 这里用 else 无条件恢复。
@@ -2178,8 +2196,8 @@ class MultiStageController:
         _mw._place_perf_section(False)     # 多路：性能留在设置面板里
         t = s.get("type")
         col = _om.effective_color(cfg, s)
-        rf.setStyleSheet(
-            "QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}" % col)
+        _set_right_frame_style(
+            rf, "QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}" % col)
         lbl.show()
         box = getattr(_mw, "screen_setup_box", None)
         if t == "copy":

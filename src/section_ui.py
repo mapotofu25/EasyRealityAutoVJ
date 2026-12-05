@@ -30,6 +30,35 @@ TIER_CHOICE_LABEL = {"": "自动", "low": "低 (low)", "mid": "中 (mid)",
 TIER_ORDER = ("low", "mid", "high")
 
 
+def _type_for_t0(rows, t0, tol=0.12):
+    """取与 ``t0`` 最接近的原始行的 ``type``；超出 ``tol`` 或该行无 type 时返回 None。
+
+    打开对话框时 ``sections.normalize`` 会吸附边界，按 ``t0`` 回填就是**未变段**
+    的身份；移动/拆分段对不上原行，宁可不带 type，也不把邻居的类型借过来。
+    """
+    try:
+        t = float(t0)
+    except (TypeError, ValueError):
+        return None
+    best_d = None
+    best_type = None
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            rt = float(r.get("t0"))
+        except (TypeError, ValueError):
+            continue
+        d = abs(rt - t)
+        if d > tol:
+            continue
+        if best_d is None or d < best_d:
+            best_d = d
+            typ = str(r.get("type") or "").strip().lower()
+            best_type = typ if typ in S.PHRASE_TYPES else None
+    return best_type
+
+
 class EnergySectionDialog(QDialog):
     """编辑一首歌的能量段落表。
 
@@ -205,6 +234,9 @@ class EnergySectionDialog(QDialog):
             rec = {"t0": t0, "energy": float(energy),
                    "tier": str(tier or "mid"),
                    "name": (it4.text() if it4 is not None else "")}
+            typ = _type_for_t0(self._rows, t0)
+            if typ:
+                rec["type"] = typ
             tms = None
             if i < len(self._rows):
                 tms = self._rows[i].get("trans_ms")

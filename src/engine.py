@@ -2487,6 +2487,19 @@ class AutoVJEngine(QObject):
         self._phase = "refresh_pool"
         self._sync_media_availability()
         energy = self._energy_for_switch(snap)   # 注意：0.0 就是 0.0，不能当成 0.5
+        # 频闪策略：intro/outro/build 禁；drop 优先；其余按能量随机、不额外管。
+        # 两个自动层（以及多屏下的所有 auto 层）共用这一段的判据。
+        _allow_flash = True
+        _prefer_flash = False
+        _match_tier = force_tier
+        if (getattr(self, "_sec_info", {}) or {}).get("state") == "ok":
+            _allow_flash = bool(self._sec_info.get("allow_flash", True))
+            _prefer_flash = bool(self._sec_info.get("prefer_flash", False))
+            _sec_tier = str(self._sec_info.get("tier") or "")
+            if (force_tier is None or force_tier == _sec_tier
+                    or self._sec_info.get("type") in ("drop", "build", "breakdown")):
+                _match_tier = str(self._sec_info.get("material_tier") or force_tier or "")
+                _match_tier = _match_tier or None
         changed = []
         revision = (getattr(self, "_auto_pool_revision", 0), self._media_availability.revision)
         for lay in self.layers:
@@ -2534,9 +2547,11 @@ class AutoVJEngine(QObject):
             excluded = set(getattr(lay, "_pool_history", ()) or ())
             excluded.update(c.path for c in lay.clips)
             picked = list(match_clips(energy, self.library, role=lay.role, n=AUTO_POOL_SIZE,
-                                      tier=force_tier,
+                                      tier=_match_tier,
                                       exclude_paths=excluded,
-                                      is_available=self._media_available))
+                                      is_available=self._media_available,
+                                      allow_flash=_allow_flash,
+                                      prefer_flash=_prefer_flash))
             lay._auto_played = {path: order for path, order in getattr(lay, "_auto_played", {}).items()
                                 if path in self.library}
             healthy_fixed = (0 <= lay.fixed < len(lay.clips)
@@ -2949,6 +2964,7 @@ class AutoVJEngine(QObject):
         if _bu_on:
             cur = dict(cur)
             cur["tier"] = "mid"
+            cur["type"] = "build"
             cur["name"] = "Build Up"
             cur["t0"] = float(_bu["start"])
             cur["t1"] = float(_bu["end"])
@@ -2959,9 +2975,24 @@ class AutoVJEngine(QObject):
             self._sec_why = "build-up"
         self._sec_tier = cur["tier"]
         self._sec_energy = cur["energy"]
+        _cur_type = str(cur.get("type") or "").strip().lower()
+        _next_row = (secs[i + 1] if 0 <= i + 1 < len(secs)
+                     and isinstance(secs[i + 1], dict) else {})
+        _next_type = str(_next_row.get("type") or "").strip().lower()
+        _next_tier = str(_next_row.get("tier") or "").strip().lower()
+        # 选材档位：breakdown 永不选高动态；build→高能量 drop 强制 mid；
+        # 只有高能量 drop 才按 high，mid/low drop 回到自身档位。
+        _material_tier = sections.section_material_tier(cur, _next_row)
+        _flash_policy = sections.section_flash_policy(cur)
         self._sec_info = {"state": "ok", "i": i, "n": len(secs),
                           "sec": round(float(sec), 2),
                           "tier": cur["tier"], "e": cur["energy"],
+                          "type": _cur_type,
+                          "next_type": _next_type,
+                          "material_tier": _material_tier,
+                          "flash_policy": _flash_policy,
+                          "allow_flash": _flash_policy != "deny",
+                          "prefer_flash": _flash_policy == "prefer",
                           "name": cur["name"]}
         # ★ 下一段提前预热（见 `_presec_tick` / `__init__` 注释）：
         #   必须在 `i != _sec_applied_idx` 判段**之前**执行，边界那一帧
@@ -3074,7 +3105,12 @@ class AutoVJEngine(QObject):
                 done = set()
                 self._presec_done = done
 
-            tier = nxt.get("tier") or "mid"
+            _nxt2 = (secs[i + 2] if i + 2 < n and isinstance(secs[i + 2], dict)
+                     else {})
+            tier = sections.section_material_tier(nxt, _nxt2)
+            _nxt_policy = sections.section_flash_policy(nxt)
+            _nxt_allow_flash = _nxt_policy != "deny"
+            _nxt_prefer_flash = _nxt_policy == "prefer"
             energy = float(nxt.get("energy") or 0.0)
             try:
                 # ⚠ `seed` 仍是**全局**：这里的 rng 是一个跨图层共用的随机序列，
@@ -3128,7 +3164,9 @@ class AutoVJEngine(QObject):
                     picked = list(match_clips(energy, self.library, role=lay.role,
                                               n=AUTO_POOL_SIZE, tier=tier,
                                               exclude_paths=_ex,
-                                              is_available=self._media_available))
+                                              is_available=self._media_available,
+                                              allow_flash=_nxt_allow_flash,
+                                              prefer_flash=_nxt_prefer_flash))
                     if picked:
                         cur_path = (lay.clips[lay.cur].path
                                     if 0 <= lay.cur < len(lay.clips) else None)
@@ -5534,8 +5572,21 @@ class AutoVJEngine(QObject):
         except Exception:                                          # noqa: BLE001
             pass
 
-    def _candidate_indices(self, lay, snap, *, tier=None):
+    def _candidate_indices(self, lay, snap, *, tier=None, allow_flash=None,
+                           prefer_flash=None):
         """当前可切换的候选素材索引（不改动任何状态，供切换与"下一个素材"预估共用）"""
+        _policy = "neutral"
+        if (getattr(self, "_sec_info", {}) or {}).get("state") == "ok":
+            _policy = str(self._sec_info.get("flash_policy") or "neutral")
+            if tier is None:
+                tier = str(self._sec_info.get("material_tier") or "") or None
+            if (str(self._sec_info.get("type") or "") == "breakdown"
+                    and tier == "high"):
+                tier = "mid"
+        if allow_flash is None:
+            allow_flash = _policy != "deny"
+        if prefer_flash is None:
+            prefer_flash = _policy == "prefer"
         _a = self._auto_for(lay)          # ★ U7：按该层所属屏的 auto 参数
         cooldown = float(_a.get("cooldown_sec", 20))
         now = time.perf_counter()
@@ -5544,9 +5595,10 @@ class AutoVJEngine(QObject):
                     if lay.auto_mode else self._media_available(c))]
         prefer = []
         fallback = None   # 缓和段二级兜底：避开高动态/频闪（用中动态/未标动态兜底）
+        flash = {i for i in idxs
+                 if DYNAMIC_FLICKER in set(lay.clips[i].all_tags())}
         if _a.get("energy_map", True):
             hi, lo, mid = [], [], []
-            flash = set()
             for i in idxs:
                 c = lay.clips[i]
                 tags = set(c.all_tags())
@@ -5565,7 +5617,19 @@ class AutoVJEngine(QObject):
             hi_cut = sections.TIER_HI if lay.auto_mode else 0.80
             lo_cut = sections.TIER_LO if lay.auto_mode else 0.40
             if (tier == "high" or (tier is None and _E_sel >= hi_cut)) and hi:
-                prefer = hi                    # 高潮段：优先高动态/频闪
+                if not allow_flash:
+                    # intro/outro/build：只用非频闪高动态；缺口交给中/低动态
+                    prefer = [i for i in hi if i not in flash]
+                    if not prefer:
+                        prefer = [i for i in idxs if i not in flash]
+                        fallback = None
+                elif prefer_flash:
+                    # drop：有频闪就只在频闪里摇；没有才退非频闪高动态
+                    _flash_hi = [i for i in hi if i in flash]
+                    prefer = _flash_hi or [i for i in hi if i not in flash]
+                else:
+                    # 其余段落：频闪不特殊处理，跟高动态一起随机
+                    prefer = hi
             elif tier == "low" or (tier is None and _E_sel < lo_cut):
                 # 缓和段：只低动态；低动态被 cooldown/recent 过滤完→中动态兜底（少选）；
                 # 无低/中动态→避开高动态/频闪（未标动态做最后手段）。绝不选未标/高动态/频闪优先。
@@ -5593,6 +5657,9 @@ class AutoVJEngine(QObject):
                      and (lay.clips[i].path not in lay.recent or now - lay.last_switch_t > cooldown)]
         if not cands:
             cands = [i for i in idxs if i != lay.cur]
+        if not allow_flash:
+            # 非 drop 段：连兜底也不许回填频闪；宁可这一拍不切，也不闪。
+            cands = [i for i in cands if i not in flash]
         fresh = {clip.path for clip in least_recent_clips(lay, [lay.clips[i] for i in cands])}
         return [i for i in cands if lay.clips[i].path in fresh]
 
@@ -9081,8 +9148,7 @@ class AutoVJEngine(QObject):
         if not row:
             return None
         name = str(row.get("name") or "").lower()
-        tier = str(row.get("tier") or "").lower()
-        if tier != "high" and "drop" not in name:
+        if not sections.section_is_drop(row):
             return None
         try:
             t0 = round(float(row.get("t0") or 0.0), 3)

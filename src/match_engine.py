@@ -73,14 +73,14 @@ def score_of(m):
     return 0.5
 
 
-def _by_score(group, target, jitter=0.25, exclude_paths=()):
+def _by_score(group, target, jitter=0.15, exclude_paths=()):
     """组内按「动态分离目标多近」排序，带随机抖动。
 
     ★ 2026-10-30 用户：「给素材也打分…roll 素材池时优先挑选贴近的数字」。
       只在这个**档位组内部**调整顺序 —— 档位（低/中/高）仍然一票否决，
       分数只决定"同一档里先挑谁"。
     抖动 `jitter` 是必须的：没有它，同一批里分数最接近的几首会被**每次都选中**，
-    换池就变成"永远那几个"。0.25 相当于"差 0.25 分以内的素材视为并列，随机"。
+    换池就变成"永远那几个"。0.15 相当于"差 0.15 分以内的素材视为并列，随机"。
     没打分的素材按 0.5（中性）参与，不会因为缺数据被系统性排到最后。
     """
     if not group:
@@ -91,12 +91,16 @@ def _by_score(group, target, jitter=0.25, exclude_paths=()):
 
 
 def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None,
-                is_available=None):
+                is_available=None, allow_flash=True, prefer_flash=False):
     """从素材库挑素材（按动态档 + 能量，不再看曲风）。
 
     :param n: 最多返回几个；``None``/``<=0`` = 返回该档全部候选。
     :param exclude_paths: 刚进过池/刚播过的素材路径；优先避开，数量不够时才回填。
     :param is_available: 后台文件可用性快照；缺失项连兜底也不能回填。
+    :param allow_flash: 该段是否允许频闪素材。intro/outro/build 传 False；
+        其余段（含旧库）传 True。
+    :param prefer_flash: drop 段传 True：高动态里先排频闪，再排非频闪；
+        False 时频闪/非频闪按动态分一起排。
     """
     cands = [m for m in library.values() if is_auto_candidate(m, role, is_available)]
     if not cands:
@@ -116,9 +120,23 @@ def match_clips(energy, library, role="bg", n=8, tier=None, exclude_paths=None,
 
     if eff == "high":
         hi = [m for m in cands if _is_hi(_tags(m))]
-        rest = [m for m in cands if m not in hi]
-        picked = (_by_score(hi, target, exclude_paths=_ex)
-                  + _by_score(rest, target, exclude_paths=_ex))
+        if not allow_flash:
+            # intro/outro/build：只用非频闪高动态；缺口交给中/低动态，
+            # 不把频闪素材从 rest 里回填进来。
+            hi = [m for m in hi if DYNAMIC_FLICKER not in _tags(m)]
+            rest = [m for m in cands
+                    if m not in hi and DYNAMIC_FLICKER not in _tags(m)]
+        else:
+            rest = [m for m in cands if m not in hi]
+        if allow_flash and prefer_flash:
+            flash = [m for m in hi if DYNAMIC_FLICKER in _tags(m)]
+            nonflash = [m for m in hi if DYNAMIC_FLICKER not in _tags(m)]
+            picked = (_by_score(flash, target, exclude_paths=_ex)
+                      + _by_score(nonflash, target, exclude_paths=_ex)
+                      + _by_score(rest, target, exclude_paths=_ex))
+        else:
+            picked = (_by_score(hi, target, exclude_paths=_ex)
+                      + _by_score(rest, target, exclude_paths=_ex))
     elif eff == "low":
         # 缓和段：低动态优先 → 中动态兜底 → 全池（**绝不主动选高动态/频闪**）
         lo = [m for m in cands if DYNAMIC_LOW in _tags(m)]

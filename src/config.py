@@ -511,11 +511,31 @@ class Config:
                         pass
         # 全部失败：保持默认值（软件照常能打开）
 
+    def _cancel_pending_flush(self):
+        """Cancel a queued deferred write before a forced write supersedes it.
+
+        ★ 2026-12-04：非强制 save 现在全部走后台定时器。`flush()` 若只做
+        `save(force=True)` 而不取消已排队的定时器，定时器醒来后会再写一遍
+        （测试里表现为一次 flush + 一次点击产生两次写盘）。
+        """
+        try:
+            with self._timer_lock:
+                t = self._pending_timer
+                self._pending_timer = None
+        except Exception:                                      # noqa: BLE001
+            return
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:                                  # noqa: BLE001
+                pass
+
     def flush(self):
         """把合并窗口里还没落盘的改动立刻写掉（退出/导出/切页前调用）。
 
         没有脏改动时是**零成本**的（不碰磁盘），可以随手调。
         """
+        self._cancel_pending_flush()
         if getattr(self, "_dirty", False):
             self.save(force=True)
 
@@ -574,15 +594,15 @@ class Config:
             if getattr(self, "_batch", 0) > 0:
                 self._dirty = True
                 return
-            # ★★ 2026-10-19 审计修复：**合并写盘**。
-            #   滑条每动一格都调 save()，而单次真写=229KB dump+fsync+备份 ≈ 24~28ms
-            #   ⇒ 拖 2 秒卡 1.5~3 秒（现场调参一顿一顿）。
-            #   现在 0.4 秒窗口内的多次调用只标脏、不落盘；退出/导出前 flush() 保证不丢。
-            _now = time.monotonic()
-            if _now - float(getattr(self, "_last_write_t", 0.0)) < SAVE_COALESCE_SEC:
-                self._dirty = True
-                self._schedule_flush()
-                return
+            # ★★ 2026-12-04（用户：点一下界面卡一下，视频预览也停）：
+            #   非强制保存一律交给后台合并写入线程，GUI 线程**绝不做 fsync**。
+            #   实测 split state 单次 save = 242~275ms（其中 6 次 fsync ≈ 219ms；
+            #   见 .agent/2026-12-04-03-20 的 benchmark）。旧逻辑只合并 0.4s 内的连续
+            #   调用：正常一秒点一下，每次都会在 GUI 线程真写一次 ⇒ 整窗 + 预览一起停。
+            #   `request_save()` 只标脏并起 0.45s 定时器，定时器线程再 `save(force=True)`。
+            #   退出/导出/迁移等需要“立刻落盘”的路径仍显式走 `flush()` / `save(force=True)`。
+            self.request_save()
+            return
         with self._save_lock:
             if getattr(self, "_closed", False):
                 return
