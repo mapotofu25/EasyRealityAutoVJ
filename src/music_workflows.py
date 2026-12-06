@@ -341,11 +341,21 @@ class MusicWorkflowController:
             pass
 
     def _on_music_scan_done(self, *_a):
-        """扫描线程结束（正常或异常）⇒ 放开重入守卫。"""
+        """扫描线程结束（正常或异常）⇒ 放开重入守卫并丢弃旧波形缓存。"""
         win = self.win
         win._scan_pending = False
         try:
             win.music_bar.hide()
+        except Exception:                                      # noqa: BLE001
+            pass
+        # The scan writes `.wj` files after a previous refresh may already have
+        # cached False for these paths.  Clear it *before* the finished-refresh
+        # callback rebuilds the table, otherwise waveforms stay blank until a
+        # full restart (reported when scanning while the show is running).
+        try:
+            panel = getattr(win, "music_panel", None)
+            if panel is not None:
+                panel.invalidate_wave_cache()
         except Exception:                                      # noqa: BLE001
             pass
 
@@ -375,6 +385,9 @@ class MusicWorkflowController:
         win.music_bar.setFormat("曲库扫描…")
         win.music_bar.show()
         win._music_scan.progress.connect(win._on_music_progress)
+        # Invalidate stale waveform negatives *before* the finished refresh
+        # below; this handler was previously connected after it.
+        win._music_scan.finished.connect(win._on_music_scan_done)
         dlg = getattr(win, "music_dialog", None)
         if dlg:
             dlg.progress.show()
@@ -389,8 +402,6 @@ class MusicWorkflowController:
         #   时长/指纹都还取不到。扫完再查一次既完整又不打扰。
         win._music_scan.finished.connect(
             lambda: win.find_duplicate_music(auto=True))
-        # ★ 守卫复位挂在 finished 上：线程正常/异常结束都会 emit（见 `_scan_busy`）
-        win._music_scan.finished.connect(win._on_music_scan_done)
         try:
             win._music_scan.start()
         except Exception:                                          # noqa: BLE001
@@ -465,12 +476,14 @@ class MusicWorkflowController:
         win.music_bar.setFormat("曲库扫描…")
         win.music_bar.show()
         win._music_scan.progress.connect(win._on_music_progress)
+        # Same ordering requirement as scan_music(): clear old waveform
+        # negatives before the finished refresh rebuilds the table.
+        win._music_scan.finished.connect(win._on_music_scan_done)
         if dlg:
             dlg.progress.show()
             dlg.progress.setRange(0, 1)
             win._music_scan.finished.connect(
                 lambda: (dlg.progress.hide(), dlg.refresh(), win._init_recognizer()))
-        win._music_scan.finished.connect(win._on_music_scan_done)
         try:
             win._music_scan.start()
         except Exception:                                          # noqa: BLE001

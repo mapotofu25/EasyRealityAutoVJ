@@ -28,10 +28,11 @@ except Exception:                      # 源码模式 / 未经打包
 #   修正 mid/low drop、breakdown 能量上限、intro/outro/build 禁闪等。
 # ★ 2026-12-06：1.5 fix —— 右下角状态栏段落显示优先读取曲库段表
 #   （与 ERLIB/引擎同一份 type/name），无段表/位置时回退实时音源估计。
-#   fix2/fix3/fix4 是内部构建轮次；对外版本号统一显示「1.5 fix」。
+# ★ 2026-12-07：1.5 fix2 —— 修正 144 BPM 曲目被 8 分音符踢腿误判成 288 BPM；
+#   扫描完成/演出中扫描后立即可见波形，不再需要重启。
 APP_OFFICIAL = True
 APP_CHANNEL = ""
-APP_VERSION = "1.5 fix"
+APP_VERSION = "1.5 fix2"
 APP_VERSION_NUM = BUILD_VER or "dev"     # 仅供版本比较/日志，不直接展示
 APP_BUILD = BUILD_DATE or ""
 APP_SEQ = BUILD_SEQ

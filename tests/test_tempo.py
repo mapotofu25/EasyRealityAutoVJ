@@ -227,6 +227,30 @@ def test_dense_mix_grid_requires_a_supported_tempo_family():
     assert fast_feature_bpm({"Elow": env, "dt": dt}, peaks) == pytest.approx(220, abs=.1)
 
 
+def test_fast_pulse_is_rejected_when_the_half_time_peak_is_stronger():
+    # Addicted 2 Love (Digi-Tizio Mix): 144.4 BPM, 8th-note kicks look like 288.8.
+    # The scan's 144.4 peak is stronger than the fast peak; fast confirmation must
+    # not override the stronger supported half-time family.
+    dt = .01
+    t = np.arange(8000) * dt
+    phase = (t * 288.8 / 60) % 1
+    env = np.exp(-np.minimum(phase, 1 - phase) ** 2 / .004)
+    peaks = [(144.4, 2.606), (288.8, 2.354)]
+    assert fast_kick_bpm(env, dt) == pytest.approx(288.8, abs=.5)
+    assert fast_feature_bpm({"Elow": env, "dt": dt}, peaks) == 0
+
+
+def test_fast_pulse_is_kept_when_the_fast_peak_is_stronger():
+    # A genuine 288 BPM pulse must survive when the fast candidate is the stronger
+    # one; the guard only resolves double-time ambiguity.
+    dt = .01
+    t = np.arange(8000) * dt
+    phase = (t * 288.8 / 60) % 1
+    env = np.exp(-np.minimum(phase, 1 - phase) ** 2 / .004)
+    peaks = [(144.4, 2.2), (288.8, 2.7)]
+    assert fast_feature_bpm({"Elow": env, "dt": dt}, peaks) == pytest.approx(288.8, abs=.5)
+
+
 @pytest.mark.parametrize("width,offset", [(4, .5), (4, 2.25), (8, 3.5), (8, -2.25)])
 def test_grid_cells_use_phase_before_quantizing(width, offset):
     from engine import AutoVJEngine

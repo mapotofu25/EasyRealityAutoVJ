@@ -127,16 +127,74 @@ def fast_grid_bpm(envelope, dt, candidates, radius=.6, *, min_bpm=200.0, min_bea
     return best_bpm
 
 
-def fast_feature_bpm(features, peaks):
-    """Use interval evidence first; dense mixes also need a matching half-tempo peak."""
+FAST_DOUBLE_GUARD_BPM = 240.0
+FAST_DOUBLE_GUARD_RATIO = 1.02
+
+
+def _peak_score(peaks, bpm, tol=.02):
+    """Strongest scan-grid score near ``bpm`` (0 when absent)."""
+    best = 0.0
+    try:
+        target = float(bpm)
+    except (TypeError, ValueError):
+        return 0.0
+    for b, score in peaks or ():
+        try:
+            b, score = float(b), float(score)
+        except (TypeError, ValueError):
+            continue
+        if b > 0 and abs(b - target) <= max(.5, target * float(tol)):
+            best = max(best, score)
+    return best
+
+
+def _fast_looks_double_time(fast, peaks):
+    """Reject a fast pulse when a stronger supported half-time peak exists.
+
+    144.4 BPM tracks often have kicks on every 8th note; the low-frequency
+    pulse then looks like 288.8.  The old fast path returned that value before
+    the normal scan candidate check, so Addicted 2 Love showed 288.85 BPM.
+    Keep genuine 200..240 BPM tracks (where ``pick_bpm`` may legitimately choose
+    half-time), but for >240 prefer the fast result only when its scan peak is
+    at least as strong as the half-time peak.
+    """
+    try:
+        fast = float(fast)
+    except (TypeError, ValueError):
+        return False
+    if fast <= FAST_DOUBLE_GUARD_BPM:
+        return False
+    fast_score = _peak_score(peaks, fast)
+    half_score = _peak_score(peaks, fast / 2.0)
+    return bool(fast_score > 0 and half_score > 0
+                and half_score >= fast_score * FAST_DOUBLE_GUARD_RATIO)
+
+
+def fast_feature_bpm(features, peaks, meta=None):
+    """Use interval evidence first; dense mixes also need a matching half-tempo peak.
+
+    ``meta`` is an optional diagnostic dict.  When the fast candidate is rejected
+    as double-time it receives ``{"double_time": <bpm>}`` so the caller can also
+    invalidate Beat This' bar-phase anchor.
+    """
     e, dt = features["Elow"], features["dt"]
+
+    def _reject(value):
+        if not _fast_looks_double_time(value, peaks):
+            return False
+        if isinstance(meta, dict):
+            meta["double_time"] = float(value)
+        return True
+
     direct = fast_kick_bpm(e, dt)
     if direct:
-        return direct
+        return 0.0 if _reject(direct) else direct
     candidates = [b for b, score in peaks if 200 <= b <= BPM_MAX
                   and any(abs(2 * half - b) <= 1 and hs >= .7 * score for half, hs in peaks)]
     direct = fast_grid_bpm(e, dt, candidates)
     if direct:
+        if _reject(direct):
+            return 0.0
         return float(min(candidates, key=lambda b: abs(b - direct)))
     if len(e) * dt < 45 or not candidates:
         return 0.0
@@ -146,5 +204,6 @@ def fast_feature_bpm(features, peaks):
              for start in np.linspace(0, len(e) - width, 4).astype(int)]
     good = [v for v in votes if v > 0]
     if len(good) >= 3 and max(good) - min(good) <= 1:
-        return float(min(candidates, key=lambda b: abs(b - np.median(good))))
+        chosen = float(min(candidates, key=lambda b: abs(b - np.median(good))))
+        return 0.0 if _reject(chosen) else chosen
     return 0.0

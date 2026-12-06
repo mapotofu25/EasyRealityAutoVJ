@@ -101,7 +101,7 @@ DEFAULT_VDJ = ""           # 不硬编码路径，统一由 vdj_db_path() 自动
 # 只对过期 / 缺失的网格重算（见 ui_main 扫描），而不用整库全量重扫。
 #   1 = 初版（隐式，未写入 grid dict）
 #   2 = 2026-09-27：_assemble 输出显式带 grid_ver；配合增量补网格
-GRID_VER = 8          # 8 = 2026-11-18 八拍相位/结构分段同步；存量网格需重算
+GRID_VER = 9          # 9 = 2026-12-07 快拍倍频守卫；存量网格需重算
                       # 4 = 2026-10-30：BPM 分析长度 180 秒 → `GRID_MAXSEC`(600)。
                       #     长曲里 1% 级别的双 BPM 歧义（Crescent Horizon 298 秒：
                       #     前 120 秒 ≈145、后 178 秒 ≈143.5）在 180 秒窗上分不开 ⇒
@@ -1222,7 +1222,8 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     else:
         peaks, bpm_auto = [], (float(bpm_hint) if bpm_hint else 0.0)
 
-    fast_bpm = fast_feature_bpm(f, peaks) if peaks else 0.0
+    _fast_meta = {}
+    fast_bpm = fast_feature_bpm(f, peaks, meta=_fast_meta) if peaks else 0.0
     if fast_bpm:
         bpm_auto = fast_bpm
     bpm = float(bpm_hint) if bpm_hint else bpm_auto
@@ -1334,6 +1335,17 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
 
     phrase, contrast, _ = phrase_phase(f, base, period, slots=_slot04)
     anchor = base + phrase * period
+
+    # A rejected 288 BPM fast pulse must not move the existing 144 BPM grid.
+    # Beat This' anchor (and the old 288 grid) is still the correct bar start;
+    # recomputing phrase at the new period selected +4 beats for Addicted 2 Love,
+    # while VDJ/ERLIB both mark the start at ~0.13 s.  Keep the BT anchor/phrase 0
+    # for this specific double-time correction.
+    if _fast_meta.get("double_time") and bt_used and anchor_hint is not None:
+        base = float(anchor_hint)
+        phrase = 0
+        contrast = 0.0
+        anchor = base
 
     # ★ 2026-10-28：**倍速消歧**。只在"没有外部 BPM"时做（VDJ 给了 bpm_hint 就不动）。
     #   ⚠ Beat This（bt_used）也要纠：它给的 BPM 同样会落在 2× 上

@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKSPACE = os.path.dirname(ROOT)
 LEGACY = r"P:\ERAVJ"
 OUT_DIR = os.path.join(ROOT, "发行版")
-OUT = os.path.join(OUT_DIR, "EasyReality_Tools_1.5.zip")
+OUT = os.path.join(OUT_DIR, "EasyReality_Tools_1.5fix2.zip")
 TOP = "工具集"
 
 README_TXT = r"""Easy Reality — 工具集 1.5（2026.12.06）
@@ -73,7 +73,7 @@ ITEMS = [
     (os.path.join(LEGACY, "EasyReality_音频发送端", "dist_sender",
                   "EasyReality_音频发送端.exe"),
      "EasyReality_音频发送端.exe"),
-    (os.path.join(WORKSPACE, "ERLIB_曲库分析", "dist_erlib_1.5final",
+    (os.path.join(WORKSPACE, "ERLIB_曲库分析", "dist_erlib_fix2",
                   "ERLIB曲库分析.exe"),
      "ERLIB曲库分析.exe"),
     (os.path.join(LEGACY, "AutoVJ", "NDI局域网测试", "NDI接收自检.exe"),

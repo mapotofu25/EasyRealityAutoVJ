@@ -2284,6 +2284,19 @@ class MusicLibraryPanel(QWidget):
         except Exception:                                          # noqa: BLE001
             return None
 
+    def invalidate_wave_cache(self):
+        """Drop negative/positive envelope cache after a scan or import.
+
+        A scan can create the ``.wj`` file after the panel already cached
+        ``False`` for a path.  Merely refreshing the table would keep showing
+        blank waveforms until the app restarts; the scan-completion handler
+        therefore calls this before its refresh.
+        """
+        try:
+            self._wave_cache.clear()
+        except Exception:                                        # noqa: BLE001
+            self._wave_cache = {}
+
     def _wave_for(self, path):
         """取波形包络：`(amp[160], dur)`；没有缓存返回 None。
 
