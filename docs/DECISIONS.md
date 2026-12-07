@@ -54,8 +54,8 @@
 
 ### D7 产物形态：onedir `.app`、ad-hoc 签名、按架构分别构建 —— 已确认（实现决策）
 - `tools/build_erlib_mac.py` 复用 Windows 版 `build_erlib_exe.py` 的 hiddenimports、excludes 和模型清单，两边打进去的内容一致。
-- macOS 不用 onefile（没有解压步骤，启动更快）。没有开发者证书，只做 ad-hoc 签名：首次打开要在 Finder 里右键选「打开」，
-  或在「系统设置 → 隐私与安全性」里放行。
+- macOS 不用 onefile（没有解压步骤，启动更快）。没有开发者证书，只做 ad-hoc 签名：下载后首次打开要在「系统设置 → 隐私与安全性」里点「仍要打开」
+  （macOS 15 起右键 → 打开已不能放行），或 `xattr -dr com.apple.quarantine`。
 - numpy 和 onnxruntime 的 wheel 分架构，做不了 universal2。Intel 版在 Intel Mac 上构建，Apple Silicon 版要在 Apple Silicon Mac 上用同一脚本构建。
 - 构建需要 Xcode 命令行工具：PyInstaller 要调用 `lipo` 和 `install_name_tool`。
 
@@ -78,3 +78,9 @@
   仍然在有测试曲库的机器上，用打包好的 app 跑 `ERLIB_PARITY_ARGS`（D8）。
 - 仓库是公开的，提交里不写人名、机器名。
 - 放弃的方案：只在本机打包（要装命令行工具，也打不出 Apple Silicon 版）。
+
+### D11 发布：两种芯片分开放进 v1.5fix2 Release —— 已确认（用户 2026-12-07「两个吧」）
+- 资产名 `ERLIB_macOS_Intel_1.5fix2.zip`、`ERLIB_macOS_AppleSilicon_1.5fix2.zip`。文件名用 ASCII，和现有资产风格一致；zip 内的 app 名仍为中文。
+- 文件就是 CI run 47792563713（提交 `332e493`）的产物，没有重新打包。Intel 版做过真机一致性验证；Apple Silicon 版只做过 CI 冒烟。
+- 放弃的方案：合成一个 zip（下载量翻倍）；只发 Intel 版（M 系列 Mac 要靠 Rosetta 运行，比较慢）。
+- 原 Release 说明保留，只增加了 macOS 下载与使用小节。

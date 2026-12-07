@@ -22,6 +22,7 @@ ERLIB 曲库分析 macOS 版移植，分支 `codex/macos-port`（基于 `30e99a1
 | `.app` 打包脚本 `tools/build_erlib_mac.py` | 已实现；在 CI 上使用（**已验证**，见下一行）。用户的 Mac 没装 Xcode 命令行工具，本机打包未做 |
 | GitHub Actions 打包（`.github/workflows/erlib-macos.yml`，Intel + Apple Silicon：测试 → 打包 → `tools/erlib_mac_smoke.py`） | **已验证**（2026-12-07 run 47788591193）：两种架构的回归测试、打包、打包后冒烟（合成 128 BPM 扫描 → 导出 BPM 128、有段落；界面启动进事件循环）全部通过。产物 zip：Intel 72 MB，Apple Silicon 70 MB |
 | 打包后一致性 + 冒烟（Intel `.app`，用户的 Mac） | **已验证**（CI run 47792563713 的产物）：`ERLIB_PARITY_ARGS` 退出码 0（`frozen=True`，结果与源码运行相同）；`tools/erlib_mac_smoke.py` 通过（cocoa 窗口显示，2 个音频设备）。报告在桌面 `03_测试报告/` |
+| 发布 | 2026-12-07 已上传到 GitHub Release v1.5fix2（两种芯片各一个 zip，说明已更新；D11） |
 | Apple Silicon 版 | CI 已构建并冒烟通过；真机（与 Windows 数据对比、人工使用）**未验证** |
 | 最低系统版本 | PySide6 6.11 的 Qt 库要求 **macOS 15**（CI 产物里的 minos），Info.plist 已从 13.0 改为 15.0 |
 | 试听播放（sounddevice → CoreAudio）实际出声 | 未验证：远程无法听声音，只确认设备能枚举到 |
