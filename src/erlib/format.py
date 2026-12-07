@@ -101,6 +101,10 @@ _SCHEMA = (
     #   ⚠ 绝不能拿 `rel_path` 兼这个职 —— 它是**跟着包走**的相对路径，
     #     一旦写成 `<曲库目录>\\…` 绝对路径就等于把位置带进导出包了。
     " src_path TEXT,"
+    # 码表指纹签名 / 文件 MD5（演出机认歌与去重）；sections_auto=0 表示段落被手改过。
+    " fp_id TEXT,"
+    " file_md5 TEXT,"
+    " sections_auto INTEGER DEFAULT 1,"
     # ★ 2026-11-06：导入顺序（列表按它倒序显示 ⇒ 新导入的在最上面）。
     #   老库由 `_migrate` 按 `scanned_at` 回填。
     " import_seq INTEGER,"
@@ -165,7 +169,8 @@ def _migrate(conn):
             except Exception:                                    # noqa: BLE001
                 pass
 
-    for col in ("manual", "sections", "sections_raw", "src_path", "build_up"):
+    for col in ("manual", "sections", "sections_raw", "src_path", "fp_id", "file_md5",
+                "build_up"):
         if col in cols:
             continue
         try:
@@ -178,6 +183,12 @@ def _migrate(conn):
                       % (col, e))
             except Exception:                                    # noqa: BLE001
                 pass
+    if "sections_auto" not in cols:
+        try:
+            conn.execute("ALTER TABLE songs ADD COLUMN sections_auto INTEGER DEFAULT 1")
+            conn.commit()
+        except Exception:                                        # noqa: BLE001
+            pass  # 他处持写锁时下次打开再补
 
 
 # ==========================================================================
@@ -365,8 +376,8 @@ class LibWriter:
             " song_id, rel_path, file_name, file_size, duration, artist, title,"
             " genre_raw, genres, styles, source, level, ai_zh, grid, fp_count,"
             " cover_size, scanned_at, manual, sections, sections_raw, src_path,"
-            " import_seq, build_up)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " fp_id, file_md5, sections_auto, import_seq, build_up)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (sid, m.get("rel_path", ""), m.get("file_name", ""),
              int(m.get("file_size") or 0), float(m.get("duration") or 0.0),
              m.get("artist", ""), m.get("title", ""), m.get("genre_raw", ""),
@@ -374,7 +385,9 @@ class LibWriter:
              m.get("level", ""), _j(m.get("ai_zh")), _j(m.get("grid")),
              len(list(fps or ())), len(cover_bytes or b""),
              time.time(), _j(manual_val), _j(m.get("sections")),
-             _j(m.get("sections_raw")), m.get("src_path", ""), _seq,
+             _j(m.get("sections_raw")), m.get("src_path", ""),
+             str(m.get("fp_id") or ""), str(m.get("file_md5") or ""),
+             int(m.get("sections_auto", 1) or 0), _seq,
              _j(m.get("build_up"))))
         rows = [(sid, h, int(o)) for h, o in (fps or ())]
         if rows:
@@ -395,7 +408,7 @@ class LibWriter:
         if commit:
             self.conn.commit()
 
-    def update_sections(self, sid, sections, sections_raw=None):
+    def update_sections(self, sid, sections, sections_raw=None, auto=0):
         """只更新**能量段落**两列（其它字段原样保留）。返回命中行数。
 
         ★ 2026-10-31（用户「照 ERAVJ 详情页重做」）：详情页新增「按 BPM 重新分段」，
@@ -410,10 +423,10 @@ class LibWriter:
                     return ""
                 return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
             cur = self.conn.execute(
-                "UPDATE songs SET sections=?, sections_raw=? WHERE song_id=?",
+                "UPDATE songs SET sections=?, sections_raw=?, sections_auto=? WHERE song_id=?",
                 (_j(sections),
                  _j(sections if sections_raw is None else sections_raw),
-                 int(sid)))
+                 int(auto), int(sid)))
             self.conn.commit()
             return int(cur.rowcount or 0)
         except Exception as e:                                   # noqa: BLE001
@@ -452,6 +465,23 @@ class LibWriter:
                  r.get("genre", ""), _j(r.get("genres")),
                  r.get("source", ""), r.get("level", ""), int(sid)))
             return max(0, int(cur2.rowcount))
+        except Exception:                                        # noqa: BLE001
+            return 0
+
+    def update_build_up(self, sid, build_up):
+        """只更新一首歌的 Build Up 标记（详情页保存用）。返回是否命中一行。"""
+        def _j(v):
+            if v is None:
+                return ""
+            if isinstance(v, (list, dict)):
+                return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+            return str(v)
+
+        try:
+            cur = self.conn.execute("UPDATE songs SET build_up=? WHERE song_id=?",
+                                    (_j(build_up), int(sid)))
+            self.conn.commit()
+            return max(0, int(cur.rowcount))
         except Exception:                                        # noqa: BLE001
             return 0
 
@@ -551,10 +581,23 @@ class LibReader:
     def __init__(self, path):
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
-        # 只读 URI：防手滑写坏别人的包
-        self.conn = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3f"),
-                                    uri=True)
         self.path = path
+        self._rw_fallback = False
+        self.conn = None
+        try:
+            # 只读 URI：防手滑写坏别人的包
+            self.conn = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3f"),
+                                        uri=True)
+            self.conn.execute("PRAGMA schema_version").fetchone()
+        except sqlite3.Error:
+            # WAL 库缺 -shm 等情况下只读 URI 打不开，退回普通连接读取。
+            try:
+                if self.conn is not None:
+                    self.conn.close()
+            except Exception:                                    # noqa: BLE001
+                pass
+            self.conn = sqlite3.connect(path, timeout=30.0)
+            self._rw_fallback = True
         # ★ 2026-11-01：`check_versions()` 的"网格版本过期"结果（只警告，不拒绝）。
         #   形状 `(包里的 grid_ver, 本机 grid_ver)`；一致/还没查过 ⇒ None。
         #   ⚠ 必须在 `__init__` 里先置 None：调用方（`transfer.import_into`、

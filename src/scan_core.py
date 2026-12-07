@@ -217,17 +217,14 @@ def segments_for_signal(sig, sr, dur, grid, feats, mode=None, grid_manual=None):
         sgr = sg
     else:
         sgr = S.auto_segments(f, dur=d2, grid=None, phrase_grid=gm)
-    # ★ 2026-12-06：与 ERLIB 对齐 —— 类型模型训练用的是 raw 八拍段；
-    #   显示/推理也统一用 raw，否则 defrag 后的段数与训练时不一致，
-    #   同一首歌在 ERLIB / AutoVJ 会得到不同段落。sg 保留兼容入口，
-    #   但内容与 sgr 一致。
+    # ★ 与 Windows ERLIB 1.5fix2 exe 一致：sg 走 defrag 标注，sgr 保留 raw 八拍段
+    #   （类型模型按 raw 段训练）。ERLIB 扫描在 scanner.scan_one 里再以 raw 为准覆盖。
     try:
         import phrase_struct as _ps
+        if sg:
+            sg = _ps.annotate_sections_model(sg, f, gm or grid, defrag=True)
         if sgr:
             sgr = _ps.annotate_sections_model(sgr, f, gm or grid, defrag=False)
-            sg = [dict(s) for s in sgr]
-        elif sg:
-            sg = _ps.annotate_sections_model(sg, f, gm or grid, defrag=False)
     except Exception:                                            # noqa: BLE001
         pass
     return (sg or None), (sgr or None)

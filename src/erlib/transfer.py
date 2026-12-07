@@ -15,8 +15,26 @@ r"""erlib 包之间的**传输逻辑** —— 与界面解耦，便于自动化�
 from app_paths import storage_join
 
 import os
+import unicodedata
 
 from erlib.format import LibReader, LibWriter
+
+
+def _portable_names(s):
+    """导出包里的文件名/相对路径统一成 Windows 版的写法（macOS/Linux 导出时用）。
+
+    演出机是 Windows：Windows 版导出的 `rel_path` 用 `\\` 分隔、文件名是 NFC；
+    macOS 上 `os.path.relpath` 得到 `/`，文件系统给出的名字可能是 NFD（日文浊音等）。
+    不统一的话同一首歌两边导出的包不一致，按文件名去重/匹配 Build Up 也会对不上。
+    工作库本身保持本机写法（试听要靠它找文件），只在写进导出包时转换。
+    """
+    if os.sep == "\\":
+        return s
+    for k in ("rel_path", "file_name"):
+        v = s.get(k)
+        if isinstance(v, str) and v:
+            s[k] = unicodedata.normalize("NFC", v).replace(os.sep, "\\")
+    return s
 
 
 def count_songs(path):
@@ -176,6 +194,7 @@ def export_subset(work, out_path, sids, on_progress=None, app_ver="erlib"):
                     continue
                 s = dict(s)
                 s.pop("src_path", None)          # ← 本机绝对路径，绝不进包
+                _portable_names(s)               # ← macOS/Linux：分隔符与 Unicode 形式对齐 Windows
                 w.add_song(sid, s, src.fingerprints_of(sid),
                            src.cover(sid), commit=False,
                            waveform=src.waveform(sid))

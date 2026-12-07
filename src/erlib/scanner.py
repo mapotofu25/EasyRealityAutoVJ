@@ -26,8 +26,6 @@ r"""erlib **扫描核心** —— 复用 ERAVJ 主程序的模块，产出**只�
 主程序实测：1/4/8 线程 = 2.94/2.53/2.45 秒·首，**加速只有 1.16~1.20×**
 （瓶颈是磁盘 IO + 内存带宽）。erlib 默认 `min(4, 核数//4)` —— 够用且不抢机器资源。
 """
-from app_paths import data_root
-from app_paths import storage_join
 
 import io
 import os
@@ -84,11 +82,12 @@ def find_audio(root, follow=True):
 
 def decode(path):
     """解码成「单声道 float32 + 采样率 + 时长」。失败抛异常（由调用方吞）。"""
-    # ★ 2026-11-22：soundfile 对个别 FLAC 会报 "decoder lost sync"；
-    #   统一走 audio_decode（PyAV 兜底），波形/网格才不会整首消失。
-    from audio_decode import decode_mono
-    sig, sr, dur = decode_mono(path, maxsec=None)
-    return sig, int(sr), float(dur)
+    import soundfile as sf
+    info = sf.info(path)
+    dur = float(info.duration)
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    sig = np.mean(data, axis=1).astype(np.float32, copy=False)
+    return sig, int(sr), dur
 
 
 def read_tags(path):
@@ -178,30 +177,6 @@ class Scanner:
     # ---------------- 单首 ----------------
     def scan_one(self, path):
         """返回 `(sid, meta_dict, fps, cover_bytes, waveform)`；失败抛异常（调用方吞）。"""
-        from pathlib import Path
-        from app_paths import runtime_root
-        from asset_metadata import companion_path
-        from analysis_library import AnalysisLibrary
-        from audio_companions import read_result, publish_result
-        library = AnalysisLibrary(runtime_root())
-        if not getattr(self, "_force_companion", False) and companion_path(Path(path)).is_file():
-            try:
-                metadata, automatic, manual, hashes = read_result(path, library, lambda: self._stop)
-                if hashes:
-                    restored = dict(automatic, **manual)
-                    if "grid_manual" in restored:
-                        restored["manual"] = restored["grid_manual"]
-                    restored.update(src_path=os.path.abspath(path), file_name=os.path.basename(path),
-                                    rel_path=os.path.relpath(path, self.root) if self.root else os.path.basename(path))
-                    with self._stats_lock:
-                        self.stats["reused"] = self.stats.get("reused", 0) + 1
-                    return (automatic["song_id"], restored, hashes, metadata.components.get("cover.jpg"),
-                            metadata.json_component("waveform.json") if "waveform.json" in metadata.components else None)
-            except InterruptedError:
-                raise
-            except Exception as exc:
-                with self._stats_lock:
-                    self.stats.setdefault("companion_errors", []).append((os.path.basename(path), str(exc)))
         self._ensure()
         from erlib.format import song_id_of
         t0 = time.perf_counter()
@@ -210,6 +185,15 @@ class Scanner:
 
         import fp as _fp
         fps = _fp.fingerprint_audio(sig, sr)
+        # 码表指纹签名与文件 MD5 随包导出，演出机据此认歌和去重；单项失败只留空。
+        try:
+            _fp_id = _fp.signature_from_hashes(fps)
+        except Exception:                                      # noqa: BLE001
+            _fp_id = ""
+        try:
+            _file_md5 = _fp.file_md5(path)
+        except Exception:                                      # noqa: BLE001
+            _file_md5 = ""
         t2 = time.perf_counter()
 
         artist, title = read_tags(path)
@@ -282,7 +266,8 @@ class Scanner:
                     if not _seg_mode:
                         try:
                             import json as _json
-                            _sp = storage_join(str(data_root()), "erlib_settings.json")
+                            _sp = os.path.join(os.environ.get("LOCALAPPDATA") or "",
+                                               "AutoVJ", "erlib_settings.json")
                             with io.open(_sp, "r", encoding="utf-8") as _sf:
                                 _seg_mode = str((_json.load(_sf) or {}).get("seg_mode")
                                                 or "").strip().lower()
@@ -444,22 +429,11 @@ class Scanner:
             # ★ 2026-10-31：能量段落（与主程序扫描产出完全一致）
             "sections": secs or [],
             "sections_raw": secs_raw or [],
+            "sections_auto": 1,
+            "fp_id": _fp_id,
+            "file_md5": _file_md5,
         }
-        sid = song_id_of(path)
-        try:
-            portable = dict(meta)
-            portable.pop("src_path", None)
-            portable.pop("rel_path", None)
-            portable["song_id"] = sid
-            status = publish_result(path, library, portable, fingerprints=fps, cover=cover_bytes,
-                                    waveform=wf, cancelled=lambda: self._stop)
-            if status != "synced":
-                self.stats.setdefault("companion_errors", []).append((os.path.basename(path), status))
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            self.stats.setdefault("companion_errors", []).append((os.path.basename(path), str(exc)))
-        return sid, meta, fps, cover_bytes, wf
+        return song_id_of(path), meta, fps, cover_bytes, wf
 
     # ---------------- 整目录 / 显式文件列表（串行） ----------------
     def scan_tree(self, root, writer, progress_every=1):
@@ -482,7 +456,6 @@ class Scanner:
           把循环抽到这里，两种入口共用同一套扫描/落库逻辑（保证结果一致）。
         """
         done_ids = set() if force else (writer.existing_ids() if writer is not None else set())
-        self._force_companion = bool(force)
         from erlib.format import song_id_of
         todo = []
         for p in paths:
@@ -503,7 +476,7 @@ class Scanner:
         # ★★★ 2026-11-14（用户「扫描速度太慢了」）：并行扫描。
         #   单首 6~10 s 里 grid（BT 推理）占 75~85%，纯 CPU、每首独立；
         #   `phrase_bt` 已改成每线程一条 ORT 会话，所以这里可以真并行。
-        #   worker 数：ERLIB_SCAN_WORKERS 优先；否则 min(4, 核数//8)（本机 32 核 ⇒ 4）。
+        #   worker 数：ERLIB_SCAN_WORKERS 优先；否则 min(8, 核数//2)（与 Windows 1.5fix2 exe 一致）。
         #   1 = 完全退回原来的串行路径（排查用）。
         workers = 1
         try:
@@ -511,7 +484,7 @@ class Scanner:
         except (TypeError, ValueError):
             workers = 0
         if workers <= 0:
-            workers = min(4, max(1, (os.cpu_count() or 4) // 8))
+            workers = min(8, max(1, (os.cpu_count() or 8) // 2))
         workers = max(1, min(workers, max(1, total)))
         if workers > 1 and total > 1:
             return self._scan_parallel(todo, total, writer, workers)

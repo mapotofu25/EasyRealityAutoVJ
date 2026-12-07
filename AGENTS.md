@@ -4,6 +4,11 @@
 开始任务前阅读 `README.md`、`CONTRIBUTING.md` 及涉及模块的文档；本文件补充代理执行规则。
 用户当前任务中的明确要求优先。子目录如有 `AGENTS.md`，同时遵守其适用范围内的约定。
 
+接手前另读三份长期文档：`docs/PROJECT_MEMORY.md`（用户长期要求、反复强调的问题、教训）、
+`docs/PROGRESS.md`（已实现 / 已验证 / 未验证、待办与阻塞）、`docs/DECISIONS.md`（决策原因与备选方案）。
+出现新要求或新决策时立即更新对应文件；阶段结束时更新 `PROGRESS.md` 并写 `.agent/` 任务记录。
+无法确认的历史标“待确认”，不得编造；“已验证”必须有代码或测试依据。仓库目前没有 `CLAUDE.md` 等工具专用入口，统一以本文件为准。
+
 ## 工作流程与改动范围
 
 - 本项目面向 Windows 现场演出，优先保证画面连续、操作响应和稳定退出。
@@ -129,3 +134,11 @@
 - 运行 `tools/smoke_exe.py` 使用 `--isolated`，并先核实其隔离行为，避免结束用户正在运行的实例。
 - 完成后报告改了什么、为何这样改、实际执行的检查及结果、未验证项和剩余限制。源码测试、打包冒烟与真实设备验证分开表述，不虚构结果。
 - 提交或 PR 获授权后，说明具体行为变化、复现方式、验证证据和副作用；缺失检查如实标注。
+
+## ERLIB macOS 版（分支 `codex/macos-port`）
+
+- 本分支的 ERLIB 源码按已发布的 `ERLIB曲库分析_1.5fix2.exe` 重建（用户要求“以 exe 为准”），共享分析模块（`beatgrid`、`scan_core`、`section_ui`）因此是 exe 的版本。**不要直接合入 main，也不要用本分支构建 AutoVJ**，原因见 `docs/DECISIONS.md` D1、D2。
+- 不得改变 ERLIB 的分析口径：beatgrid、9 类段落、16 小节拆分、Build Up 手动标记和模型文件。改动 ERLIB 用到的模块后必须重跑：
+  - `python tools/erlib_bytecode_check.py <exe>`：需要 Python 3.12，核对与 exe 的逐函数一致性；
+  - `python tools/erlib_parity_check.py <曲库> <Windows 导出的 .eravjlib> --out <任务目录> --copy-build-up`：退出码 0 表示与 Windows 导出一致。
+- macOS 环境（Python 3.12）：`uv venv .venv-mac --python 3.12 && uv pip install --python .venv-mac -r requirements-erlib-macos.txt`。运行 `.venv-mac/bin/python erlib_main.pyw`；ERLIB 回归测试 `.venv-mac/bin/python -X utf8 -m pytest -q tests/test_erlib_macos_port.py tests/test_analysis_transfer.py tests/test_erlib_import_transaction.py tests/test_phrase_struct.py tests/test_sections_types.py tests/test_type_grammar.py tests/gui/test_song_detail.py`（2026-12-07 结果：69 passed、1 xfailed）；打包 `.venv-mac/bin/python tools/build_erlib_mac.py`（需要 Xcode 命令行工具），打包后冒烟 `tools/erlib_mac_smoke.py <app> --work <任务目录>`。推送本分支会触发 `.github/workflows/erlib-macos.yml`，在 CI 上打 Intel 和 Apple Silicon 两个包（Actions artifact）。

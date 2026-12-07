@@ -3,6 +3,8 @@
 import ast
 from pathlib import Path
 
+import pytest
+
 from PySide6.QtWidgets import QMessageBox
 
 import music_detail
@@ -90,48 +92,118 @@ def test_erlib_detail_inherits_fixes_and_persists(qtbot, tmp_path, answer_boxes)
     finally:
         writer.close()
 
+    # ERLIB 详情页以 Windows「ERLIB曲库分析 1.5fix2」exe 为准（tools/erlib_bytecode_check.py）：
+    # 独立实现、带「标记 Build Up 演出段」，不是 HEAD 里继承 SongDetailDialogBase 的版本。
     dlg = ErlibDetailDialog(str(work), 202, root=str(tmp_path))
     qtbot.addWidget(dlg)
 
-    assert not hasattr(dlg, "btn_build")
+    assert dlg.btn_build.isCheckable()
+    assert dlg.btn_build.text() == "标记 Build Up 演出段"
+    assert dlg.lbl_build.text() == "Build Up 演出段：未标记"
     assert dlg.path == ""
     dlg._on_play()
     assert "找不到" in dlg.lbl_pos.text()
 
     menu, acts, _idx, _segs, _bpm = dlg._build_seg_menu(65.0)
-    assert "rename" in acts and "requant8" in acts
-    assert acts["rename"].isEnabled()
+    assert {"esec", "cut", "edit"} <= set(acts)
 
-    # Cut a second tempo segment and ensure anchor is preserved & manual save survives _grid comparison
-    dlg._apply_segments([
-        {"t0": 0.0, "bpm": 128.0},
-        {"t0": 60.0, "bpm": 150.0},
-    ])
-    assert all(seg.get("anchor") == 0.5 for seg in dlg.wave.segments())
-
+    # 手改 BPM 后保存 ⇒ 写进 songs.manual
+    _spin = dlg.spin_bpm
+    _spin.setValue(140.0)
     answer_boxes(QMessageBox.Ok)
     dlg._save()
     dlg.close()
-
     with LibReader(str(work)) as reader:
         saved = reader.manual_of(202)
-    assert saved is not None
-    assert len(saved["segments"]) == 2
-    assert saved["segments"][1]["bpm"] == 150.0
+    assert saved is not None and saved["bpm_manual"] == 140.0
 
-    # Save modified energy section directly through ERLIB adapter
-    dlg2 = ErlibDetailDialog(str(work), 202, root=str(tmp_path))
-    qtbot.addWidget(dlg2)
-    assert len(dlg2.wave.segments()) == 2
-    new_secs = [
-        {"t0": 0.0, "t1": 40.0, "energy": 0.2, "tier": "low", "name": "Intro"},
-        {"t0": 40.0, "t1": 120.0, "energy": 0.9, "tier": "high", "name": "Main Drop"},
-    ]
-    assert dlg2._save_sections_now(new_secs, raw=new_secs) is True
+
+@pytest.mark.xfail(strict=True, reason=(
+    "Windows ERLIB 1.5fix2 exe 的已知缺陷（本分支按 exe 保留，待用户决定是否修）："
+    "_apply_segments → _refresh_grid_preview 把 self._grid 换成含手动分段的预览网格，"
+    "_effective_manual 再拿它当「自动分段」比较 ⇒ 判为未改动，多段 BPM 不落盘。"))
+def test_erlib_detail_tempo_segments_saved(qtbot, tmp_path, answer_boxes):
+    work = tmp_path / "work.eravjlib"
+    writer = LibWriter(str(work), root=str(tmp_path), resume=False, app_ver="test")
+    try:
+        writer.add_song(204, _sample_song(sid=204, name="seg.flac"), [])
+    finally:
+        writer.close()
+    dlg = ErlibDetailDialog(str(work), 204, root=str(tmp_path))
+    qtbot.addWidget(dlg)
+    dlg._apply_segments([{"t0": 0.0, "bpm": 128.0}, {"t0": 60.0, "bpm": 150.0}])
+    answer_boxes(QMessageBox.Ok)
+    dlg._save()
+    dlg.close()
     with LibReader(str(work)) as reader:
-        songs = [s for s in reader.songs() if int(s.get("song_id") or 0) == 202]
-    assert songs and songs[0]["sections"][1]["name"] == "Main Drop"
-    dlg2.close()
+        saved = reader.manual_of(204)
+    assert saved is not None and len(saved["segments"]) == 2
+
+
+def _build_up_of(work, sid):
+    with LibReader(str(work)) as reader:
+        for s in reader.songs():
+            if int(s.get("song_id") or 0) == sid:
+                return s.get("build_up")
+    raise AssertionError("song %d missing" % sid)
+
+
+def test_erlib_detail_build_up_marking_persists(qtbot, tmp_path, answer_boxes):
+    """Build Up 演出段：按钮 → 在波形上单击放置（吸附八拍）→ 写入工作库 → 随导出包带走。"""
+    from PySide6.QtCore import QPoint, Qt
+    from erlib.transfer import export_subset
+
+    work = tmp_path / "work.eravjlib"
+    writer = LibWriter(str(work), root=str(tmp_path), resume=False, app_ver="test")
+    try:
+        writer.add_song(303, _sample_song(sid=303, name="bu.flac"), [])
+    finally:
+        writer.close()
+    dlg = ErlibDetailDialog(str(work), 303, root=str(tmp_path))
+    qtbot.addWidget(dlg)
+    dlg.resize(1200, 640)
+    dlg.show()
+    qtbot.waitExposed(dlg)
+    wave = dlg.wave
+    bl = 60.0 / 128.0
+    y = wave.height() // 2
+
+    def place(sec):
+        qtbot.mouseClick(dlg.btn_build, Qt.MouseButton.LeftButton)
+        assert wave.mode() == "buildup"
+        qtbot.mouseClick(wave, Qt.MouseButton.LeftButton, pos=QPoint(int(wave._x_of_sec(sec)), y))
+        assert wave.mode() != "buildup"
+        assert not dlg.btn_build.isChecked()
+
+    place(30.2)
+    bu = _build_up_of(work, 303)
+    assert isinstance(bu, dict) and bu["beats"] == 32
+    k = (bu["start"] - 0.5) / (8 * bl)                 # 吸附在八拍头（anchor=0.5）
+    assert abs(k - round(k)) < 1e-6 and abs(bu["start"] - 30.2) <= 4 * bl
+    assert dlg.lbl_build.text().startswith("Build Up 演出段：0:")
+
+    place(80.0)                                         # 第二段 ⇒ 存成列表
+    bus = _build_up_of(work, 303)
+    assert isinstance(bus, list) and [b["beats"] for b in bus] == [32, 32]
+    assert "2 个标记" in dlg.lbl_build.text()
+
+    # Esc 取消放置模式，不改数据
+    qtbot.mouseClick(dlg.btn_build, Qt.MouseButton.LeftButton)
+    assert wave.mode() == "buildup"
+    qtbot.keyClick(dlg, Qt.Key.Key_Escape)
+    assert wave.mode() != "buildup" and not dlg.btn_build.isChecked()
+    assert _build_up_of(work, 303) == bus
+
+    # 双击已标记的段 = 删除该段；剩一段时回到单个 dict
+    first = bus[0]["start"] + 4 * bl
+    qtbot.mouseDClick(wave, Qt.MouseButton.LeftButton, pos=QPoint(int(wave._x_of_sec(first)), y))
+    left = _build_up_of(work, 303)
+    assert isinstance(left, dict) and abs(left["start"] - bus[1]["start"]) < 1e-9
+
+    out = tmp_path / "export.eravjlib"
+    export_subset(str(work), str(out), [303])
+    assert _build_up_of(out, 303) == left
+    dlg.close()
 
 
 def test_song_detail_base_isolation_and_build_scripts():

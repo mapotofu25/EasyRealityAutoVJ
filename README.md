@@ -123,6 +123,19 @@ venv\Scripts\python.exe tools\smoke_exe.py 40   :: 40 秒冒烟测试
 venv\Scripts\python.exe tools\make_zip.py       :: 生成发行压缩包
 ```
 
+## ERLIB 曲库分析 macOS 版（移植中）
+
+分支 `codex/macos-port`。目前只在 Intel Mac（macOS 26）上验证过源码运行；`.app` 打包和 Apple Silicon 版尚未验证。实际状态见 [docs/PROGRESS.md](docs/PROGRESS.md)。
+
+```sh
+uv venv .venv-mac --python 3.12
+uv pip install --python .venv-mac -r requirements-erlib-macos.txt
+.venv-mac/bin/python erlib_main.pyw          # 源码运行，数据在 ~/Library/Application Support/AutoVJ
+.venv-mac/bin/python tools/build_erlib_mac.py  # 需要 Xcode 命令行工具 → dist_erlib_mac/ERLIB曲库分析.app
+```
+
+模型文件同上，需要放到 `assets/models/`。GitHub Actions（`.github/workflows/erlib-macos.yml`）会打出 Intel 和 Apple Silicon 两个包，可以在 Actions 页面下载。与 Windows 导出包做一致性比对：`tools/erlib_parity_check.py`。
+
 ## 目录结构
 
 ```text

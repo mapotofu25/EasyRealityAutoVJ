@@ -31,11 +31,9 @@ TIER_ORDER = ("low", "mid", "high")
 
 
 def _type_for_t0(rows, t0, tol=0.12):
-    """取与 ``t0`` 最接近的原始行的 ``type``；超出 ``tol`` 或该行无 type 时返回 None。
-
-    打开对话框时 ``sections.normalize`` 会吸附边界，按 ``t0`` 回填就是**未变段**
-    的身份；移动/拆分段对不上原行，宁可不带 type，也不把邻居的类型借过来。
-    """
+    """取与 ``t0`` 最接近的原始行的 ``type``；超出 ``tol`` 或该行无 type 时返回 None。"""
+    # 打开对话框时 ``sections.normalize`` 会吸附边界，按 ``t0`` 回填就是未变段的身份；
+    # 移动/拆分段对不上原行，宁可不带 type，也不把邻居的类型借过来。
     try:
         t = float(t0)
     except (TypeError, ValueError):
@@ -84,15 +82,15 @@ class EnergySectionDialog(QDialog):
         self._rows = S.normalize(sections or [], self._dur, self._grid or None)
         if not self._rows:
             self._rows = S.make_default(self._dur, grid=self._grid or None)
-            # ★ 2026-11-18：没有已存段落时表格显示的是**默认 4 段**；`_orig`
-            #   必须同步成这 4 段，否则第一次切“八拍/小节”就把整张表清空。
-            self._orig = [dict(x) for x in self._rows]
         self._result = []
 
         root = QVBoxLayout(self)
 
         head = QLabel(
-            '设置段落能量与档位；边界按八拍或小节吸附。')
+            "每个段落写明「目标能量」和「档位」。演出时指纹认到歌、位置一对齐，"
+            "到点就按这张表**立刻**切素材池 —— 不再等实测能量爬上来。\n"
+            "边界会按下方选择的粒度吸附：八拍（乐句头）或小节（4 拍）——"
+            "与波形图上那套网格是同一条。")
         head.setWordWrap(True)
         head.setStyleSheet("color:#9fb3c8;")
         root.addWidget(head)
@@ -251,12 +249,6 @@ class EnergySectionDialog(QDialog):
         rows = S.normalize(self._read_table(), self._dur,
                            self._grid or None, beats=self.snap_beats())
         new = [str(x.get("tier") or "") for x in rows]
-        # ★ 2026-11-18：normalize 可能因 t0 太近丢行/重排；继续按旧行号写名字
-        #   会把名字写到错误行、表格还留下幽灵行。行数/顺序变了就整体重铺。
-        if len(rows) != self.tbl.rowCount():
-            self._rows = rows
-            self._rebuild()
-            return self._rows
         if old and new != old:
             # ★ 2026-11-13：档位被手动改过 ⇒ 段名跟着档位重编
             #   （与自动扫描同一套命名：高=drop n / 中=中段 n / 低=过渡 n）。
@@ -366,7 +358,6 @@ class EnergySectionDialog(QDialog):
             QMessageBox.information(self, "恢复默认模板", "曲长未知，无法生成模板。")
             return
         self._rows = tpl
-        self._orig = [dict(x) for x in tpl]
         self._rebuild()
 
     def _on_ok(self):

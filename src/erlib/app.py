@@ -34,17 +34,14 @@ _SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from app_paths import data_root
-from app_paths import storage_join
 from erlib.format import LibReader, LibWriter
 from erlib.wavecol import WaveDelegate, cover_pixmap, pack_wave                # noqa: E402
 from erlib.scanner import AUDIO_EXT, Scanner                        # noqa: E402
 
 WORK_NAME = "erlib_scan.eravjlib"
 APP_TITLE = "ERLIB曲库分析"
-# ★ 2026-12-04：对外版本通道 1.5 正式版（内置 6 类乐句类型模型）。只加在主窗标题上，
+# ★ 2026-11-08：对外版本通道（RC3 → RC4）。只加在主窗标题上，
 #   `APP_TITLE` 保持原样 —— 弹窗文案与黑盒脚本的窗口查找都按它匹配。
-# ★ 2026-12-07：与 AutoVJ 同步为 1.5 fix2。
 APP_CHANNEL = "1.5 fix2"
 
 # ★ 2026-11-12（用户反馈「打包后点进去没有之前的歌曲」）：启动诊断日志。
@@ -66,12 +63,13 @@ def _blog(msg):
 
 def work_path():
     """工作库路径（扫描成果持久保留 ⇒ 支持续扫与多次导出）。"""
-    d = str(data_root())
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "AutoVJ")
     try:
         os.makedirs(d, exist_ok=True)
     except Exception:                                            # noqa: BLE001
         d = os.path.expanduser("~")
-    return storage_join(d, WORK_NAME)
+    return os.path.join(d, WORK_NAME)
 
 
 def fmt_dur(sec):
@@ -175,12 +173,13 @@ def ui_settings():
     ⚠ **不能写进工作库**（`erlib_scan.eravjlib`）：那是数据包，会被导出/校验/迁移，
       混进界面偏好只会让"包变了"这类判据变脏。
     """
-    d = str(data_root())
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    d = os.path.join(base, "AutoVJ")
     try:
         os.makedirs(d, exist_ok=True)
     except Exception:                                            # noqa: BLE001
         d = os.path.expanduser("~")
-    return QSettings(storage_join(d, "erlib_ui.ini"), QSettings.Format.IniFormat)
+    return QSettings(os.path.join(d, "erlib_ui.ini"), QSettings.Format.IniFormat)
 # ★ 2026-10-31（用户「erlib 只管扫描导出啊」）：删掉「曲风」列与「联网补跑曲风」按钮 ——
 #   曲风那一整套模块（music_meta/audio_genre/genre_lookup/genre_visual_default）已在
 #   「大砍刀」里删除，留着只会点一下就 ImportError。erlib 现在只做**扫描 + 导出**。
@@ -283,7 +282,10 @@ class ErlibWindow(QMainWindow):
         #   所以叫「重新分析」，tooltip 里把这三样写清楚。
         self.btn_reanalyze = QPushButton("重新分析")
         self.btn_reanalyze.setToolTip(
-            '重算勾选曲目的 BPM、能量段落、波形与封面，覆盖旧分析。手动修改默认保留，可在确认框中选择重算；已导出的 .eravjlib 不受影响。')
+            "对**勾选**的歌曲重算 BPM、能量分段与波形（封面一起更新）。\n"
+            "· 会覆盖工作库里这几首的旧分析结果；\n"
+            "· 你手工改过 BPM / 锚点 / 分段的歌**默认跳过**（弹窗里可勾选一并重算）；\n"
+            "· 已经导出过的 .eravjlib 不受影响。")
         self.btn_reanalyze.clicked.connect(self._on_reanalyze)
         row2.addWidget(self.btn_reanalyze)
         self.btn_del = QPushButton("删除勾选")
@@ -298,7 +300,7 @@ class ErlibWindow(QMainWindow):
         v.addLayout(row2)
 
         self.filter = QLineEdit()
-        self.filter.setPlaceholderText('筛选文件名，回车应用')
+        self.filter.setPlaceholderText("筛选：输入文件名里的字（回车生效）")
         self.filter.returnPressed.connect(self._apply_filter)
         # ★ 2026-11-05：拖拽提示挪到这里（筛选框右侧的空白），工具栏只留按钮。
         row3 = QHBoxLayout()
@@ -307,7 +309,7 @@ class ErlibWindow(QMainWindow):
         #   放**筛选框这一行**而不是工具栏 —— 工具栏 9 个按钮已经被压得很紧
         #   （见上面那段注释），再塞一个下拉就会把按钮文字挤成省略号。
         self.cmb_rowoh = QComboBox()
-        self.cmb_rowoh.setToolTip('调整行高与封面大小')
+        self.cmb_rowoh.setToolTip("列表每一行的高度（封面跟着一起变大/变小）")
         for _name, _h in ROW_H_PRESETS:
             self.cmb_rowoh.addItem("行高：%s" % _name, int(_h))
         self.cmb_rowoh.currentIndexChanged.connect(self.on_row_h_combo)
@@ -762,8 +764,8 @@ class ErlibWindow(QMainWindow):
                 "读取工作库失败：%s\n\n工作库：%s\n\n"
                 "常见原因：1) 安全软件拦截读取；2) 内存不足；"
                 "3) 工作库文件损坏（同目录有 .bak-* 备份可恢复）。\n"
-                "详细日志：%%LOCALAPPDATA%%\\AutoVJ\\erlib_boot.log"
-                % (e, self.work))
+                "详细日志：%s"
+                % (e, self.work, _BOOT.get("path") or "erlib_boot.log"))
         finally:
             self.tbl.setUpdatesEnabled(True)
             self._update_status()
@@ -979,8 +981,7 @@ class ErlibWindow(QMainWindow):
                 base = os.path.dirname(paths[0])
             if base and os.path.isdir(base):
                 self._set_root(base)
-        # ★ 2026-12-04：显式文件列表（导入文件/拖拽/重新分析）不依赖 root 仍然存在。
-        #   工作库可能是在临时目录扫的，root 被删后重新分析仍应能用每首歌的 src_path。
+        # 「重新分析」(force) 时首次打开工作库也要有根目录，否则 rel_path / 试听为空。
         if not self.root and paths:
             self._set_root(os.path.dirname(paths[0]))
         if not paths and (not self.root or not os.path.isdir(self.root)):
@@ -1106,11 +1107,6 @@ class ErlibWindow(QMainWindow):
                % (st.get("ok", 0), st.get("fail", 0), st.get("skip", 0),
                   st.get("elapsed", 0) / 60.0))
         errs = st.get("errors") or []
-        msg += "\n复用伴随分析 %d 首。" % st.get("reused", 0)
-        companion_errors = st.get("companion_errors") or []
-        if companion_errors:
-            msg += "\n伴随文件未同步或未复用 %d 项，本机结果保留。\n" % len(companion_errors)
-            msg += "\n".join("· %s\n    %s" % (name, reason) for name, reason in companion_errors[:5])
         mem_err = any("MemoryError" in str(b) for a, b in errs)
         _blog("scan_done ok=%s fail=%s skip=%s elapsed=%.1fs mem_err=%s"
               % (st.get("ok"), st.get("fail"), st.get("skip"),
@@ -1118,12 +1114,14 @@ class ErlibWindow(QMainWindow):
         if errs:
             msg += "\n失败原因（前 5 条）：\n"
             msg += "\n".join("· %s\n    %s" % (a, b) for a, b in errs[:5])
-            msg += "\n\n（详细日志见 %%LOCALAPPDATA%%\\AutoVJ\\erlib_boot.log）"
+            msg += "\n\n（完整原因见控制台输出）"
         if mem_err:
             # ★★ 2026-11-12「重新分析卡 0%」的真凶：fp 的 STFT + ORT arena 把
             #   单首峰值顶到 ~4 GB，本机 commit 余量不足时每首都是 MemoryError。
-            msg += ("\n\n⚠ 系统可用内存不足，无法完成分析。\n"
-                    "请关闭浏览器等占内存的程序（或释放内存）后重试，也可分批勾选少量歌曲处理。")
+            #   现已降到 ~1.8 GB，但机器太满仍可能不够 ⇒ 明确告诉用户怎么办。
+            msg += ("\n\n⚠ 检测到「内存不足」（MemoryError）。\n"
+                    "请关掉浏览器等占内存的程序（或重启电脑）后再试；\n"
+                    "软件本身已把单首峰值内存从约 4 GB 降到约 1.8 GB。")
         elif st.get("ok", 0) == 0:
             msg += ("\n⚠ 一首都没扫到。请确认：\n"
                     "· 选的文件夹里真的有音频文件（flac/mp3/m4a/wav…）\n"
@@ -1182,8 +1180,10 @@ class ErlibWindow(QMainWindow):
                     if not p:
                         missing.append(s.get("title") or s.get("file_name") or "?")
                         continue
+                    # 手改过段落（sections_auto=0）与手改网格同样算「手动」，默认保护不覆盖。
+                    _auto = int(s.get("sections_auto") if s.get("sections_auto") is not None else 1)
                     picked.append({"sid": sid, "path": p,
-                                   "manual": bool(s.get("manual")),
+                                   "manual": bool(s.get("manual")) or not bool(_auto),
                                    "title": s.get("title") or os.path.basename(p)})
         except Exception as e:                                   # noqa: BLE001
             QMessageBox.warning(self, APP_TITLE, "读取工作库失败：%s" % e)
@@ -1201,7 +1201,7 @@ class ErlibWindow(QMainWindow):
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle(APP_TITLE)
         box.setText("重新分析勾选的 %d 首？" % len(picked))
-        info = ("会把这几首的 BPM、能量分段和波形重算一遍，并覆盖工作库里的旧结果。\n\n"
+        info = ("会把这几首的 BPM、能量分段和波形重算一遍，**覆盖工作库里的旧结果**。\n\n"
                 "· 这次没勾选的歌不受影响\n"
                 "· 已经导出过的 .eravjlib 不受影响\n"
                 "· 源文件不会被改动")
@@ -1331,8 +1331,8 @@ class ErlibWindow(QMainWindow):
         QMessageBox.information(
             self, APP_TITLE,
             "导出完成，可以发送：\n%s\n\n%d 首歌 · %d 条指纹 · %.1f MB\n\n"
-            "已导出为独立的 .eravjlib 文件。\n"
-            "把这个文件拷到演出机，在 AutoVJ 里导入即可。"
+            "导出目录里只会有一个 .eravjlib（没有 -wal/-shm 附属文件）。\n"
+            "把这个文件拷到演出机，在 ERAVJ 里导入即可。"
             % (path, st.get("songs", 0), st.get("fingerprints", 0), mb))
         self.lbl.setText("导出完成，可以发送：%s" % os.path.basename(path))
 
@@ -1347,7 +1347,9 @@ def main():
     # ★ 2026-11-12：支持 `ERLIB_BOOT_LOG` 覆盖路径（测试时指到工作区）；
     #   并登记到 _BOOT，让 _load_existing 等数据路径也能写诊断。
     _blog = None
-    _bpath = os.environ.get("ERLIB_BOOT_LOG") or storage_join(str(data_root()), "erlib_boot.log")
+    _bpath = os.environ.get("ERLIB_BOOT_LOG") or os.path.join(
+        os.environ.get("LOCALAPPDATA", "") or os.path.expanduser("~"),
+        "AutoVJ", "erlib_boot.log")
     try:
         os.makedirs(os.path.dirname(os.path.abspath(_bpath)), exist_ok=True)
         _blog = open(_bpath, "w", encoding="utf-8")
@@ -1369,18 +1371,6 @@ def main():
     from PySide6.QtWidgets import QApplication
     _log("import QApplication OK")
     app = QApplication(sys.argv)
-    from PySide6.QtCore import QLockFile
-    data_root().mkdir(parents=True, exist_ok=True)
-    data_lock = QLockFile(str(data_root() / "erlib.lock"))
-    if not data_lock.tryLock(0):
-        QMessageBox.warning(None, APP_TITLE, "已有另一个 ERLIB 或数据管理窗口正在使用该数据目录。")
-        return 1
-    from startup_data import prepare_data
-    try:
-        prepare_data(app)
-    except Exception as exc:
-        QMessageBox.critical(None, APP_TITLE, str(exc))
-        return 1
     app.setApplicationName(APP_TITLE)
     _log("QApplication OK  platform=%s" % app.platformName())
     # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，

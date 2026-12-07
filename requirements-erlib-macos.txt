@@ -1,0 +1,26 @@
+# ERLIB 曲库分析 —— macOS 运行 / 构建依赖（只含 ERLIB 用到的包；AutoVJ 本体仍只支持 Windows）
+# ---------------------------------------------------------------------------
+# 版本与 Windows 1.5fix2 exe 内置的一致（PySide6 6.11.2 / numpy 2.5.3 / soundfile 0.14.0 /
+# Pillow 12.3.0 / onnxruntime 1.30.0）。唯一例外：
+#   onnxruntime 1.30.0 只发布了 Apple Silicon（arm64）的 macOS wheel；Intel Mac 能用的最后一版
+#   是 1.23.2。9 首测试曲上 Intel Mac（1.23.2）导出的网格（BPM/锚点/相位）与 Windows（1.30.0）
+#   逐字节一致，段落边界/类型相同（见 docs/PROGRESS.md 与测试报告）。
+#
+#   ~/.local/bin/uv venv -p 3.12 .venv-mac
+#   ~/.local/bin/uv pip install -p .venv-mac/bin/python -r requirements-erlib-macos.txt
+# ---------------------------------------------------------------------------
+
+PySide6-Essentials==6.11.2
+numpy==2.5.3
+sounddevice==0.5.6          # 详情页试听（PortAudio，wheel 自带 macOS 动态库）
+soundfile==0.14.0           # 解码（libsndfile，wheel 自带 macOS 动态库）
+onnxruntime==1.30.0; platform_machine == "arm64"
+onnxruntime==1.23.2; platform_machine == "x86_64"
+mutagen==1.48.1             # ⚠ GPL-2.0-or-later，见 NOTICE.md
+pillow==12.3.0
+
+# 构建与测试
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.7
+pytest==9.2.0
+pytest-qt==4.5.0
