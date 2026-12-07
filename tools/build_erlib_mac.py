@@ -33,7 +33,7 @@ APP_NAME = "ERLIB曲库分析"
 EXE_NAME = "ERLIB"                       # 包内可执行文件用 ASCII 名，Finder 里显示 APP_NAME
 BUNDLE_ID = "com.easyreality.erlib"
 VERSION = "1.5.2"                        # = Windows「1.5 fix2」（APP_CHANNEL）
-MIN_MACOS = "13.0"                       # PySide6 6.11 的最低要求
+MIN_MACOS = "15.0"                       # PySide6 6.11 的 Qt 库实际要求 macOS 15（CI 产物 LC_BUILD_VERSION minos=15.0）
 
 
 def _make_icns(build_dir):

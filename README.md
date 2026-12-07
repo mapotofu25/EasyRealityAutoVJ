@@ -125,7 +125,7 @@ venv\Scripts\python.exe tools\make_zip.py       :: 生成发行压缩包
 
 ## ERLIB 曲库分析 macOS 版（移植中）
 
-分支 `codex/macos-port`。目前只在 Intel Mac（macOS 26）上验证过源码运行；`.app` 打包和 Apple Silicon 版尚未验证。实际状态见 [docs/PROGRESS.md](docs/PROGRESS.md)。
+分支 `codex/macos-port`。需要 macOS 15 或更高。Intel Mac（macOS 26）上验证过源码运行和数据一致性；`.app` 由 GitHub Actions 打包并冒烟通过，真机上的打包后一致性检查尚未完成。实际状态见 [docs/PROGRESS.md](docs/PROGRESS.md)。
 
 ```sh
 uv venv .venv-mac --python 3.12
