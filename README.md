@@ -12,8 +12,8 @@ Easy Reality AutoVJ for Windows syncs live visuals to music using audio fingerpr
 
 | 程序 | 平台 | 用途 |
 |---|---|---|
-| [AutoVJ 1.6 · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityAutoVJ_1.6_2026.12.23.05.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
-| [Cue 1.6 · 码表编辑器](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityCue_1.6_2026.12.23.01.zip) | Windows x64 | 逐拍安排素材和转场，导出 `.ercue` |
+| [AutoVJ 1.6 · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityAutoVJ_1.6.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
+| [Cue 1.6 · 码表编辑器](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityCue_1.6.zip) | Windows x64 | 逐拍安排素材和转场，导出 `.ercue` |
 | [Send 1.6 · 发送端](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealitySend_1.6.exe) | Windows x64 | 从放歌机向演出机发送音频和 DJ 数据 |
 | [Library 1.6 · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary_1.6.exe) | Windows x64 | 在另一台电脑上扫描歌曲，导出 `.eravjlib` |
 | [Library 1.6 · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-x86_64.zip) | macOS · Intel | 分析歌曲并导出 Windows 演出机可导入的曲库 |
