@@ -12,12 +12,12 @@ Easy Reality AutoVJ for Windows syncs live visuals to music using audio fingerpr
 
 | 程序 | 平台 | 用途 |
 |---|---|---|
-| [AutoVJ · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityAutoVJ_1.6_2026.12.23.05.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
-| [Cue · 码表编辑器](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityCue_2026.12.23.01.zip) | Windows x64 | 逐拍安排素材和转场，导出 `.ercue` |
-| [Send · 发送端](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealitySend.exe) | Windows x64 | 从放歌机向演出机发送音频和 DJ 数据 |
-| [Library · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary.exe) | Windows x64 | 在另一台电脑上扫描歌曲，导出 `.eravjlib` |
-| [Library · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-x86_64.zip) | macOS · Intel | 分析歌曲并导出 Windows 演出机可导入的曲库 |
-| [Library · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-arm64.zip) | macOS · Apple Silicon | 同上，**尚未完成实机验证** |
+| [AutoVJ 1.6 · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityAutoVJ_1.6_2026.12.23.05.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
+| [Cue 1.6 · 码表编辑器](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityCue_1.6_2026.12.23.01.zip) | Windows x64 | 逐拍安排素材和转场，导出 `.ercue` |
+| [Send 1.6 · 发送端](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealitySend_1.6.exe) | Windows x64 | 从放歌机向演出机发送音频和 DJ 数据 |
+| [Library 1.6 · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary_1.6.exe) | Windows x64 | 在另一台电脑上扫描歌曲，导出 `.eravjlib` |
+| [Library 1.6 · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-x86_64.zip) | macOS · Intel | 分析歌曲并导出 Windows 演出机可导入的曲库 |
+| [Library 1.6 · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-arm64.zip) | macOS · Apple Silicon | 同上，**尚未完成实机验证** |
 
 Windows 的 ZIP 请完整解压后运行，Send 和 Library 的 EXE 可直接启动，无需安装 Python。Mac 用户可在「关于本机」查看芯片类型，下载对应的 Library 版本。
 
