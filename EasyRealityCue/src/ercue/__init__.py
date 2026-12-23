@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""EasyRealityCue —— DJ 码表（Cue Sheet）编排编辑器。
+"""Easy Reality Cue —— DJ 码表（Cue Sheet）编排编辑器。
 
 纯 Authoring 工具：只做编排，不做实时演出播放。
 本项目为「从零重写」：功能需求与 `.ercue` 格式见 `docs/规格书_旧实现考古.md`，
@@ -12,3 +12,4 @@
 """
 
 __version__ = "0.0.1"
+PRODUCT_NAME = "Easy Reality Cue"

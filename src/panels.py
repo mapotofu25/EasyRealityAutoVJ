@@ -49,7 +49,7 @@ HEADER_W_MAX = 760      # 左列最宽（别把素材格挤到看不见）
 #  ⚠ 图层头有**两个尺寸档**（见 `LayerStackPanel._apply_row_metrics`）：
 #      · 标准档（行高 ≥ `HEADER_COMPACT_H`）：2×2 按钮 20 高 + 边距/边框 ⇒ 实测头高 55
 #      · 紧凑档（行高 <  `HEADER_COMPACT_H`）：按钮 16 高 + 边距收窄 ⇒ 实测头高 37
-#    ⇒ 下限取 **38**（紧凑档实测 37，留 1px 余量给不同 DPI 取整）。
+#
 #    用户 2026-11-06：「行高最小想再小一点，38 那么小」。
 HEADER_MIN_H = 38
 #: 行高 **小于** 该值 ⇒ 图层头切「紧凑档」（否则标准档 55 高会把整行撑住、2×2 被裁）。
@@ -58,9 +58,9 @@ HEADER_COMPACT_H = 56
 LIB_THUMB_SIZES = [(96, 54, 112, 82), (160, 90, 178, 138), (240, 135, 262, 194)]
 COVER_ICON = 64         # 曲库列表每行左侧的歌曲封面边长默认值（px）
 # ★ 2026-10-17（用户要求「用不一样的颜色」）：曲库里**码表带来**的派生行用**青绿**
-#   （与码表 UI 的主色一致）。蓝 `#7aa2f7` 已被「导入曲库分析包」占用、
-#   红 `#e06666` 已被「文件缺失」占用 —— 三者语义必须能一眼分开。
-CUE_ROW_COLOR = "#4ec9b0"
+#   （与码表 UI 的主色一致）。蓝 `#7f9bb5` 已被「导入曲库分析包」占用、
+#   红 `#b06a6a` 已被「文件缺失」占用 —— 三者语义必须能一眼分开。
+CUE_ROW_COLOR = "#6f9f9a"
 # ★ 2026-10-30（用户要求）：**只有正在演出中使用的码表**才用青绿；其他码表的
 #   曲目一律**灰色** —— 否则曲库里躺着七八张表的歌，看着像"它们都在参与演出"，
 #   现场会误判。
@@ -736,8 +736,8 @@ class MusicLibraryPanel(QWidget):
         self.lbl_cue_legend = QLabel(
             '<span style="color:%s">●</span> 演出中的码表　'
             '<span style="color:%s">●</span> 其他码表　'
-            '<span style="color:#7aa2f7">●</span> 导入分析包　'
-            '<span style="color:#e06666">●</span> 文件缺失'
+            '<span style="color:#7f9bb5">●</span> 导入分析包　'
+            '<span style="color:#b06a6a">●</span> 文件缺失'
             % (CUE_ROW_COLOR, CUE_ROW_DIM_COLOR))
         self.lbl_cue_legend.setTextFormat(Qt.TextFormat.RichText)
         self.lbl_cue_legend.setWordWrap(True)
@@ -1021,6 +1021,9 @@ class MusicLibraryPanel(QWidget):
             #   数据合并进一份**视图 meta**（不动 `cfg["music_meta"]`，
             #   避免污染"按文件路径索引"的曲库数据，也避免被扫描逻辑当成曲目）。
             imp_lib = self._imported_lib()
+            from config import app_base_dir
+            from imported_lib import lookup_build_ups, performance_marker_count
+            bu_sid, bu_name = lookup_build_ups(app_base_dir())
             # ★★ 2026-10-31（用户「导入了怎么 识别不到 …… 而且 导入重复的歌也没提醒」）：
             #   导入库里可能有"本机其实已经有"的歌（同一文件、路径写法不同 ⇒ song_id 不同，
             #   见 `erlib.dupdetect` 的说明）。它们在列表里各占一行 ⇒ 用户看到重复。
@@ -1232,6 +1235,12 @@ class MusicLibraryPanel(QWidget):
                                 T("只作为曲库参考，不参与演出切换。")))
                     else:
                         it.setToolTip(disp)
+                    if not cue:
+                        file_name = imp_lib[p].get("file_name", "") if imp else p
+                        count = performance_marker_count(file_name, m, bu_sid, bu_name)
+                        if count:
+                            it.setText("[Build Up] " + disp)
+                            it.setToolTip(it.toolTip() + "\n" + Tf("已标记 Build Up 演出：{} 段", count))
                     # ★ 复选框（①）：默认未勾选；按重建前的勾选键恢复勾选
                     it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                     it.setCheckState(
@@ -1239,7 +1248,7 @@ class MusicLibraryPanel(QWidget):
                         else Qt.CheckState.Unchecked)
                     if imp:
                         # 来自导入包：用**蓝**区分（红色是"文件缺失"，别混用语义）
-                        it.setForeground(QColor("#7aa2f7"))
+                        it.setForeground(QColor("#7f9bb5"))
                     elif cue or _cv:
                         # ★★ 2026-10-30（用户要求）：码表的曲目**分两档**
                         #   · 属于正在演出中使用的码表 ⇒ 青绿（醒目，要能一眼找到）
@@ -1249,7 +1258,7 @@ class MusicLibraryPanel(QWidget):
                         it.setForeground(QColor(
                             CUE_ROW_COLOR if _act else CUE_ROW_DIM_COLOR))
                     elif not exists:
-                        it.setForeground(QColor("#e06666"))
+                        it.setForeground(QColor("#b06a6a"))
                     self.list.setItem(_row, 0, it)
                     # ★ 2026-10-30：波形列的段落色带数据（档位 + 区间），供 delegate 画
                     _secs = [x for x in ((view_meta.get(p) or {}).get("sections") or [])
@@ -1631,7 +1640,7 @@ class MusicLibraryPanel(QWidget):
             # -2：给 header 边框留 2px 余量，避免"差 1px 就冒出横向滚动条"
             # ⚠ 最小宽必须与 `_drag_to` 里的 MIN_COL_W **一致**：
             #   这里原来是 120，拖动那边是 60 ⇒ 拖窄邻居列到 60 后，`_fit_cols`
-            #   又把它顶回 120，总宽直接撑破 viewport（实测 1234 → 1294），
+            #
             #   用户看到的就是"拖一条线，右边那列反而变宽了 + 冒出横向滚动条"。
             _we = max(MIN_COL_W, _avail - _fixed)
             if int(self.list.columnWidth(_els)) != _we:
@@ -2594,7 +2603,7 @@ class MusicLibraryPanel(QWidget):
         # ★★ 2026-10-31（用户「识别不到」的真正机理）：**清理与本机重复的导入副本**。
         #   为什么必须有这个入口：重复行已被 `_dedupe_imported` 隐去 ⇒ 用户**右键点不到**
         #   那几行，没法用「从导入库移除」自救；而库里那两套指纹还在，`match()` 分票
-        #   50/50（现场实测 6236:6236）⇒ 这两首永远认不出来。
+        #
         #   ⚠ 判据/数据源都取自 `imported_meta.db` **全体**（不是可见行）。
         clean_dup = None
         try:
@@ -3196,7 +3205,7 @@ class ClipRow(QListWidget):
 
     def _apply_theme(self):
         self.setStyleSheet(
-            f"#clipRow{{background:{theme.V('row')};border:1px solid {theme.V('border')};}}")
+            f"#clipRow{{background:{theme.V('row')};border:none;border-radius:6px;}}")
 
     def follow_playing_item(self, item, path):
         if path == getattr(self, "_followed_playing_path", None):
@@ -3701,7 +3710,7 @@ class LayerStackPanel(QWidget):
     #:   ⚠ 这里只放**数值**，QSS 字符串由各 `_xxx_style(compact)` 现场拼（min/max-height 必须
     #:     和这些数值一致，否则全局主题 QSS 的 26/24 会盖掉 setFixedSize）。
     _HDR_STD = {
-        "btn_w_vis": 26, "btn_w": 24, "btn_h": 20,   # 2×2 田字格按钮（👁 略宽）
+        "btn_w_vis": 26, "btn_w": 24, "btn_h": 20,   # 2×2 田字格按钮（● 略宽）
         "name_h": 22, "cmb_h": 22, "sld_h": 16,      # 名称 / 下拉 / 不透明度滑块
         "role_w": 46, "role_h": 22,                  # 自动图层的角色按钮
         "m_lr": 4, "m_tb": 2,                        # 图层头 layout 边距
@@ -3837,11 +3846,12 @@ class LayerStackPanel(QWidget):
     @staticmethod
     def _btn_vis_style(compact=False):
         h = 16 if compact else 20
-        return ("#btnVis{padding:0;border:1px solid " + theme.V("border") + ";border-radius:3px;"
+        return ("#btnVis{font-family:'Segoe UI Emoji';padding:0;border:1px solid " + theme.V("border") + ";border-radius:3px;"
                 + LayerStackPanel._hdr_font(compact, 12) +
                 "min-height:%dpx;max-height:%dpx;" % (h, h) +
                 "background:" + theme.V("panel2") + ";color:" + theme.V("text") + ";}"
-                "#btnVis:checked{background:#12405c;color:#7fdcff;border-color:#2f7fa8;}")
+                "#btnVis:checked{background:" + theme.V("accent_soft") + ";color:" +
+                theme.V("accent_text") + ";border-color:" + theme.V("accent_border") + ";}")
 
     @staticmethod
     def _btn_solo_style(compact=False):
@@ -3850,7 +3860,7 @@ class LayerStackPanel(QWidget):
                 + LayerStackPanel._hdr_font(compact, None) +
                 "min-height:%dpx;max-height:%dpx;" % (h, h) +
                 "background:" + theme.V("panel2") + ";color:" + theme.V("text") + ";}"
-                "#btnSolo:checked{background:#5a4a12;color:#ffd54f;border-color:#a8862f;}")
+                "#btnSolo:checked{background:#2e2a1c;color:#d9c48a;border-color:#6b5a35;}")
 
     @staticmethod
     def _name_style(compact=False):
@@ -3867,17 +3877,17 @@ class LayerStackPanel(QWidget):
                 + LayerStackPanel._hdr_font(compact, None) +
                 "min-height:%dpx;max-height:%dpx;" % (h, h) +
                 "background:" + theme.V("panel2") + ";color:" + theme.V("text") + ";}"
-                "#btnAlpha:checked{background:#123f2c;color:#7ef0b0;border-color:#2f8a63;}")
+                "#btnAlpha:checked{background:#1c2e26;color:#a8d6bd;border-color:#3e6f58;}")
 
     @staticmethod
     def _btn_lock_style(compact=False):
         h = 16 if compact else 20
-        pad = "0 0 2px 0" if compact else "0 0 3px 0"
-        return ("#btnLock{padding:" + pad + ";border:1px solid " + theme.V("border") +
-                ";border-radius:3px;" + LayerStackPanel._hdr_font(compact, 11) +
+        pad = "0"
+        return ("#btnLock{font-family:'Segoe UI Emoji';padding:" + pad + ";border:1px solid " + theme.V("border") +
+                ";border-radius:3px;" + LayerStackPanel._hdr_font(compact, 12) +
                 "min-height:%dpx;max-height:%dpx;" % (h, h) +
                 "background:" + theme.V("panel2") + ";color:" + theme.V("text") + ";}"
-                "#btnLock:checked{background:#4a2a12;color:#ffb74d;border-color:#a86a2f;}")
+                "#btnLock:checked{background:#2e241c;color:#d9b37a;border-color:#6b5435;}")
 
     @staticmethod
     def _btn_row_h_style():
@@ -4307,7 +4317,7 @@ class LayerStackPanel(QWidget):
         if ln is None:
             ln = QFrame(self.content)
             ln.setFixedHeight(2)
-            ln.setStyleSheet("background:#4a6cf7;border:none;border-radius:1px;")
+            ln.setStyleSheet("background:" + theme.V("accent") + ";border:none;border-radius:1px;")
             ln.hide()
             self._layer_drop_line_w = ln
         return ln
@@ -4620,7 +4630,9 @@ class LayerStackPanel(QWidget):
                     _sig = self._clip_sig_of(lay)
                 self.rows.append((hdr, grid))
                 self.vbox.insertWidget(self.vbox.count() - 1, row)
-                if _cue or _sig != getattr(row, "_clip_sig", object()):
+                missing = (getattr(lay, "auto_mode", False) and not getattr(self.main.engine, "running", False)
+                           and any(grid.item(k).icon().isNull() for k in range(grid.count())))
+                if _cue or missing or _sig != getattr(row, "_clip_sig", object()):
                     self._fill_row(i, lay)
                     row._clip_sig = _sig
                 else:
@@ -4654,13 +4666,21 @@ class LayerStackPanel(QWidget):
         font = LayerStackPanel._hdr_font(compact, 11)
         if not compact:
             font = "font-size:11px;"
+        if theme.current() == "light":
+            if role == "fg":
+                return ("#btnRole{padding:0;border:1px solid #c9a06a;border-radius:4px;" + font + qss_h +
+                        "background:#f7efe3;color:#7a5424;}"
+                        "#btnRole:hover{background:#f0e2ce;}")
+            return ("#btnRole{padding:0;border:1px solid #8fa8c0;border-radius:4px;" + font + qss_h +
+                    "background:#eaf0f6;color:#33536e;}"
+                    "#btnRole:hover{background:#dde8f2;}")
         if role == "fg":
-            return ("#btnRole{padding:0;border:1px solid #a8682f;border-radius:3px;" + font + qss_h +
-                    "background:#4a2a12;color:#ffb74d;}"
-                    "#btnRole:hover{background:#5a3418;}")
-        return ("#btnRole{padding:0;border:1px solid #2f7fa8;border-radius:3px;" + font + qss_h +
-                "background:#123f5c;color:#7fdcff;}"
-                "#btnRole:hover{background:#164a70;}")
+            return ("#btnRole{padding:0;border:1px solid #6b5438;border-radius:4px;" + font + qss_h +
+                    "background:#241c14;color:#d9b37a;}"
+                    "#btnRole:hover{background:#2e241a;}")
+        return ("#btnRole{padding:0;border:1px solid #3f566e;border-radius:4px;" + font + qss_h +
+                "background:#161d24;color:#a8c4dc;}"
+                "#btnRole:hover{background:#1d2731;}")
 
     @staticmethod
     def _header_style(lay, compact=False):
@@ -4671,20 +4691,24 @@ class LayerStackPanel(QWidget):
         全局主题 QSS 的 `QComboBox{min-height:24px}` 会盖掉 `setFixedHeight`，
         所以**必须**在这里再写一遍 min/max-height，否则整个图层头又被下拉撑回 55+。
         """
+        _light = theme.current() == "light"
         if getattr(lay, "is_kv", False):
-            border, bg = "#a06cf0", "#221430"
+            border, bg = (("#c9b07a", "#f7f1e2") if _light
+                          else ("#6b5a3a", "#1e1b15"))
         elif getattr(lay, "auto_mode", False) and getattr(lay, "role", "bg") == "fg":
-            border, bg = "#a8682f", "#241c14"
+            border, bg = (("#c9a06a", "#f7efe3") if _light
+                          else ("#6b5438", "#201b15"))
         elif getattr(lay, "auto_mode", False):
-            border, bg = "#2f7fa8", "#13202a"
+            border, bg = (("#8fa8c0", "#eaf0f6") if _light
+                          else ("#3f566e", "#161d24"))
         else:
-            border, bg = theme.V("border"), theme.V("panel2")
+            border, bg = "transparent", theme.V("panel2")
         # 下拉的高度约束：标准档沿用原值（20~22，逐字节不变）；紧凑档 14~16
         cmb_h = LayerStackPanel._HDR_CMP["cmb_h"] if compact else 22
         cmb_qss = "min-height:%dpx;max-height:%dpx;" % (cmb_h - 2, cmb_h)
         cmb_font = "font-size:10px;" if compact else ""
         return ("#layerHeader{background:" + bg + ";border:1px solid " + border +
-                ";border-radius:3px;}"
+                ";border-radius:6px;}"
                 "#layerHeader QLabel{color:" + theme.V("text") + ";}"
                 "#layerHeader QComboBox{background:" + theme.V("btn") + ";color:" +
                 theme.V("text") + ";border:1px solid " + theme.V("border") +
@@ -4693,14 +4717,15 @@ class LayerStackPanel(QWidget):
                 ";padding:0 4px;" + cmb_qss + cmb_font + "}"
                 "#layerHeader QComboBox QAbstractItemView{background:" + theme.V("panel") +
                 ";color:" + theme.V("text") +
-                ";selection-background-color:#4a6cf7;selection-color:#fff;}"
+                ";selection-background-color:" + theme.V("sel") +
+                ";selection-color:" + theme.V("sel_text") + ";}"
                 # 码表下拉：青绿（与 Kv 的金、Solo 的黄区分开），一眼看出"这层被码表接管"
                 # ⚠ 必须写成 `#layerHeader QComboBox#cmbCue`：CSS 特异性里
                 #   `#layerHeader QComboBox`（id+类型）**高于** `#cmbCue`（只有 id），
                 #   只写 #cmbCue 会被上面那条基础规则盖掉。
-                "#layerHeader QComboBox#cmbCue{border:1px solid #1f8a72;background:#0d3b33;"
-                "color:#6ff0cf;font-size:" + ("10px" if compact else "11px") + ";padding:0 2px;}"
-                "#layerHeader QComboBox#cmbCue:hover{background:#12564a;}"
+                "#layerHeader QComboBox#cmbCue{border:1px solid #3e5f5b;background:#14211f;"
+                "color:#a8d6cf;font-size:" + ("10px" if compact else "11px") + ";padding:0 2px;}"
+                "#layerHeader QComboBox#cmbCue:hover{background:#1b2d2a;}"
                 # ⚠ 不要自定义 `::drop-down`：一旦写了该子控件，Qt 就不再画默认箭头
                 #   ⇒ 用户会以为那是个标签而不是下拉（实测截图里箭头会消失）。
                 "#layerHeader QComboBox#cmbCue QAbstractItemView{background:" +
@@ -4735,7 +4760,7 @@ class LayerStackPanel(QWidget):
         h.addWidget(_grip, 0)
         # ★★★ 2026-11-06（用户：「图层每一层上面不是有四个开关嘛，把那四个开关 UI 改成田字格，
         #   不要一行一个，改成两行」）：
-        #   左侧 2×2：👁 / S（上排）、α / 🔒（下排）；右侧两行：名称（+ 码表下拉 / 角色）、
+        #   左侧 2×2：● / S（上排）、α / 🔒（下排）；右侧两行：名称（+ 码表下拉 / 角色）、
         #   不透明度 + 混合模式。⚠ 码表图层会把 α / 🔒 / 不透明度 / 混合模式全隐藏 ⇒
         #   田字格只剩上排两个，右侧变成"名称一行 + 码表下拉一行"（用户 2026-11-06 要求）。
         _tog = QWidget()
@@ -4766,8 +4791,11 @@ class LayerStackPanel(QWidget):
         f._hdr_lay, f._tog, f._right = h, _tog, _right
         f._compact_hdr = None          # 未定档 ⇒ 建完 `_apply_row_metrics` 会按当前行高应用
 
-        btn_vis = QPushButton("👁" if lay.visible else "◌")
+        btn_vis = QPushButton("👁️" if lay.visible else "◌")
         btn_vis.setCheckable(True)
+        btn_vis.setProperty("_i18nDynamic", True)
+        btn_vis.toggled.connect(lambda on: btn_vis.setText("👁️" if on else "◌"))
+        btn_vis.setAccessibleName(T("显示/隐藏（点亮=显示中）"))
         btn_vis.setChecked(lay.visible)
         btn_vis.setFixedSize(26, 20)
         btn_vis.setToolTip("显示/隐藏（点亮=显示中）")
@@ -4815,6 +4843,8 @@ class LayerStackPanel(QWidget):
         op = QSlider(Qt.Horizontal)
         op.setRange(0, 100)
         op.setValue(int(lay.opacity * 100))
+        # 4 px track + 3 px each side fits even the 12 px compact row.
+        op.setStyleSheet("QSlider::handle:horizontal{width:10px;margin:-3px 0;border-radius:5px;}")
         op.setFixedWidth(64)
         op.setFixedHeight(16)        # ★ 钉死（默认 24 会把整行撑高）
         op.setProperty("_i18nDynamic", True)   # tooltip 含数值，动态重建
@@ -4834,13 +4864,13 @@ class LayerStackPanel(QWidget):
         # ★★ 2026-11-06（用户：「这个锁的图标有点意义不明，别人一看以为是锁定当前素材」）：
         #   语义是「**画面**别跟着音乐动」（`lock_motion`：不随能量脉冲缩放、不随氛围漂移），
         #   不是"锁定这一层的素材选择" ⇒ 换掉 🔒（与 AE/PR 的"锁定图层"撞义），
-        #   改成图钉 📌（钉住 = 固定在原地），tooltip 里再点明一次。
         btn_lock = QPushButton("📌")
         btn_lock.setCheckable(True)
+        btn_lock.setAccessibleName(T("开启「锁定画面」后，本层不随能量脉冲缩放、不随氛围漂移，也不参与 Build Up 效果。素材选择不受影响。"))
         btn_lock.setChecked(bool(getattr(lay, "lock_motion", False)))
         btn_lock.setFixedSize(24, 20)
         btn_lock.setObjectName("btnLock")
-        btn_lock.setToolTip("锁定画面：只固定这一层的画面（不随脉冲缩放/漂移），与选素材无关")
+        btn_lock.setToolTip("开启「锁定画面」后，本层不随能量脉冲缩放、不随氛围漂移，也不参与 Build Up 效果。素材选择不受影响。")
         btn_lock.setStyleSheet(self._btn_lock_style())
         _grid.addWidget(btn_lock, 1, 1)
         btn_lock.toggled.connect(lambda st: self._set(int(f._layer_idx), "lock_motion", bool(st)))
@@ -4857,8 +4887,9 @@ class LayerStackPanel(QWidget):
         _row2.addWidget(blend, 0, Qt.AlignVCenter)
 
         # 自动图层专属：角色按钮（前景/背景，点击切换，自动匹配按此挑素材）
+        from layer_policy import effect_target
         btn_role = None
-        if getattr(lay, "auto_mode", False):
+        if effect_target(lay) and getattr(lay, "auto_mode", False):
             btn_role = QPushButton(T("前景") if lay.role == "fg" else T("背景"))
             btn_role.setFixedSize(46, 22)   # 与其他按钮同高对齐
             btn_role.setObjectName("btnRole")
@@ -4872,7 +4903,7 @@ class LayerStackPanel(QWidget):
         _row2.addStretch(1)
 
         # 事件
-        btn_vis.toggled.connect(lambda s, b=btn_vis: self._set_visible(int(f._layer_idx), s, b))
+        btn_vis.toggled.connect(lambda s: self._set(int(f._layer_idx), "visible", bool(s)))
         btn_solo.toggled.connect(lambda s: self._set(int(f._layer_idx), "solo", bool(s)))
         op.valueChanged.connect(lambda v, b=btn_vis: self._set_opacity(int(f._layer_idx), v))
         blend.currentIndexChanged.connect(
@@ -4892,7 +4923,7 @@ class LayerStackPanel(QWidget):
 
     # ---- 码表图层的头部排布（右侧 4 个控件隐藏）----
     def _apply_cue_header_mode(self, f, lay):
-        """码表图层：头部只留 `[👁][S]`，右边是**两行**：图层名 / 码表包名。
+        """码表图层：头部只留 `[●][S]`，右边是**两行**：图层名 / 码表包名。
 
         用户 2026-10：「一整个啊 不要右边那些东西啊 那些不是在码表里都做好了吗」
         ⇒ **不透明度 / α / 锁 / 混合模式** 是码表里**每个片段/层自己定义的**
@@ -4908,11 +4939,12 @@ class LayerStackPanel(QWidget):
         ⚠ `refresh_header` 每次都会调这里 ⇒ **只在模式真的变了才搬控件**（`f._cue_mode`），
           否则每刷新一次就 reparent 一次，布局会闪。
         """
+        from layer_policy import effect_target
         is_cue = bool(getattr(lay, "is_cuesheet", False))
         for w in (getattr(f, "_op", None), getattr(f, "_btn_alpha", None),
                   getattr(f, "_btn_lock", None), getattr(f, "_blend", None)):
             if w is not None:
-                w.setVisible(not is_cue)
+                w.setVisible(not is_cue and (w is not getattr(f, "_btn_lock", None) or effect_target(lay)))
         cmb = getattr(f, "_cmb_cue", None)
         if cmb is None:
             return
@@ -5331,10 +5363,6 @@ class LayerStackPanel(QWidget):
             self.refresh_header(idx)
             self.refresh_playing()
 
-    def _set_visible(self, idx, visible, btn):
-        btn.setText("👁" if visible else "◌")
-        self._set(idx, "visible", bool(visible))
-
     def _set_speed(self, idx, s):
         if not (0 <= idx < len(self.main.engine.layers)):
             return
@@ -5430,16 +5458,22 @@ class LayerStackPanel(QWidget):
         #   `ensure_thumbnail()`（解视频/缩放），自动图层换池时一次重建几十格
         #   ⇒ 界面成片冻住几百毫秒~数秒。现在只取**已有**缩略图（`icon_cached`），
         #   缺图统一交给后台 `ThumbBackfillWorker`，完成后一次性补画。
+        live = bool(getattr(lay, "auto_mode", False) and getattr(self.main.engine, "running", False))
+        if live and not hasattr(self, "_live_icons"):
+            from live_row_icons import LiveRowIcons
+            self._live_icons = LiveRowIcons(self)
         need = []
         for m in lay.clips:
-            icon = m.icon_cached(iw, ih)
-            if icon.isNull():
+            icon = QIcon() if live else m.icon_cached(iw, ih)
+            if not live and icon.isNull():
                 need.append(m)
             it = QListWidgetItem(icon, "")
             it.setData(Qt.UserRole, m)
             it.setToolTip(m.name)
             it.setSizeHint(QSize(cw, h))
             grid.addItem(it)
+            if live:
+                self._live_icons.bind(grid, it, m, iw, ih)
         # ★ 2026-11-26（用户：换池时把刚换下来的上一段也留在素材池里）：
         #   只展示、不参与拖动/右键/播放；黄色高亮只给当前播放的那个。
         if getattr(lay, "auto_mode", False):
@@ -5450,8 +5484,8 @@ class LayerStackPanel(QWidget):
             except Exception:                                  # noqa: BLE001
                 _cur_paths, _pp = set(), ""
             if prev is not None and _pp and _pp not in _cur_paths:
-                icon = prev.icon_cached(iw, ih)
-                if icon.isNull():
+                icon = QIcon() if live else prev.icon_cached(iw, ih)
+                if not live and icon.isNull():
                     need.append(prev)
                 it = QListWidgetItem(icon, "")
                 it.setData(Qt.UserRole, prev)
@@ -5460,10 +5494,13 @@ class LayerStackPanel(QWidget):
                 it.setSizeHint(QSize(cw, h))
                 it.setFlags(Qt.ItemIsEnabled)      # 只展示：不可选/不可拖/无右键
                 grid.addItem(it)
+                if live:
+                    self._live_icons.bind(grid, it, prev, iw, ih)
         if need:
             self._ensure_row_thumbs(need)
         try:
             self._row_sig[idx] = self._clip_sig_of(lay)
+            grid.parentWidget()._clip_sig = self._row_sig[idx]
         except Exception:                                      # noqa: BLE001
             pass
 
@@ -5483,7 +5520,6 @@ class LayerStackPanel(QWidget):
                 sig = self._clip_sig_of(lay)
                 if self._row_sig.get(idx) == sig:
                     return
-                self._row_sig[idx] = sig
             else:
                 # ★ 2026-11-30：码表层的重建判据 = 素材路径集合 + 已装表 + 包 mtime/size。
                 #   旧实现每次 refresh 都重建（`grid.clear()` + 重建 item + 图标），
@@ -5513,7 +5549,7 @@ class LayerStackPanel(QWidget):
             for w in (f._btn_vis, f._btn_solo, f._op, f._blend, f._btn_alpha, f._btn_lock):
                 w.blockSignals(True)
             f._btn_vis.setChecked(lay.visible)
-            f._btn_vis.setText("👁" if lay.visible else "◌")
+            f._btn_vis.setText("👁️" if lay.visible else "◌")
             f._btn_solo.setChecked(bool(getattr(lay, "solo", False)))
             f._op.setValue(int(lay.opacity * 100))
             f._op.setToolTip(Tf("不透明度 {}%", int(lay.opacity * 100)))
@@ -5525,7 +5561,7 @@ class LayerStackPanel(QWidget):
             f._btn_lock.setChecked(bool(getattr(lay, "lock_motion", False)))
             f._name.setText(lay.name)
             f._name.setToolTip(lay.name + T("\n双击重命名"))
-            # 码表下拉 + 头部排布：码表层只留 [👁][S] 名称 [▼码表]，右侧 4 个控件隐藏
+            # 码表下拉 + 头部排布：码表层只留 [●][S] 名称 [▼码表]，右侧 4 个控件隐藏
             cmb_cue = getattr(f, "_cmb_cue", None)
             if cmb_cue is not None:
                 if bool(getattr(lay, "is_cuesheet", False)):
@@ -5677,24 +5713,24 @@ class CollapsibleSection(QWidget):
 
     def _sync_theme(self):
         self.btn.setStyleSheet(
-            "#secHead{text-align:left;font-weight:bold;padding:6px 10px;"
-            "background:" + theme.V("head") + ";color:" + theme.V("text") +
-            ";border:1px solid " + theme.V("border") + ";border-radius:6px;}"
-            "#secHead:hover{background:" + theme.V("btn_hov") + ";border-color:" + theme.V("muted") + ";}")
+            "#secHead{text-align:left;font-weight:600;padding:8px 12px;"
+            "background:" + theme.V("panel2") + ";color:" + theme.V("text") +
+            ";border:none;border-radius:8px;}"
+            "#secHead:hover{background:" + theme.V("btn_hov") + ";}")
         if hasattr(self, "_title"):
             self._sync_text()
 
     def set_content(self, widget_or_layout):
         if isinstance(widget_or_layout, QWidget):
             l = QVBoxLayout(self.body)
-            l.setContentsMargins(0, 4, 0, 6)
+            l.setContentsMargins(0, 8, 0, 8)
             l.addWidget(widget_or_layout)
         else:
             self.body.setLayout(widget_or_layout)
 
     def _sync_text(self):
         # Keep the persisted section key while shortening its display title.
-        txt = T({"逐拍交替（仅前景 · 仅 Drop）": "Drop 段交替"}.get(self._title, self._title))
+        txt = T(self._title)
         if self._count is not None:
             txt = f"{txt} ({self._count})"
         self.btn.setText(txt)
@@ -5881,6 +5917,7 @@ class PreviewPanel(QWidget):
 
         # 子浮层
         self.hud = QLabel(self.view)
+        self.hud.setTextFormat(Qt.PlainText)
         self.hud.setStyleSheet(
             "background:rgba(13,16,23,205);color:#b7ecff;"
             "border:1px solid rgba(76,158,255,0.28);padding:4px 8px;"
@@ -6024,7 +6061,7 @@ class PreviewPanel(QWidget):
         self.beatbar.set_grid(idx, w)
         self.beatbar.setVisible(self.preview_on() and self.chk_hud.isChecked()
                                 and self.beatbar.has_grid())
-        self.beatbar.move(8, 8 + self.hud.height() + 4)
+        self.beatbar.move(self.hud.x(), self.hud.y() + self.hud.height() + 4)
 
     # ---------------- 预览开关（用户 2026-09-25 要求：预览画面设置里可关闭预览） ----------------
     def preview_on(self):
@@ -6087,6 +6124,12 @@ class PreviewPanel(QWidget):
             pass
 
     def _rescale(self):
+        try:
+            _vw = int(self.view.width())
+            if _vw > 50:
+                self.main.engine.set_gui_max_w(_vw)
+        except Exception:                                      # noqa: BLE001
+            pass
         if self._img is None or not self.preview_on():
             return
         p = self.pic_cfg()
@@ -6096,7 +6139,7 @@ class PreviewPanel(QWidget):
         if tgt.width() <= 1 or tgt.height() <= 1:
             return
         # ★ 2026-11-08（码表演出掉帧）：先缩到预览尺寸，再 QPixmap.fromImage；
-        #   旧顺序是「整张 1080p QImage → QPixmap（实测 3~4ms）→ 再缩两次」，
+        #
         #   每帧白烧 5~10ms GUI 线程，和输出窗口抢主线程。
         img = self._img
         if res < 0.999:
@@ -6179,27 +6222,128 @@ class PreviewPanel(QWidget):
             return
         if text != self.hud.text():
             self.hud.setText(text)
-            self.hud.adjustSize()
+            self._place_overlays()
+
+
+class _AudioDialogTabs:
+    """兼容旧 QTabWidget 接口的页状态层。
+
+    界面改为左右卡片 + 可折叠 SND 区域后不再显示页签，但原有调用方和测试仍通过
+    ``dialog.tabs`` 读写当前页（例如仅改 DJ 时避免重启音频）。这里保留同名的
+    count/tabText/widget/currentIndex/setCurrentIndex/setCurrentWidget 行为。
+    """
+
+    def __init__(self, dialog):
+        self._dialog = dialog
+        self._index = 0
+
+    def count(self):
+        return 3
+
+    def tabText(self, index):
+        return (T("音源"), T("DJ 数据源"), "Easy Reality Send")[index]
+
+    def widget(self, index):
+        d = self._dialog
+        return (d.audio_page, d.dj_page, d.ersnd)[index]
+
+    def indexOf(self, widget):
+        for i, page in enumerate((self._dialog.audio_page, self._dialog.dj_page,
+                                  self._dialog.ersnd)):
+            if widget is page:
+                return i
+        return -1
+
+    def currentIndex(self):
+        return self._index
+
+    def currentWidget(self):
+        return self.widget(self._index)
+
+    def setCurrentIndex(self, index):
+        index = max(0, min(self.count() - 1, int(index)))
+        self._index = index
+        self._dialog._on_page_selected(index)
+
+    def setCurrentWidget(self, widget):
+        index = self.indexOf(widget)
+        if index >= 0:
+            self.setCurrentIndex(index)
 
 
 class AudioSourceDialog(I18nDialog):
     """音源详细设置：类型/设备/采样率/单声道/增益/重扫/电平表"""
 
-    def __init__(self, main):
+    def __init__(self, main, dj=False):
+        from dj_source_settings import DJSourceSettings, ERSNDSettings, text
+
         super().__init__(main)
         self.main = main
-        self.setWindowTitle( T("音源设置"))
-        self.setMinimumWidth(460)
+        self.setWindowTitle(T("音频与 DJ").replace("&&", "&"))
+        self.setMinimumWidth(920)
         self._devs = {"system": [], "mic": [], "asio": []}
         self._scanner = None
         self._scanning = False      # 重入守卫：扫描进行中（结构上防止信号重入 ⇒ 栈溢出）
         self._gain_loading = False
         self._gain_dirty = False
         self._orig_gain = (False, 0)
+        self._page_cards = []
+        dj_input = main.cfg.data.get("dj_input") or {}
+        self.ersnd = ERSNDSettings(main.cfg["audio"], dj_input)
+        _local_src = (main.cfg["audio"] or {}).get("local_source")
+        self._local_source_before_lan = (_local_src if _local_src in
+                                         ("system", "mic", "linein", "asio", "netwav")
+                                         else "system")
 
-        lay = QVBoxLayout(self)
-        g = QGridLayout()
-        g.addWidget(QLabel("音源类型"), 0, 0)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(12)
+
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        root.addLayout(body, 1)
+
+        # ---------------- 左卡片：音频源 ----------------
+        self.audio_card = QFrame()
+        self.audio_card.setObjectName("sndCard")
+        body.addWidget(self.audio_card, 1)
+        audio_card_lay = QVBoxLayout(self.audio_card)
+        audio_card_lay.setContentsMargins(14, 12, 14, 12)
+        audio_card_lay.setSpacing(8)
+
+        audio_head = QHBoxLayout()
+        audio_head.setSpacing(8)
+        self.lbl_audio_title = QLabel(T("音频源"))
+        self.lbl_audio_title.setObjectName("cardTitle")
+        audio_head.addWidget(self.lbl_audio_title)
+        audio_head.addStretch(1)
+        self.octave_slot = QHBoxLayout()
+        self.octave_slot.setContentsMargins(0, 0, 0, 0)
+        self.octave_slot.setSpacing(0)
+        self.octave_slot.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        audio_head.addLayout(self.octave_slot)
+        audio_card_lay.addLayout(audio_head)
+
+        self.lbl_audio_sub = QLabel(T("本机声卡 / 网络流 / 局域网接收"))
+        self.lbl_audio_sub.setObjectName("cardSubtitle")
+        self.lbl_audio_sub.setWordWrap(True)
+        audio_card_lay.addWidget(self.lbl_audio_sub)
+
+        audio_page = QWidget()
+        audio_page.setObjectName("audioPage")
+        audio_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        self.audio_page = audio_page
+        lay = QVBoxLayout(audio_page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        audio_card_lay.addWidget(audio_page)
+
+        form = QGridLayout()
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+        self.lbl_source = QLabel("音源类型")
+        form.addWidget(self.lbl_source, 0, 0)
         self.source = QComboBox()
         # ★ 2026-10-22：麦克风 / 线路输入 是**同一套 WASAPI 录音端点**，但端点类型不同。
         #   以前两个条目都列出**全部**端点 ⇒ 内容一模一样（用户指出"这两个该一样吗"）。
@@ -6235,66 +6379,37 @@ class AudioSourceDialog(I18nDialog):
                 "未检测到 ASIO 驱动：请先安装声卡自带的 ASIO 驱动"
                 "（或 ASIO4ALL），再回到本页点「刷新」。"), Qt.ToolTipRole)
 
-        # ★ 局域网音频（自研轻量协议，2026-10-08 新增）：
-        #   A 机跑独立采集发送小 exe，B 机选这一项接收。
-        #   「设备」下拉里填的是**端口号**（默认 47811，一般不用改）。
-        #   2026-11-30：文案加「推送」，与下面新的「网络 WAV 拉流」区分开 ——
-        #     这一项是**对方主动推给你**（对方装发送端、走 UDP 47811）；
-        #     那一项是**你去 HTTP 拉**（碟机 Live Stream / 任意 WAV 地址）。
-        self.source.addItem("局域网推送（另一台电脑发送）")
-        self._lan_idx = 4
-        self.source.setItemData(self._lan_idx, T(
-            '接收局域网音频；发送机需运行 EasyReality 音频发送端，防火墙需放行 UDP。设备栏填写端口（默认 47811）或发送机 IP。'), Qt.ToolTipRole)
         # ★ 2026-11-30（1.5 Beta1）：网络 WAV 拉流（EngineX Live Stream / 任意 HTTP WAV 流）。
         #   碟机「设置 → 服务 → 直播推流」开启后，这台机器直接 HTTP 拉 live.wav。
         self.source.addItem("网络 WAV 拉流（碟机 / HTTP）")
-        self._net_idx = 5
+        self._net_idx = 4
         self.source.setItemData(self._net_idx, T(
             '从碟机或其它 HTTP 服务器拉 WAV 音频：如 192.168.1.20:8080（碟机端需在'
             '「设置 → 服务 → 直播推流」里设为开）。设备栏填地址，只写主机时自动补 /live.wav。'),
             Qt.ToolTipRole)
-        g.addWidget(self.source, 0, 1, 1, 2)
+        self.source.addItem(T("Easy Reality Send（SND）"))
+        self._lan_idx = 5
+        self.source.setItemData(self._lan_idx, T(
+            "从另一台电脑的 Easy Reality Send 接收音频（默认 UDP 47811）；无需本机声卡。"),
+            Qt.ToolTipRole)
+        form.addWidget(self.source, 0, 1, 1, 2)
 
         self.lbl_device = QLabel("设备")
-        g.addWidget(self.lbl_device, 1, 0)
+        form.addWidget(self.lbl_device, 1, 0)
         self.device = QComboBox()
-        self.device.setMinimumWidth(260)
-        g.addWidget(self.device, 1, 1)
+        self.device.setMinimumWidth(240)
+        form.addWidget(self.device, 1, 1)
         self.btn_rescan = QPushButton("重新扫描")
         self.btn_rescan.clicked.connect(self.scan_devices)
-        g.addWidget(self.btn_rescan, 1, 2)
+        form.addWidget(self.btn_rescan, 1, 2)
         # 换驱动 ⇒ 重新取该驱动的输入通道名（只有 ASIO 需要）
         self.device.currentIndexChanged.connect(self._on_device_changed)
 
-        g.addWidget(QLabel("采样率"), 2, 0)
+        form.addWidget(QLabel("采样率"), 2, 0)
         self.rate = QComboBox()
         self.rate.addItems(["自动（跟随系统）", "44100", "48000", "96000"])
         self.rate.setToolTip('自动跟随设备采样率，也可手动指定。')
-        g.addWidget(self.rate, 2, 1)
-
-        self.chk_mono = QCheckBox("单声道分析")
-        self.chk_mono.setToolTip("只取左声道进行分析，适合左右声道反相导致低频互相抵消的场景")
-        g.addWidget(self.chk_mono, 3, 0)
-        # ★ 2026-11-22（1.2 Beta1）：手动输入增益（-12~+12 dB）。
-        #   开关不开 ⇒ 滑块灰色不可拖；只影响软件分析与表头，不改现场 PA。
-        self.chk_gain = QCheckBox("输入增益")
-        self.chk_gain.setToolTip("开关声卡采集后的数字增益补偿；不开启时滑块不可用")
-        self.chk_gain.toggled.connect(self._on_gain_toggled)
-        g.addWidget(self.chk_gain, 3, 1)
-        self.lbl_gain = QLabel("增益")
-        self.gain = QSlider(Qt.Horizontal)
-        self.gain.setRange(-12, 12)
-        self.gain.setSingleStep(1)
-        self.gain.setPageStep(3)
-        self.gain.setValue(0)
-        self.gain.setToolTip("声卡采集后的数字增益：-12 ~ +12 dB。\n"
-                             "只影响软件分析/表头，不改现场 PA；已削波无法恢复。")
-        self.gain.valueChanged.connect(self._on_gain_changed)
-        self.lbl_gain_val = QLabel("+0 dB")
-        self.lbl_gain_val.setMinimumWidth(52)
-        g.addWidget(self.lbl_gain, 4, 0)
-        g.addWidget(self.gain, 4, 1)
-        g.addWidget(self.lbl_gain_val, 4, 2)
+        form.addWidget(self.rate, 2, 1, 1, 2)
 
         # ★ ASIO 输入通道（用户问「ASIO 能采集指定输出吗」）——
         #   事实：ASIO **没有 loopback 概念**，抓不到别的程序播出来的声音，
@@ -6306,24 +6421,92 @@ class AudioSourceDialog(I18nDialog):
         self.cb_ch1 = QComboBox()
         for cb in (self.cb_ch0, self.cb_ch1):
             cb.setMinimumWidth(120)
-        g.addWidget(self.lbl_ch, 5, 0)
-        g.addWidget(self.cb_ch0, 5, 1)
-        g.addWidget(self.cb_ch1, 5, 2)
-
+        form.addWidget(self.lbl_ch, 3, 0)
+        form.addWidget(self.cb_ch0, 3, 1)
+        form.addWidget(self.cb_ch1, 3, 2)
         self.lbl_ch_hint = QLabel("")
         self.lbl_ch_hint.setWordWrap(True)
         self.lbl_ch_hint.setStyleSheet("color:" + theme.V("muted") + ";font-size:11px;")
-        g.addWidget(self.lbl_ch_hint, 6, 0, 1, 3)
+        form.addWidget(self.lbl_ch_hint, 4, 0, 1, 3)
         self._asio_ch = []          # 当前驱动的输入通道列表
-        lay.addLayout(g)
+        lay.addLayout(form)
 
-        # 电平表（黑底电平槽在亮色下也保持深底——电平色条对比度需要）
-        meter_box = QFrame()
-        meter_box.setObjectName("meterBox")
-        meter_box.setStyleSheet(
-            "#meterBox{background:#111;border:1px solid " + theme.V("border") + ";}"
-            "#meterBox QLabel{color:" + theme.V("text") + ";}")
-        mv = QVBoxLayout(meter_box)
+        # SND 音频接收参数：紧跟在「音源类型」下方，只有选中 SND 时显示。
+        self.snd_audio_box = QFrame()
+        self.snd_audio_box.setObjectName("subBox")
+        snd_box_lay = QVBoxLayout(self.snd_audio_box)
+        snd_box_lay.setContentsMargins(12, 10, 12, 10)
+        snd_box_lay.setSpacing(8)
+        self.remote_audio = QLabel(T(
+            "从另一台电脑的 Easy Reality Send 接收音频（默认 UDP 47811）；无需本机声卡。"))
+        self.remote_audio.setObjectName("cardHint")
+        self.remote_audio.setWordWrap(True)
+        snd_box_lay.addWidget(self.remote_audio)
+        sg = QGridLayout()
+        sg.setContentsMargins(0, 0, 0, 0)
+        sg.setHorizontalSpacing(10)
+        sg.setVerticalSpacing(8)
+        self.lbl_lan_port = QLabel(T("音频接收端口"))
+        sg.addWidget(self.lbl_lan_port, 0, 0)
+        self.ersnd.audio_port.setFixedWidth(120)
+        sg.addWidget(self.ersnd.audio_port, 0, 1)
+        sg.setColumnStretch(2, 1)
+        self.lbl_lan_ip = QLabel(T("发送端 IP（可留空）"))
+        sg.addWidget(self.lbl_lan_ip, 1, 0)
+        self.ersnd.audio_ip.setMinimumWidth(180)
+        sg.addWidget(self.ersnd.audio_ip, 1, 1, 1, 2)
+        snd_box_lay.addLayout(sg)
+        lay.addWidget(self.snd_audio_box)
+
+        # 分析、增益与电平/状态集中在一个面板里，避免上下分散。
+        self.audio_status_box = QFrame()
+        self.audio_status_box.setObjectName("statusBox")
+        status_lay = QVBoxLayout(self.audio_status_box)
+        status_lay.setContentsMargins(12, 10, 12, 10)
+        status_lay.setSpacing(8)
+        panel_title = QLabel(T("分析与电平"))
+        panel_title.setObjectName("sectionTitle")
+        title_row = QHBoxLayout()
+        title_row.addWidget(panel_title)
+        title_row.addStretch(1)
+        status_lay.addLayout(title_row)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(12)
+        self.chk_mono = QCheckBox("单声道分析")
+        self.chk_mono.setToolTip("只取左声道进行分析，适合左右声道反相导致低频互相抵消的场景")
+        ctrl_row.addWidget(self.chk_mono)
+        self.chk_gain = QCheckBox("输入增益")
+        self.chk_gain.setToolTip("开关声卡采集后的数字增益补偿；不开启时滑块不可用")
+        self.chk_gain.toggled.connect(self._on_gain_toggled)
+        ctrl_row.addWidget(self.chk_gain)
+        ctrl_row.addStretch(1)
+        status_lay.addLayout(ctrl_row)
+
+        gain_row = QHBoxLayout()
+        gain_row.setSpacing(8)
+        self.lbl_gain = QLabel("增益")
+        self.lbl_gain.setFixedWidth(36)
+        gain_row.addWidget(self.lbl_gain)
+        self.gain = QSlider(Qt.Horizontal)
+        self.gain.setRange(-12, 12)
+        self.gain.setSingleStep(1)
+        self.gain.setPageStep(3)
+        self.gain.setValue(0)
+        self.gain.setToolTip("声卡采集后的数字增益：-12 ~ +12 dB。\n"
+                             "只影响软件分析/表头，不改现场 PA；已削波无法恢复。")
+        self.gain.valueChanged.connect(self._on_gain_changed)
+        gain_row.addWidget(self.gain, 1)
+        self.lbl_gain_val = QLabel("+0 dB")
+        self.lbl_gain_val.setMinimumWidth(52)
+        gain_row.addWidget(self.lbl_gain_val)
+        status_lay.addLayout(gain_row)
+
+        sep = QFrame()
+        sep.setObjectName("sectionLine")
+        sep.setFixedHeight(1)
+        status_lay.addWidget(sep)
+
         # ★ 2026-11-22：真正的“削波红灯”（常驻，亮=削波），不是只有一行文字。
         clip_row = QHBoxLayout()
         clip_row.setSpacing(6)
@@ -6336,70 +6519,146 @@ class AudioSourceDialog(I18nDialog):
         clip_row.addWidget(self.clip_led)
         clip_row.addWidget(self.clip_txt)
         clip_row.addStretch(1)
-        mv.addLayout(clip_row)
+        # ★ 2026-11-22：原始峰值 vs 补偿后峰值（避免“看着满了其实已爆”）。
+        self.lbl_peak = QLabel("原始峰值 0% · 补偿后 0%")
+        self.lbl_peak.setStyleSheet("color:#9a9a9a;font-size:11px;")
+        clip_row.addWidget(self.lbl_peak)
+        status_lay.addLayout(clip_row)
+
         self.bars = {}
-        for key, name, color in (("level", "总电平", "#4fc3f7"), ("bass", "低频", "#7ddf7d"),
+        for key, name, color in (("level", "总电平", "#7fa8b8"), ("bass", "低频", "#7ddf7d"),
                                  ("mid", "中频", "#ffd54f"), ("high", "高频", "#ff8a65")):
             row = QHBoxLayout()
+            row.setSpacing(8)
             lb = QLabel(T(name))
-            lb.setFixedWidth(48)
+            lb.setFixedWidth(44)
             row.addWidget(lb)
             bar = QProgressBar()
             bar.setRange(0, 100)
             bar.setTextVisible(False)
-            bar.setFixedHeight(10)
+            bar.setFixedHeight(8)
             bar.setStyleSheet(
-                f"QProgressBar{{background:{theme.V('panel2')};border:none;}}"
-                f"QProgressBar::chunk{{background:{color};}}")
-            row.addWidget(bar)
-            mv.addLayout(row)
+                "QProgressBar{background:#0d0d0d;border:none;border-radius:4px;}"
+                f"QProgressBar::chunk{{background:{color};border-radius:4px;}}")
+            row.addWidget(bar, 1)
+            status_lay.addLayout(row)
             self.bars[key] = bar
-        lay.addWidget(meter_box)
 
         # ★ 2026-11-22：声卡端削波提示（增益前检测；软件增益救不回来）。
         self.lbl_clip = QLabel("")
         self.lbl_clip.setWordWrap(True)
-        self.lbl_clip.setStyleSheet("color:#ff5252;font-size:11px;font-weight:bold;")
+        self.lbl_clip.setStyleSheet("color:#b05a5a;font-size:11px;font-weight:bold;")
         self.lbl_clip.hide()
-        lay.addWidget(self.lbl_clip)
-        # ★ 2026-11-22：原始峰值 vs 补偿后峰值（避免“看着满了其实已爆”）。
-        self.lbl_peak = QLabel("原始峰值 0% · 补偿后 0%")
-        self.lbl_peak.setStyleSheet("color:#9a9a9a;font-size:11px;")
-        lay.addWidget(self.lbl_peak)
+        status_lay.addWidget(self.lbl_clip)
+
         self.lbl_quiet = QLabel("")
-        self.lbl_quiet.setStyleSheet("color:#e0a030;font-size:11px;")
+        self.lbl_quiet.setStyleSheet("color:#b08a4a;font-size:11px;")
         self.lbl_quiet.hide()
-        lay.addWidget(self.lbl_quiet)
+        status_lay.addWidget(self.lbl_quiet)
         self._quiet_ticks = 0
 
-        self.lbl_dev = QLabel(T("当前采集设备: ") + "-")
-        self.lbl_dev.setProperty("_i18nDynamic", True)   # 后面会拼接设备名，动态重建
-        self.lbl_dev.setStyleSheet("color:#888;")
-        self.lbl_dev.setWordWrap(True)
-        lay.addWidget(self.lbl_dev)
-
         # ★ 局域网音频专用状态行（2026-10-08）：显示**对端 IP**、深度、丢包。
-        #   用户明确要求"能看见对方的 IP" —— 现场排查时这是第一手信息：
-        #   连上了但不知道连的是谁，就无法判断是不是连到了错误的一台机器。
         self.lbl_lan = QLabel("")
         self.lbl_lan.setWordWrap(True)
-        self.lbl_lan.setStyleSheet("color:#4fc3f7;font-size:11px;")
+        self.lbl_lan.setStyleSheet("color:#7fa8b8;font-size:11px;")
         self.lbl_lan.setProperty("_i18nDynamic", True)
-        self.lbl_lan.hide()          # 只有音源 = 局域网时才显示
-        lay.addWidget(self.lbl_lan)
+        self.lbl_lan.hide()
+        status_lay.addWidget(self.lbl_lan)
 
         self.lbl_hint = QLabel("")
         self.lbl_hint.setWordWrap(True)
-        self.lbl_hint.setStyleSheet("color:#e0a030;font-size:11px;")
+        self.lbl_hint.setStyleSheet("color:#b08a4a;font-size:11px;")
         self.lbl_hint.setProperty("_i18nDynamic", True)   # 含设备名，动态重建
-        lay.addWidget(self.lbl_hint)
+        status_lay.addWidget(self.lbl_hint)
+
+        self.lbl_dev = QLabel(T("当前采集设备: ") + "-")
+        self.lbl_dev.setProperty("_i18nDynamic", True)
+        self.lbl_dev.setStyleSheet("color:#888;font-size:11px;")
+        self.lbl_dev.setWordWrap(True)
+        status_lay.addWidget(self.lbl_dev)
+
+        self.audio_status_box.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        lay.addWidget(self.audio_status_box)
+        audio_card_lay.addStretch(1)
+
+        # ---------------- 右卡片：DJ 数据源 ----------------
+        self.dj_card = QFrame()
+        self.dj_card.setObjectName("sndCard")
+        body.addWidget(self.dj_card, 1)
+        dj_card_lay = QVBoxLayout(self.dj_card)
+        dj_card_lay.setContentsMargins(14, 12, 14, 12)
+        dj_card_lay.setSpacing(8)
+
+        dj_head = QHBoxLayout()
+        dj_head.setSpacing(8)
+        self.lbl_dj_title = QLabel(T("DJ 数据源"))
+        self.lbl_dj_title.setObjectName("cardTitle")
+        dj_head.addWidget(self.lbl_dj_title)
+        dj_head.addStretch(1)
+        self.btn_tutorial = QPushButton(T("连接教程"))
+        self.btn_tutorial.setObjectName("cardGhostButton")
+        self.btn_tutorial.setFixedHeight(36)
+        self.btn_tutorial.setAutoDefault(False)
+        self.btn_tutorial.setToolTip(T("查看当前 DJ 软件的连接步骤"))
+        self.btn_tutorial.clicked.connect(self._open_dj_tutorial)
+        dj_head.addWidget(self.btn_tutorial)
+        dj_card_lay.addLayout(dj_head)
+
+        self.lbl_dj_sub = QLabel("VirtualDJ / djay Pro / Easy Reality Send")
+        self.lbl_dj_sub.setObjectName("cardSubtitle")
+        self.lbl_dj_sub.setWordWrap(True)
+        dj_card_lay.addWidget(self.lbl_dj_sub)
+
+        self.dj_page = DJSourceSettings(main, dj_input, self.ersnd)
+        self.dj_page.setObjectName("djPage")
+        self.dj_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        # 右侧切换来源时字段增减不应改变窗口高度/左侧卡片高度：按最高模式预留最小高度。
+        try:
+            _orig = self.dj_page.mode.currentIndex()
+            _saved = (self.dj_page._local_mode, self.dj_page._local_port,
+                      list(self.dj_page.ports), self.dj_page.port.value(),
+                      getattr(self.dj_page, "previous", None))
+            self.dj_page.mode.blockSignals(True)
+            _max_h = 0
+            for _mi in range(self.dj_page.mode.count()):
+                self.dj_page.show_rows(_mi)
+                self.dj_page.layout().invalidate()
+                self.dj_page.layout().activate()
+                _max_h = max(_max_h, self.dj_page.sizeHint().height())
+            self.dj_page.mode.blockSignals(False)
+            self.dj_page.mode.setCurrentIndex(_orig)
+            self.dj_page.previous = None
+            self.dj_page.show_rows(_orig)
+            (self.dj_page._local_mode, self.dj_page._local_port,
+             self.dj_page.ports, _saved_port, self.dj_page.previous) = _saved
+            self.dj_page.port.blockSignals(True)
+            self.dj_page.port.setValue(_saved_port)
+            self.dj_page.port.blockSignals(False)
+            self.dj_page.setMinimumHeight(_max_h)
+        except Exception:                                      # noqa: BLE001
+            try:
+                self.dj_page.mode.blockSignals(False)
+            except Exception:                                  # noqa: BLE001
+                pass
+        dj_card_lay.addWidget(self.dj_page)
+        dj_card_lay.addStretch(1)
+
+        self._dj_auto_snd = False
+        self.dj_page.mode.activated.connect(
+            lambda *_: setattr(self, "_dj_auto_snd", False))
+        self.tabs = _AudioDialogTabs(self)
+        self.tabs.setCurrentIndex(int(bool(dj)))
 
         btns = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel)
-        btns.button(QDialogButtonBox.Apply).setText( T("应用"))
-        btns.button(QDialogButtonBox.Cancel).setText( T("取消"))
+        apply_btn = btns.button(QDialogButtonBox.Apply)
+        apply_btn.setText(T("应用"))
+        apply_btn.setObjectName("primaryButton")
+        cancel_btn = btns.button(QDialogButtonBox.Cancel)
+        cancel_btn.setText(T("取消"))
+        cancel_btn.setObjectName("ghostButton")
         btns.clicked.connect(self._on_btn)
         self._btnbox = btns
-        lay.addWidget(btns)
+        root.addWidget(btns)
 
         # 切换音源类型：先用缓存立刻填充，再后台重新扫描一次设备
         # （设备可能刚插上/拔掉，光用缓存会显示过期列表）
@@ -6409,11 +6668,162 @@ class AudioSourceDialog(I18nDialog):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._update_meters)
         self.timer.start(120)
-        self.scan_devices()
+        self._on_source_changed()
+        self.audio_edited = False
+        for signal in (self.source.activated, self.device.activated, self.rate.activated,
+                       self.chk_mono.clicked, self.chk_gain.clicked, self.gain.actionTriggered,
+                       self.cb_ch0.activated, self.cb_ch1.activated):
+            signal.connect(self._edited_audio)
+        self.device.editTextChanged.connect(self._edited_device)
+        self.finished.connect(lambda _: self.dj_page.timer.stop())
+        self._track_page(self.audio_card, 0)
+        self._track_page(self.dj_card, 1)
+        self._apply_theme()
+        theme.register(self, self._apply_theme)
+
+    # ---- 外观与布局（只影响视觉，不改变控件状态/配置逻辑） ----
+    def _apply_theme(self):
+        v = theme.V
+        self.setStyleSheet(f"""
+QDialog {{ background: {v('bg')}; }}
+QFrame#sndCard {{ background: {v('card')}; border: 1px solid {v('card_border')}; border-radius: 12px; }}
+QLabel#cardTitle {{ color: {v('text')}; font-size: 13pt; font-weight: 700; background: transparent; }}
+QLabel#cardSubtitle {{ color: {v('muted')}; font-size: 9pt; background: transparent; }}
+QLabel#cardHint {{ color: {v('muted')}; font-size: 9pt; background: transparent; }}
+QLabel#djStatus {{ background: {v('panel2')}; border: 1px solid {v('border')};
+    border-radius: 8px; padding: 8px 10px; color: {v('muted')}; font-size: 9pt; }}
+QWidget#audioPage, QWidget#djPage, QWidget#sndPage, QWidget#ersndPage {{ background: transparent; }}
+QFrame#statusBox {{ background: {v('panel2')}; border: 1px solid {v('border')}; border-radius: 10px; }}
+QFrame#statusBox QLabel {{ background: transparent; border: none; padding: 0; }}
+QFrame#statusBox QCheckBox {{ color: {v('text')}; spacing: 7px; background: transparent; }}
+QFrame#subBox {{ background: {v('panel2')}; border: 1px solid {v('border')}; border-radius: 8px; }}
+QFrame#subBox QLabel {{ background: transparent; border: none; padding: 0; }}
+QLabel#sectionTitle {{ color: {v('text')}; font-size: 10pt; font-weight: 600; background: transparent; }}
+QFrame#sectionLine {{ background: {v('border')}; border: none; }}
+QFrame#sndCard QLineEdit, QFrame#sndCard QSpinBox {{
+    background: {v('row')}; border: 1px solid {v('border')}; border-radius: 7px;
+    padding: 4px 8px; min-height: 26px; color: {v('text')};
+    selection-background-color: {v('accent_soft')}; selection-color: {v('accent_text')};
+}}
+QFrame#sndCard QSpinBox::up-button, QFrame#sndCard QSpinBox::down-button {{
+    width: 16px; border: none; background: transparent;
+}}
+QFrame#sndCard QComboBox {{
+    background: {v('row')}; border: 1px solid {v('border')}; border-radius: 7px;
+    padding: 4px 22px 4px 8px; min-height: 26px; color: {v('text')};
+    selection-background-color: {v('accent_soft')}; selection-color: {v('accent_text')};
+}}
+QFrame#sndCard QComboBox:hover, QFrame#sndCard QSpinBox:hover, QFrame#sndCard QLineEdit:hover {{ border-color: {v('accent_border')}; }}
+QFrame#sndCard QComboBox:focus, QFrame#sndCard QSpinBox:focus, QFrame#sndCard QLineEdit:focus {{ border-color: {v('accent_border')}; }}
+QFrame#sndCard QComboBox QAbstractItemView {{
+    background: {v('card')}; border: 1px solid {v('border')}; border-radius: 6px;
+    selection-background-color: {v('accent_soft')}; selection-color: {v('accent_text')};
+    outline: 0; padding: 4px;
+}}
+QFrame#sndCard QPushButton {{
+    background: {v('btn')}; color: {v('text')}; border: 1px solid {v('border')};
+    border-radius: 7px; padding: 5px 12px; min-height: 26px;
+}}
+QFrame#sndCard QPushButton:hover {{ background: {v('btn_hov')}; border-color: {v('accent_border')}; }}
+QFrame#sndCard QPushButton:disabled {{ color: {v('muted')}; border-color: {v('border')}; }}
+QFrame#sndCard QPushButton#cardGhostButton {{
+    background: transparent; color: {v('muted')}; border: 1px solid {v('border')};
+    border-radius: 8px; padding: 4px 10px; min-height: 26px;
+}}
+QFrame#sndCard QPushButton#cardGhostButton:hover {{ color: {v('text')}; border-color: {v('accent_border')}; }}
+QFrame#sndCard QSlider::groove:horizontal {{ height: 4px; background: {v('panel2')}; border-radius: 2px; }}
+QFrame#sndCard QSlider::sub-page:horizontal {{ background: {v('accent')}; border-radius: 2px; }}
+QFrame#sndCard QSlider::handle:horizontal {{ width: 12px; margin: -5px 0; border-radius: 6px; background: {v('accent')}; }}
+QFrame#sndCard QSlider::handle:horizontal:hover {{ background: {v('text')}; }}
+QToolButton#sndToggle {{
+    background: transparent; color: {v('muted')}; border: 1px solid {v('border')};
+    border-radius: 8px; padding: 4px 10px; min-height: 24px;
+}}
+QToolButton#sndToggle:hover {{ color: {v('text')}; border-color: {v('accent_border')}; }}
+QPushButton#primaryButton {{
+    background: {v('accent_soft')}; color: {v('accent_text')}; border: 1px solid {v('accent_border')};
+    border-radius: 8px; padding: 6px 16px; min-height: 28px; font-weight: 600;
+}}
+QPushButton#primaryButton:hover {{ background: {v('accent_border')}; color: {v('bg')}; }}
+QPushButton#ghostButton {{
+    background: transparent; color: {v('text')}; border: 1px solid {v('border')};
+    border-radius: 8px; padding: 6px 16px; min-height: 28px;
+}}
+QPushButton#ghostButton:hover {{ border-color: {v('accent_border')}; }}
+""")
+
+    def _on_page_selected(self, index):
+        if self.isVisible():
+            self.adjustSize()
+
+    def _track_page(self, card, index):
+        self._page_cards.append((card, index))
+        card.installEventFilter(self)
+        for widget in card.findChildren(QWidget):
+            widget.installEventFilter(self)
+
+    def add_octave_controls(self, controls):
+        """把倍频修正控件放到音频源卡片标题行右侧（只改摆放位置）。"""
+        if self.octave_slot.indexOf(controls) < 0:
+            self.octave_slot.addWidget(controls, 0, Qt.AlignRight | Qt.AlignVCenter)
+        for cls in (QToolButton, QPushButton):
+            for btn in controls.findChildren(cls):
+                btn.setFixedHeight(36)
+        controls.installEventFilter(self)
+        for widget in controls.findChildren(QWidget):
+            widget.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() in (QEvent.MouseButtonPress, QEvent.FocusIn, QEvent.Wheel):
+            for card, index in self._page_cards:
+                try:
+                    if obj is card or card.isAncestorOf(obj):
+                        if getattr(self, "tabs", None) is not None:
+                            self.tabs._index = index
+                        break
+                except RuntimeError:
+                    continue
+        return super().eventFilter(obj, event)
+
+    def _open_dj_tutorial(self):
+        """打开当前 DJ 来源对应的连接教程；不修改任何 DJ 设置。"""
+        from dj_tutorial import TutorialDialog, tutorial_app_for_mode
+        try:
+            mode = self.dj_page.settings().get("mode", "off")
+        except Exception:                                        # noqa: BLE001
+            mode = (self.main.cfg.data.get("dj_input") or {}).get("mode", "off")
+        dialog = TutorialDialog(self, app=tutorial_app_for_mode(mode))
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _sync_ersnd_audio(self):
+        """SND 接收作为「音源类型」中的一个选项：只在选中时显示其端口/IP。"""
+        remote = self._src_key() == "lan"
+        if self.ersnd.audio.isChecked() != remote:
+            self.ersnd.audio.blockSignals(True)
+            self.ersnd.audio.setChecked(remote)
+            self.ersnd.audio.blockSignals(False)
+        for field in (self.ersnd.audio_port, self.ersnd.audio_ip):
+            field.setEnabled(remote)
+        for control in (self.lbl_device, self.device, self.btn_rescan):
+            control.setVisible(not remote)
+        self.snd_audio_box.setVisible(remote)
+        for control in (self.lbl_lan_port, self.ersnd.audio_port,
+                        self.lbl_lan_ip, self.ersnd.audio_ip):
+            control.setVisible(remote)
+        self.remote_audio.setVisible(remote)
+        self._sync_ch_visible()
+
+    def _edited_device(self):
+        if self.device.hasFocus():
+            self._edited_audio()
+
+    def _edited_audio(self):
+        self.audio_edited = True
 
     # ---- 配置载入/应用 ----
     # 下拉索引 → 持久化音源类型；mic / linein 只在设备枚举时共用录音端点。
-    SOURCE_KEYS = ("system", "mic", "linein", "asio", "lan", "netwav")
+    SOURCE_KEYS = ("system", "mic", "linein", "asio", "netwav", "lan")
 
     def _mic_category(self):
         """当前是「麦克风」(1) 还是「线路输入/声卡」(2)？两者共用 mic 通道，列表要分开。"""
@@ -6421,38 +6831,14 @@ class AudioSourceDialog(I18nDialog):
         return "mic" if i == 1 else ("line" if i == 2 else "")
 
     def _src_key(self):
-        return self.SOURCE_KEYS[max(0, min(5, self.source.currentIndex()))]
+        return self.SOURCE_KEYS[max(0, min(len(self.SOURCE_KEYS) - 1,
+                                           self.source.currentIndex()))]
 
     def _dev_kind(self):
         """设备枚举类别：线路输入使用 soundcard 的 mic 列表，但配置类型保留 linein。"""
         key = self._src_key()
         return "mic" if key == "linein" else key
 
-
-    @staticmethod
-    def _looks_like_lan_target(s):
-        """`s` 看起来像「端口 / 对端IP」吗？（用于回填局域网那栏的下拉框）
-
-        接受：
-          · 纯数字端口（`47811`）
-          · IP（`192.168.1.100`）
-          · IP:端口（`192.168.1.100:47811`）
-        拒绝：其它任意字符串（尤其是**别的音源的设备名**）——
-          可编辑下拉的 `setCurrentText()` 会原样显示任何字符串，
-          若把残留的设备名填进去，用户会以为"这栏坏了 / 扫不到网络输入"。
-        """
-        t = (s or "").strip()
-        if not t:
-            return False
-        if t.isdigit():
-            return True
-        host, _, tail = t.rpartition(":")
-        if host and tail.isdigit():
-            t = host
-        parts = t.split(".")
-        if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
-            return True
-        return False
 
     # ---------------- ASIO 输入通道 ----------------
     def _ensure_ch_items(self, chs=None, err=""):
@@ -6510,9 +6896,7 @@ class AudioSourceDialog(I18nDialog):
         legacy = a.get("device_name") or ""
         if not legacy:
             return "", False
-        cfg_idx = {"system": 0, "mic": 1, "linein": 2, "asio": 3, "lan": 4, "netwav": 5}.get(
-            a.get("source_type", "system"), 0)
-        if self.SOURCE_KEYS[cfg_idx] == kind:
+        if a.get("source_type", "system") == kind:
             return legacy, False     # 可能是本类型，但没确认过 → 静默处理
         return "", False
 
@@ -6561,6 +6945,8 @@ class AudioSourceDialog(I18nDialog):
             pass
 
     def _gain_key(self):
+        if self._src_key() == "lan":
+            return "lan|" + (self.ersnd.audio_target() or "")
         try:
             dev = (self.device.currentText() or "").strip()
         except Exception:                                      # noqa: BLE001
@@ -6591,15 +6977,25 @@ class AudioSourceDialog(I18nDialog):
 
     def _load_from_cfg(self):
         a = self.main.cfg["audio"]
-        idx = {"system": 0, "mic": 1, "linein": 2, "asio": 3, "lan": 4, "netwav": 5}.get(
-            a.get("source_type", "system"), 0)
+        source = a.get("source_type")
+        if source == "lan":
+            idx = self._lan_idx
+        else:
+            idx = self.SOURCE_KEYS.index(source) if source in self.SOURCE_KEYS[:-1] else 0
+        ls = a.get("local_source")
+        if ls in self.SOURCE_KEYS[:-1]:
+            self._local_source_before_lan = ls
         self.source.blockSignals(True)      # 载入配置不触发「类型变化 → 重扫」
         self.source.setCurrentIndex(idx)
         self.source.blockSignals(False)
+        if self.ersnd.audio.isChecked() != (idx == self._lan_idx):
+            self.ersnd.audio.setChecked(idx == self._lan_idx)
+        for field in (self.ersnd.audio_port, self.ersnd.audio_ip):
+            field.setEnabled(idx == self._lan_idx)
         sr_map = {"0": 0, "44100": 1, "48000": 2, "96000": 3}
         self.rate.setCurrentIndex(sr_map.get(str(int(a.get("sample_rate", 0) or 0)), 0))
         # ⚠ 「增益」已移除（2026-09-25）：它从来没接进分析链路（死代码），
-        #   而且算法两层自适应归一化天生对整体增益免疫（实测 0.5~4x 能量完全相同）。
+        #
         #   配置键 audio.gain 保留只为兼容旧配置，不再读取。
         self.chk_mono.setChecked(bool(a.get("mono", True)))
         # ★ 1.2 Beta1：手动增益开关/数值
@@ -6707,11 +7103,9 @@ class AudioSourceDialog(I18nDialog):
         self._scanning = False
         if devs is not None:
             self._devs = devs if "error" not in devs else {"system": [], "mic": [], "asio": []}
-        # ★ 局域网音频：没有"设备"可扫，这里放的是**端口 / 对端 IP**。
-        #   用可编辑下拉，用户既能选默认值也能自己敲。
-        #   ★★ 2026-10-08 新增「手动输入 IP」（用户要求）：
-        #     自动发现依赖广播，在有代理 TUN（Clash 等）/ 跨 VLAN / 交换机隔离的
-        #     现场经常收不到 ⇒ 允许直接填 A 机 IP（`1.2.3.4` 或 `1.2.3.4:47811`）。
+        if self._src_key() == "lan":
+            self.lbl_hint.clear()
+            return
         if self._src_key() == "netwav":
             # 网络 WAV 拉流：没有设备可枚举，这一栏填 **URL / IP:端口**。
             if not self.device.isEditable():
@@ -6746,46 +7140,6 @@ class AudioSourceDialog(I18nDialog):
                 "这里填碟机的 IP:端口（如 192.168.1.20:8080）。\n"
                 "· 只写主机时自动补 /live.wav（EngineX 默认路径）\n"
                 "· 也可填 http://…/live.wav?buffer=120 调整缓冲区（默认 120ms）"))
-            return
-        if self._src_key() == "lan":
-            if not self.device.isEditable():
-                self.device.setEditable(True)
-            # 标签跟着变，让用户知道这里可以填 IP
-            try:
-                self.lbl_device.setText(T("端口 / 对端IP"))
-            except Exception:                                      # noqa: BLE001
-                pass
-            self.device.blockSignals(True)
-            self.device.clear()
-            self.device.addItems(["47811"])
-            a = self.main.cfg["audio"]
-            want = (a.get("device_by_source") or {}).get("lan") or a.get("device_name") or ""
-            # ★★ 2026-10-08 修（用户报「扫不到网络输入了」）：
-            #   这里只在 want **看起来像端口或 IP** 时才回填 —— 否则回落到默认值。
-            #   原因：可编辑下拉框的 `setCurrentText()` 会**原样显示**任意字符串，
-            #   而 `device_by_source["lan"]` / `device_name` 里可能残留**其它音源的
-            #   设备名**（切换音源、旧配置迁移都会留下）⇒ 下拉框会显示
-            #   「扬声器 (Realtek …)」这种一看就"不是端口"的内容，
-            #   用户看到的正是"**扫不到网络输入**"（以为这一栏坏了/空了）。
-            #   旧代码是 `want.isdigit()`（只认端口，最保守）；现在放宽到
-            #   「数字」或「形如 IP / IP:端口」，其它一律丢弃。
-            if self._looks_like_lan_target(want):
-                self.device.setCurrentText(want.strip())
-            else:
-                self.device.setCurrentIndex(0)
-            self.device.blockSignals(False)
-            # ★ 局域网音频推荐「自动」采样率（跟随对端，避免一次无谓的重采样）。
-            #   只在配置里没存过用户选择时才动，不覆盖用户的显式设置。
-            try:
-                if not int(a.get("sample_rate", 0) or 0):
-                    self.rate.setCurrentIndex(0)
-            except Exception:                                      # noqa: BLE001
-                pass
-            self.lbl_hint.setText(T("在 A 机运行「EasyReality 音频发送端」，"
-                                    "两台电脑需在同一局域网。\n"
-                                    "• 默认自动发现（填端口 47811 即可）\n"
-                                    "• 自动发现连不上时，在这里直接填 A 机的 IP，"
-                                    "如 192.168.1.100（也可写 192.168.1.100:47811）"))
             return
         if self.device.isEditable():
             self.device.setEditable(False)   # 其它音源：下拉不可编辑
@@ -6875,17 +7229,27 @@ class AudioSourceDialog(I18nDialog):
 
     def _on_source_changed(self, _i=0):
         """切换音源类型：立刻按缓存填充，同时后台重新扫描设备列表。"""
+        key = self._src_key()
+        if key != "lan" and key in self.SOURCE_KEYS[:-1]:
+            self._local_source_before_lan = key
         # ASIO 的采样率是**驱动全局**的（改了会影响同一驱动的其它客户端，比如 VDJ），
         # 我们始终沿用驱动当前值 ⇒ 选 ASIO 时把采样率下拉灰掉，免得用户白设。
         try:
-            self.rate.setEnabled(self._src_key() != "asio")
+            self.rate.setEnabled(key != "asio")
         except Exception:                                          # noqa: BLE001
             pass
-        self._sync_ch_visible()
+        self._sync_ersnd_audio()
+        if key == "lan" and hasattr(self, "dj_page"):
+            if self.dj_page.mode.currentIndex() == 0:
+                self._dj_auto_snd = True
+                self.dj_page.mode.setCurrentIndex(3)
+        elif (key != "lan" and getattr(self, "_dj_auto_snd", False)
+              and hasattr(self, "dj_page") and self.dj_page.mode.currentIndex() == 3):
+            self._dj_auto_snd = False
+            self.dj_page.mode.setCurrentIndex(0)
         self._fill_devices()
-        # ★ 局域网音频没有"设备"可扫（下拉里是端口号）⇒ 不触发设备扫描，
-        #   省一次无意义的枚举（而且要枚举的是别人电脑上的设备，本就扫不到）。
-        if self._src_key() not in ("lan", "netwav"):
+        # UDP 接收与 HTTP 拉流均不需要本地设备枚举。
+        if key not in ("lan", "netwav"):
             self.scan_devices()
 
     def _on_device_changed(self, _i=0):
@@ -6896,11 +7260,38 @@ class AudioSourceDialog(I18nDialog):
         self.scan_devices()
 
     def apply(self):
-        t = self.SOURCE_KEYS[max(0, min(5, self.source.currentIndex()))]
-        dev = (self.device.currentText() or "").strip()
+        page = self.dj_page
+        if not self.ersnd.valid(page.settings()):
+            self.tabs.setCurrentWidget(self.ersnd)
+            return
+        remote = self.ersnd.audio_target()
+        changed = page.settings() != page.initial
+        legacy = page.current.get("dj_only") or page.current.get("audio_first")
+        if changed or legacy:
+            settings = page.validated()
+            if not settings:
+                self.tabs.setCurrentWidget(page)
+                return
+            self.main.cfg.data["dj_input"] = settings
+            controls = getattr(self.main, "_dj_controls", None)
+            if controls is not None:
+                controls.apply(settings)
+        # Applying only DJ changes must not replace the active audio device with
+        # a scanning placeholder or restart capture in the middle of a show.
+        if (self.tabs.currentIndex() != 0 and not self.audio_edited
+                and remote == self.ersnd.initial_audio):
+            if changed or legacy:
+                self.main.cfg.save()
+            if page.current.get("dj_only"):
+                self.main.start_audio(silent=True)
+            self.accept()
+            return
+        t = self._src_key()
+        dev = remote or (self.device.currentText() or "").strip()
         # 占位文本（扫描中／未找到设备）不能当设备名保存
         if dev.startswith(("（", "(")) or dev in ("正在扫描…", T("正在扫描…"), "Scanning…"):
-            dev = ""
+            # 从 Easy Reality Send 切回本地后，用户可能在异步设备枚举完成前就按下「应用」。
+            dev = self._remembered_dev()[0] if self.ersnd.initial_audio and self._scanning else ""
         sr = [0, 44100, 48000, 96000][max(0, self.rate.currentIndex())]
         if t == "asio":
             # ⚠ ASIO 的采样率是**驱动全局**的，改了会连带影响 VirtualDJ / DAW 那一边，
@@ -6917,6 +7308,11 @@ class AudioSourceDialog(I18nDialog):
         # 且「设备掉线」提示不会把别的类型的设备名拿来误报。
         a = self.main.cfg["audio"]
         dbs = dict(a.get("device_by_source") or {})
+        if remote:
+            a["local_source"] = self._local_source_before_lan
+            previous = a.get("source_type")
+            if previous in self.SOURCE_KEYS[:-1] and a.get("source_type") != "lan" and a.get("device_name"):
+                dbs.setdefault(previous, a["device_name"])
         dbs[t] = dev
         a["device_by_source"] = dbs
         a["device_name"] = dev          # 与 source_type 配对，引擎启动时读它
@@ -6956,7 +7352,7 @@ class AudioSourceDialog(I18nDialog):
             if _clip or _clip_gain:
                 self.clip_led.setStyleSheet(
                     "background:#ff2a2a;border:1px solid #ff9a9a;border-radius:6px;")
-                self.clip_txt.setStyleSheet("color:#ff5252;font-size:11px;font-weight:bold;")
+                self.clip_txt.setStyleSheet("color:#b05a5a;font-size:11px;font-weight:bold;")
                 self.clip_txt.setText(T("削波（原始）") if _clip else T("削波（增益后）"))
                 self.lbl_clip.setText(T("⚠ 输入已削波：请降低声卡输入增益；软件增益无法恢复"))
                 self.lbl_clip.show()
@@ -6997,13 +7393,13 @@ class AudioSourceDialog(I18nDialog):
                 _info = str(snap.get("asio_info") or "")
                 if _fail:
                     self.lbl_hint.setText(T("⚠ ASIO 打开失败：") + _fail + T("（已回退到系统声音）"))
-                    self.lbl_hint.setStyleSheet("color:#e0a030;font-size:11px;")
+                    self.lbl_hint.setStyleSheet("color:#b08a4a;font-size:11px;")
                 elif snap.get("asio_active"):
                     self.lbl_hint.setText(T("✅ ASIO 已启用：") + _info)
-                    self.lbl_hint.setStyleSheet("color:#4fc3f7;font-size:11px;")
+                    self.lbl_hint.setStyleSheet("color:#7fa8b8;font-size:11px;")
                 else:
                     self.lbl_hint.setText(T("ASIO：尚未启动（点「应用」后开始采集）"))
-                    self.lbl_hint.setStyleSheet("color:#e0a030;font-size:11px;")
+                    self.lbl_hint.setStyleSheet("color:#b08a4a;font-size:11px;")
                 self._asio_hint_on = True
             elif getattr(self, "_asio_hint_on", False):
                 self.lbl_hint.setText("")
@@ -7017,10 +7413,10 @@ class AudioSourceDialog(I18nDialog):
             _nfail = snap.get("net_failed") or ""
             if _nfail:
                 self.lbl_lan.setText("⚠ " + _nfail)
-                self.lbl_lan.setStyleSheet("color:#e0a030;font-size:11px;")
+                self.lbl_lan.setStyleSheet("color:#b08a4a;font-size:11px;")
             elif _ninfo:
                 self.lbl_lan.setText(_ninfo)
-                self.lbl_lan.setStyleSheet("color:#4fc3f7;font-size:11px;")
+                self.lbl_lan.setStyleSheet("color:#7fa8b8;font-size:11px;")
             else:
                 self.lbl_lan.setText(T("网络音频：等待连接…（点「应用」后开始拉流，最多等 8 秒）"))
                 self.lbl_lan.setStyleSheet("color:#888;font-size:11px;")
@@ -7030,10 +7426,10 @@ class AudioSourceDialog(I18nDialog):
             fail = snap.get("lan_failed") or ""
             if fail:
                 self.lbl_lan.setText("⚠ " + fail)
-                self.lbl_lan.setStyleSheet("color:#e0a030;font-size:11px;")
+                self.lbl_lan.setStyleSheet("color:#b08a4a;font-size:11px;")
             elif info:
                 self.lbl_lan.setText( T("局域网：") + info)
-                self.lbl_lan.setStyleSheet("color:#4fc3f7;font-size:11px;")
+                self.lbl_lan.setStyleSheet("color:#7fa8b8;font-size:11px;")
             else:
                 # 还没拿到状态：可能是还没点「应用」，或正在等待对端首包
                 self.lbl_lan.setText(T("局域网：等待对端…（点「应用」后开始连接，"

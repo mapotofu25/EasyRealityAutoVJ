@@ -20,3 +20,10 @@ def test_cap_change_seek_and_resume_publish_immediately():
     assert sampler.present(30, 0)
     sampler.reset()
     assert sampler.present(30, 5)
+
+
+def test_speed_corrections_preserve_sampling_phase():
+    sampler = FrameSampler()
+    speeds = [1.04, 1.04, 1.068] * 20
+    shown = sum(sampler.present(30, 30, speed) for speed in speeds)
+    assert abs(shown - sum(1 / speed for speed in speeds)) < 1

@@ -13,7 +13,7 @@
 三条硬约束（别改回去）
 --------------------
 1. **编排不在这里**：本页只做「文件级管理 + 绑到图层」，**不做时间轴编排**
-   （编排在 EasyRealityCue）。历史上把编排形态搬进主程序出现过"码表把主程序拖垮"。
+   （编排在 Easy Reality Cue）。历史上把编排形态搬进主程序出现过"码表把主程序拖垮"。
 2. **删除 = 从列表移除，不删磁盘文件**（用户要求「删除这些管理码表」= 移出清单）。
    真要删文件请用「定位文件」自己去资源管理器删 —— 这里绝不替用户删包。
 3. **导入/绑定的唯一实现**在 `cue_ui.load_and_bind()`：本页与图层头下拉都调它，
@@ -32,8 +32,8 @@ from __future__ import annotations
 import os
 import time
 
-from PySide6.QtCore import QEasingCurve, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QPixmap
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog, QHBoxLayout,
                                QHeaderView, QLabel, QMenu, QMessageBox,
@@ -127,7 +127,7 @@ def sheet_frag_count(path):
     if hit is not None and hit[0] == key:
         return int(hit[1])
     try:
-        sheet, _info = cuesheet.load(p)
+        sheet, _info = cuesheet.load(p, resolve_embedded=False)
         n = 0
         for t in (getattr(sheet, "tracks", None) or []):
             for ly in (getattr(t, "layers", None) or []):
@@ -451,7 +451,7 @@ class CueDetailPanel(I18nWidget):
     """码表详情（**只读**，**内嵌在码表页右侧**）：表名 / 画布 / 曲目 / 素材清单。
 
     ⚠ 2026-10-19 用户要求：不再弹独立窗口，直接放主页右侧（左列表 / 右详情）。
-    ⚠ **不做编排编辑**（red line）：这里只"看"，改编排请用 EasyRealityCue 打开再导出。
+    ⚠ **不做编排编辑**（red line）：这里只"看"，改编排请用 Easy Reality Cue 打开再导出。
     """
 
     def __init__(self, owner, entry, parent=None):
@@ -478,7 +478,7 @@ class CueDetailPanel(I18nWidget):
 
         self.lbl_err = QLabel("")
         self.lbl_err.setWordWrap(True)
-        self.lbl_err.setStyleSheet("color:#c62828;")
+        self.lbl_err.setStyleSheet("color:#b05a5a;")
         root.addWidget(self.lbl_err)
 
         # ---- 素材缩略图（包内 `thumbs/<clip_id>.png`；老包没有 ⇒ 全占位，不报错）----
@@ -576,7 +576,7 @@ class CueDetailPanel(I18nWidget):
             self._fill_head(0, 0)
             return
         try:
-            self.sheet, _info = cuesheet.load(self.path)
+            self.sheet, _info = cuesheet.load(self.path, resolve_embedded=False)
         except Exception as e:                                   # noqa: BLE001
             self.err = Tf("读取失败：{}", "%s: %s" % (type(e).__name__, e))
             self._fill_head(0, 0)
@@ -656,6 +656,7 @@ class CueDetailPanel(I18nWidget):
                     it.setToolTip(T("这张码表的曲目没填 BPM：按「1 拍 = 1 秒」换算（两端一致，位置不会因此错位）。想按小节查看或对齐时再补 BPM。"))
                 self.tbl_tracks.setItem(r, c, it)
         _fit_columns(self.tbl_tracks)
+        self.tbl_tracks.horizontalHeader().setStretchLastSection(True)
 
     def _fill_media(self):
         media = list(getattr(self.sheet, "media", None) or []) if self.sheet else []
@@ -676,6 +677,7 @@ class CueDetailPanel(I18nWidget):
             for c, txt in enumerate(cells):
                 self.tbl_media.setItem(r, c, QTableWidgetItem(txt))
         _fit_columns(self.tbl_media)
+        self.tbl_media.horizontalHeader().setStretchLastSection(True)
 
 
 # ==========================================================================
@@ -711,8 +713,8 @@ class CueSheetPanel(QWidget):
         root.setSpacing(8)
 
         head = QHBoxLayout()
-        self.lbl_title = QLabel(T("🎞 码表"))
-        self.lbl_title.setStyleSheet("font-weight:bold;font-size:15px;color:"
+        self.lbl_title = QLabel(T("码表"))
+        self.lbl_title.setStyleSheet("font-weight:600;font-size:18px;color:"
                                      + _text_color() + ";")
         head.addWidget(self.lbl_title)
         head.addStretch(1)
@@ -720,17 +722,6 @@ class CueSheetPanel(QWidget):
         self.btn_add.setMinimumHeight(28)
         self.btn_add.setToolTip(T("导入 .ercue 码表包（可多选）"))
         self.btn_add.clicked.connect(self.on_add)
-        # 导入入口用蓝色呼吸底提示；2.2 秒一轮，不刺眼
-        self._breath = QVariantAnimation(self)
-        self._breath.setDuration(2200)
-        self._breath.setLoopCount(-1)
-        self._breath.setKeyValueAt(0.0, QColor("#1b3554"))
-        self._breath.setKeyValueAt(0.5, QColor("#2f7fd0"))
-        self._breath.setKeyValueAt(1.0, QColor("#1b3554"))
-        self._breath.setEasingCurve(QEasingCurve.Type.InOutSine)
-        self._breath.valueChanged.connect(self._on_breath)
-        self._on_breath(QColor("#1b3554"))
-        self._breath.start()
         head.addWidget(self.btn_add)
         self.btn_del = QPushButton(T("删除"), self)
         self.btn_del.setMinimumHeight(28)
@@ -758,7 +749,7 @@ class CueSheetPanel(QWidget):
         root.addLayout(head)
 
         self.lbl_desc = QLabel(T(
-            '管理已导入的 Cue 包。编辑请使用 EasyRealityCue。'))
+            '管理已导入的 Cue 包。编辑请使用 Easy Reality Cue。'))
         self.lbl_desc.setWordWrap(True)
         self.lbl_desc.setStyleSheet("color:" + _muted_color() + ";")
         root.addWidget(self.lbl_desc)
@@ -805,23 +796,12 @@ class CueSheetPanel(QWidget):
         self.lbl_empty.setStyleSheet(
             "color:#9a9a9a;font-size:13px;background:transparent;")
         self.lbl_empty.setText(T("尚无码表。导入 .ercue 包，或使用 "
-                                 "<a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>EasyRealityCue</a> 制作。"))
+                                 "<a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>Easy Reality Cue</a> 制作。"))
         self.lbl_empty.hide()
 
         self.lbl_stat = QLabel("")
         self.lbl_stat.setStyleSheet("color:" + _muted_color() + ";font-size:11px;")
         root.addWidget(self.lbl_stat)
-
-    def _on_breath(self, c):
-        try:
-            self.btn_add.setStyleSheet(
-                "QPushButton { color:#ffffff; font-weight:600;"
-                " border:1px solid #58a6ff; border-radius:6px;"
-                " padding:2px 10px; background-color:%s; }"
-                "QPushButton:hover { border-color:#a9d4ff; }"
-                % c.name())
-        except Exception:                                      # noqa: BLE001
-            pass
 
     def _show_empty(self, on):
         try:
@@ -1027,6 +1007,9 @@ class CueSheetPanel(QWidget):
                 _m = getattr(self.owner, "_merge_cue_song_meta", None)
                 if _m is not None:
                     _m()
+                    db = getattr(self.owner, "_fp_db", None)
+                    if db is not None:
+                        db.set_allowed(self.owner._allowed_song_ids())
                     # ★ 2026-10-30：engine.set_song_genres 已删除（曲风整条砍掉），
                     #   HUD 歌名映射走 `_merge_cue_song_meta` 就够了。
             except Exception:                                    # noqa: BLE001
@@ -1086,10 +1069,23 @@ class CueSheetPanel(QWidget):
         r = job.result if isinstance(job.result, dict) else {}
         if not r:
             return Tf("码表指纹：{} 读不出曲目", name)
-        if int(r.get("tracks", 0)) or int(r.get("hashes", 0)):
-            return Tf("码表指纹已入库：{}（{} 首 / {} 条，{} ms）", name,
-                      int(r.get("tracks", 0)), int(r.get("hashes", 0)),
-                      int(float(r.get("ms", 0.0))))
+        tracks = int(r.get("tracks", 0))
+        hashes = int(r.get("hashes", 0))
+        # 导入按 fp_id / MD5 去重，同曲提示按内容相似度匹配，两者可能重叠。
+        # 只报告已匹配的本机曲目，并扣除确实写入的数量，避免同一首算两次。
+        details = [t for t in r.get("same_tracks") or [] if isinstance(t, dict)]
+        reused = sum(bool(t.get("path")) for t in details) or len(r.get("same") or {})
+        if details and all("n_query" in t for t in details):
+            available = sum(bool(t["n_query"]) for t in details)
+            reused = min(reused, max(0, available - tracks))
+        if tracks or hashes:
+            ms = int(float(r.get("ms", 0.0)))
+            if reused:
+                return Tf("码表指纹：{}（复用本机 {} 首，新增 {} 首 / {} 条，{} ms）",
+                          name, reused, tracks, hashes, ms)
+            return Tf("码表指纹已入库：{}（{} 首 / {} 条，{} ms）", name, tracks, hashes, ms)
+        if reused:
+            return Tf("码表指纹：{}（复用本机 {} 首，无需重复导入）", name, reused)
         return Tf("码表指纹：{} 包里没有指纹（老包，跳过）", name)
 
     # ---------------- 动作 ----------------
@@ -1470,14 +1466,14 @@ class CueSheetPanel(QWidget):
 
     def retranslate(self):
         """语言切换：表头与标题是**表头文本**（i18n 树遍历不处理 QTableWidget）⇒ 显式重设。"""
-        self.lbl_title.setText(T("🎞 码表"))
+        self.lbl_title.setText(T("码表"))
         self.btn_add.setText(T("添加…"))
         self.btn_del.setText(T("删除"))
         self.btn_locate.setText(T("定位文件"))
         self.btn_refresh.setText(T("刷新"))
         self.btn_ops.setText(T("更多操作…"))
         self.lbl_desc.setText(T(
-            '管理已导入的 Cue 包。编辑请使用 EasyRealityCue。'))
+            '管理已导入的 Cue 包。编辑请使用 Easy Reality Cue。'))
         self.tbl.setHorizontalHeaderLabels([T(c) for c in self.COLS])
         self.refresh()
 

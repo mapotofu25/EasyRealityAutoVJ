@@ -28,10 +28,14 @@ def test_ui_main_reexports_match_source_modules():
         "_ORPHAN_THREADS", "_orphan_thread", "_drop_orphan",
         "_local_song_id", "scan_music_folder",
         "merge_scan_tags", "is_scanned", "pick_unscanned", "passes_lib_filter",
+        "LIB_CAT_ALL", "LIB_CAT_SCANNED", "LIB_CAT_EXCLUDED", "LIB_CAT_UNSCANNED",
+        "LIB_CAT_MISSING", "LIB_CATEGORY_COUNT", "LIB_CATEGORY_LABELS",
+        "lib_status_bucket", "passes_lib_category",
+        "count_lib_categories",
         "DynTagScanThread", "ErlibImportThread", "MusicScanThread", "DupCheckThread",
     )
     widget_syms = (
-        "_FILTER_TIP", "CLEAR_ANALYSIS_TIP", "PP_GEAR_STYLE", "POSTFX_CN",
+        "_FILTER_TIP", "_LIB_CATEGORY_TIP", "CLEAR_ANALYSIS_TIP", "PP_GEAR_STYLE", "POSTFX_CN",
         "postfx_status_text", "cpu_percent",
         "SettingsPanel", "OutputPanel", "HotkeyDialog", "AboutDialog",
         "ScanOverlayWidget", "_ModalDialogTopFilter", "_SmoothWindowDragFilter",
@@ -58,6 +62,12 @@ def test_mainwindow_workflow_delegates_match_controller_signatures():
         for name, member in inspect.getmembers(ctrl_cls, predicate=inspect.isfunction):
             if name == "__init__":
                 continue
+            # This new controller-private mutation bypasses the outer refresh and
+            # confirmation flow. Do not expose it as a MainWindow entry point.
+            if ctrl_cls is media_workflows.MediaWorkflowController and name == "_remove_entry":
+                assert not hasattr(MainWindow, name)
+                assert str(inspect.signature(member)) == "(self, item, *, reimport=False)"
+                continue
             mw_fn = getattr(MainWindow, name, None)
             assert callable(mw_fn), f"MainWindow missing delegate {name}"
             assert inspect.signature(mw_fn) == inspect.signature(member), (
@@ -66,7 +76,7 @@ def test_mainwindow_workflow_delegates_match_controller_signatures():
             )
 
 
-def test_mainwindow_partial_instance_lazy_controller_delegation():
+def test_mainwindow_partial_instance_lazy_controller_delegation(qapp):
     """绕过 __init__ 的半初始化 MainWindow 实例也能懒创建控制器并正确转发调用。"""
     mw = MainWindow.__new__(MainWindow)
     from PySide6.QtWidgets import QMainWindow

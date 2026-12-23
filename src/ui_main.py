@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from diagnostic_privacy import open_log
 from pathlib import Path
 """主窗口 UI（Arena 风格布局）
 
@@ -54,7 +55,8 @@ from tags_def import (DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH, DYNAMIC_FLICKER,
                       DYNAMIC_TAGS, COVERAGE_FULL, COVERAGE_PART, COVERAGE_TAGS,
                       COVERAGE_FULL_THRESHOLD)
 from audio_engine import AudioEngine
-from media_manager import MediaItem, ThumbWorker, ThumbBackfillWorker, scan_folder
+from media_manager import (MediaItem, ThumbWorker, ThumbBackfillWorker, scan_folder,
+                            load_codec_cache)
 from preview_hover import PreviewHoverCard, clear_previews
 import proxy_plan
 import proxy_convert
@@ -72,10 +74,14 @@ from ui_workers import (
     _ORPHAN_THREADS, _orphan_thread, _drop_orphan,
     _local_song_id, scan_music_folder,
     merge_scan_tags, is_scanned, pick_unscanned, passes_lib_filter,
+    LIB_CAT_ALL, LIB_CAT_EXCLUDED, LIB_CAT_SCANNED, LIB_CAT_UNSCANNED,
+    LIB_CAT_MISSING, LIB_CATEGORY_COUNT, LIB_CATEGORY_LABELS,
+    passes_lib_category, count_lib_categories,
+    lib_status_bucket,
     DynTagScanThread, ErlibImportThread, MusicScanThread, DupCheckThread,
 )
 from ui_widgets import (
-    _FILTER_TIP, CLEAR_ANALYSIS_TIP, PP_GEAR_STYLE, POSTFX_CN,
+    _FILTER_TIP, _LIB_CATEGORY_TIP, CLEAR_ANALYSIS_TIP, PP_GEAR_STYLE, POSTFX_CN,
     postfx_status_text, cpu_percent,
     SettingsPanel, OutputPanel, HotkeyDialog, AboutDialog,
     ScanOverlayWidget, _ModalDialogTopFilter, _SmoothWindowDragFilter,
@@ -163,6 +169,8 @@ class MainWindow(QMainWindow):
                 pass
         # ★ 2026-11-12：恢复引用模式代理（原文件 + 已转码/代理）
         try:
+            from proxy_policy import restore_imports
+            restore_imports(self.cfg.data, self.library)
             _proxies = self.cfg.data.get("proxy_paths") or {}
             _pmeta = self.cfg.data.get("proxy_meta") or {}
             for p, pp in _proxies.items():
@@ -175,6 +183,10 @@ class MainWindow(QMainWindow):
                     m._codec = meta.get("codec")
                     m._is_dxv = meta.get("is_dxv")
                     m._has_alpha = meta.get("has_alpha")
+        except Exception:                                      # noqa: BLE001
+            pass
+        try:
+            load_codec_cache(self.library)
         except Exception:                                      # noqa: BLE001
             pass
         # 恢复每个素材独立的大小/位置
@@ -244,7 +256,11 @@ class MainWindow(QMainWindow):
                     m.score = float(sc)
                 except (TypeError, ValueError):
                     pass
-        # 手动标签（UI 已删）不再加载 —— 只读不写，避免影响老配置
+        # 恢复旧库中仍受支持的人工修正，不引入已废弃的内容词。
+        for p, tags in (self.cfg.data.get("clip_tags_manual") or {}).items():
+            m = self.library.get(p)
+            if m is not None and m.kind == "video" and isinstance(tags, list):
+                m.manual_tags = [t for t in tags if isinstance(t, str) and t in _KEEP_TAGS]
         for p, tags in (self.cfg["clip_tags_disabled"] or {}).items():
             m = self.library.get(p)
             if m is not None and isinstance(tags, list):
@@ -407,7 +423,7 @@ class MainWindow(QMainWindow):
         self._preview_cover = False
         self._preview_cover_t = 0.0
         # ★ 2026-11-03：库内 BPM 的**短时保持**（见 `_bpm_text`）。
-        #   `lib_bpm` 真机会在 140 / 0 之间穿插跳（19:13 实测 163 行里 43% 为 0），
+        #
         #   不保持的话 HUD 会在 `167.4` / `168` / `--` 三种形态间闪。
         #   元组是 `(值, 墙钟秒, recognized_song_id)`；`(0.0, 0.0, -1)` = 还没有值。
         self._bpm_lib_hold = (0.0, 0.0, -1)
@@ -480,13 +496,6 @@ class MainWindow(QMainWindow):
         except Exception:                                        # noqa: BLE001
             pass
 
-        # 「开始自动VJ」未运行时慢速呼吸闪烁（一闪一闪；周期 2.2s，亮暗主题两套色）
-        self._breath_t0 = time.perf_counter()
-        self._breath_timer = QTimer(self)
-        self._breath_timer.setInterval(80)      # ~12fps 足够平滑且省 CPU
-        self._breath_timer.timeout.connect(self._breath_tick)
-        self._breath_timer.start()              # 初始未运行，开始按钮即闪烁
-
         # ★ 2026-11-12：素材库有「未打标视频」时，「扫描素材」按钮绿色呼吸；
         #   全部打标后自动熄灭。独立计时器：演出中也要提示，不能跟 btn_run 的停表。
         self._scan_breath_t0 = time.perf_counter()
@@ -494,7 +503,7 @@ class MainWindow(QMainWindow):
         self._scan_breath_count_t = 0.0
         self._scan_breath_active = False
         self._scan_breath_timer = QTimer(self)
-        self._scan_breath_timer.setInterval(80)
+        self._scan_breath_timer.setInterval(2000)
         self._scan_breath_timer.timeout.connect(self._scan_breath_tick)
         self._scan_breath_timer.start()
 
@@ -522,11 +531,18 @@ class MainWindow(QMainWindow):
         self.erlib_bar.setTextVisible(True)
         self.erlib_bar.setFormat("导入 %v/%m")
         self.erlib_bar.hide()
+        self.codec_bar = QProgressBar(self)
+        self.codec_bar.setMaximumWidth(280)
+        self.codec_bar.setTextVisible(True)
+        self.codec_bar.setFormat("编码扫描 %v/%m")
+        self.codec_bar.setToolTip("正在检测素材编码（GPU 解码需要）")
+        self.codec_bar.hide()
         try:
             self.statusBar().addPermanentWidget(self.erlib_bar)
             self.statusBar().addPermanentWidget(self.music_bar)
             self.statusBar().addPermanentWidget(self.proxy_bar)
             self.statusBar().addPermanentWidget(self.scan_bar)
+            self.statusBar().addPermanentWidget(self.codec_bar)
         except Exception:                                      # noqa: BLE001
             pass
 
@@ -535,8 +551,11 @@ class MainWindow(QMainWindow):
         # 启动时后台补扫一次（只跑帧差，不跑 CLIP）。悬浮提示卡让重扫进度可见，不再误以为卡死。
         # Legacy version markers alone do not mean videos need analyzing again.
         # Do not create a scan worker/overlay when every asset already has results.
-        _startup_scan = (pick_unscanned(self.library)
-                         if int(self.cfg["dyn_tag_ver"] or 0) < 6 else [])
+        try:
+            legacy_tag_version = int(self.cfg["dyn_tag_ver"] or 0)
+        except (TypeError, ValueError, OverflowError):
+            legacy_tag_version = 0
+        _startup_scan = (pick_unscanned(self.library) if legacy_tag_version < 6 else [])
         if _startup_scan:
             self._dyn_scan = DynTagScanThread(self, paths=_startup_scan)
             self._dyn_scan.finished.connect(self._on_dyn_scan_done)
@@ -620,7 +639,18 @@ class MainWindow(QMainWindow):
         if bar is not None:
             bar.setStyleSheet(
                 f"QFrame#stageTopBar{{background:{v('surface_bar')};"
-                f"border:1px solid {v('border')};border-radius:7px;}}")
+                f"border:none;border-bottom:1px solid {v('border')};border-radius:0;}}")
+        btn = getattr(self, "btn_run", None)
+        if btn is not None:
+            btn.setStyleSheet(
+                f"background:{v('live')};color:#fff;"
+                f"border:1px solid {v('live_border')};border-radius:6px;"
+                f"font-weight:600;padding:4px 16px;")
+        for sep in (getattr(self, "_gpu_sep", None),
+                    getattr(self, "_audio_sep", None),
+                    getattr(self, "_more_sep", None)):
+            if sep is not None:
+                sep.setStyleSheet(f"background:{v('border')};border:none;")
         theme.apply_titlebar(self)
 
     def _style_statusbar(self):
@@ -628,13 +658,13 @@ class MainWindow(QMainWindow):
         v = theme.V
         pill = (
             f"background:{v('pill_bg')};color:{v('text')};"
-            f"border:1px solid {v('border')};border-radius:4px;"
-            f"padding:2px 8px;font-size:11px;"
+            f"border:none;border-radius:5px;"
+            f"padding:3px 9px;font-size:11px;"
         )
         muted_pill = (
             f"background:{v('pill_bg')};color:{v('muted')};"
-            f"border:1px solid {v('border')};border-radius:4px;"
-            f"padding:2px 8px;font-size:11px;"
+            f"border:none;border-radius:5px;"
+            f"padding:3px 9px;font-size:11px;"
         )
         for lbl, st in ((getattr(self, "lbl_status", None), pill),
                         (getattr(self, "lbl_section", None), pill),
@@ -700,6 +730,16 @@ class MainWindow(QMainWindow):
         # 单屏演出台先按主屏归属收紧过滤（多屏时不动，各块由 _panel_for_screen 管）
         self._apply_single_stage_layer_filter()
         return self._layers_call("rebuild")
+
+    def _tick_playing_highlight(self):
+        # Output window paints on the GUI thread; updating covered layer grids
+        # synchronously stalls those paints right after a clip switch.
+        try:
+            if self._covered_by_output():
+                return
+        except Exception:                                     # noqa: BLE001
+            pass
+        self._layers_call("refresh_playing")
 
     def _layers_call(self, name, *args, **kwargs):
         """对**所有**图层栈调用同一个方法（一处改动 → 所有块同步）。
@@ -808,42 +848,44 @@ class MainWindow(QMainWindow):
         self._top_bar_frame = QFrame()
         self._top_bar_frame.setObjectName("stageTopBar")
         tb = QHBoxLayout(self._top_bar_frame)
-        tb.setContentsMargins(8, 6, 8, 6)
-        tb.setSpacing(6)
-        self.btn_run = QPushButton("▶ " + tr("start"))
+        tb.setContentsMargins(10, 8, 10, 8)
+        tb.setSpacing(8)
+        from start_button import StartButton
+        self.btn_run = StartButton(tr("start"))
+        self.btn_run.set_running(self.engine.running)
         self.btn_run.setProperty("_i18nDynamic", True)   # 文本随运行状态变化
         self.btn_run.setMinimumHeight(32)
+        self.btn_run.setStyleSheet(
+            f"background:{theme.V('live')};color:#fff;"
+            f"border:1px solid {theme.V('live_border')};border-radius:6px;"
+            f"font-weight:600;padding:4px 16px;")
         self.btn_run.clicked.connect(self.toggle_run)
         tb.addWidget(self.btn_run)
 
         self._build_playback_controls(tb)
-        self.btn_next = QPushButton(tr("next_scene") + " ▶▶")
+        self.btn_next = QPushButton(tr("next_scene"))
         self.btn_next.setMinimumHeight(32)
         self.btn_next.clicked.connect(self.engine.next_scene)
         tb.addWidget(self.btn_next)
 
-        # GPU 解码（实验）开关放在工具条上：演出中随时能关（关掉立刻回软解路径，
-        # 下一次切换的素材就换回来，不打断当前画面）。与设置面板那个勾选框双向同步。
-        gpu_sep = QFrame()
-        gpu_sep.setFrameShape(QFrame.VLine)
-        tb.addWidget(gpu_sep)
-        self.btn_gpu = QPushButton("GPU 加速")
+        # Retain the existing synchronized state for settings and live locks.
+        self.btn_gpu = QPushButton("GPU 加速", self)
+        self.btn_gpu.hide()
         self.btn_gpu.setCheckable(True)
         self.btn_gpu.setMinimumHeight(32)
-        self.btn_gpu.setToolTip('GPU 解码 DXV，不支持时自动回退 CPU。仅作用于普通图层，下次切换素材时生效。')
+        self.btn_gpu.setToolTip('用显卡解码 DXV 并加速部分后期效果。不支持时自动使用 CPU。DXV 解码在下次切换素材时生效。')
         self.btn_gpu.toggled.connect(self.set_gpu_decode)
-        tb.addWidget(self.btn_gpu)
         self._style_gpu_button()
         theme.register(self, self._style_gpu_button)
 
         # ★ 2026-11-08（用户要求）：多屏输出总开关。关闭时演出台保持原样；
         #   打开后整个演出台切到多屏输出布局（预览工作区 + 图层 + 素材库）。
-        self.btn_multi_out = QPushButton("多屏输出")
+        self.btn_multi_out = QPushButton("多屏输出", self)
+        self.btn_multi_out.hide()
         self.btn_multi_out.setCheckable(True)
         self.btn_multi_out.setMinimumHeight(32)
         self.btn_multi_out.setToolTip("打开多屏输出：上方棋盘格预览，下方保留演出台图层和素材库")
         self.btn_multi_out.toggled.connect(self.toggle_multi_output)
-        tb.addWidget(self.btn_multi_out)
         # ★ 2026-11-09（用户第 7 条）：开启态要和左边「GPU 解码」一个样（蓝底蓝描边），
         #   别再靠文字后面的 "✓" 表示状态。
         self._style_multi_out_button()
@@ -851,30 +893,30 @@ class MainWindow(QMainWindow):
 
         # 音源（按钮 + 迷你电平）
         self._audio_sep = QFrame()
-        self._audio_sep.setFrameShape(QFrame.VLine)
+        self._audio_sep.setFixedWidth(1)
+        self._audio_sep.setAttribute(Qt.WA_StyledBackground, True)
+        self._audio_sep.setStyleSheet(f"background:{theme.V('border')};border:none;")
         tb.addWidget(self._audio_sep)
-        self.btn_audio = QPushButton("🎛 音源")
+        self.btn_audio = QPushButton("音频与 DJ")
         self.btn_audio.setMinimumHeight(32)
         self.btn_audio.clicked.connect(self.open_audio_dialog)
         tb.addWidget(self.btn_audio)
+        self.octave_controls = OctaveControls(self)
+        self.octave_controls.hide()
         self.mini_level = MiniLevel()
         tb.addWidget(self.mini_level)
 
-        # ★ 倍频修正（朋友 c58e6fe 的功能）：本分支已移除敲拍/MIDI/手动混合的整套
-        #   tempo 面板，只保留这一项 —— 开关 + 「设置 BPM 范围…」+ 状态标签。
-        self.octave_controls = OctaveControls(self)
-        tb.addWidget(self.octave_controls)
 
         tb.addStretch(1)
         # ---- 右端：工具入口 ----
         # ★ 2026-09-27 收纳（用户选）：主题 / 语言 / 快捷键 / 关于 →「⋯ 更多」。
         # ★ 2026-09-28 再收纳（用户要求）：「🎵 音乐曲库 / 曲风映射」也挪去第 2 个界面
-        #   「🎵 曲库 · 曲风」—— 它们属于"演出前准备"，不该占着现场工具条。
+        #   「曲库 · 曲风」—— 它们属于"演出前准备"，不该占着现场工具条。
         #   现在工具条 = [开始|黑场|冻结|暂停自动|下一素材] │ [音源 电平] │ [GPU 解码] │ [⋯ 更多]
 
         # 主题按钮保留为**隐藏控件**：`_sync_theme_btn()` 仍要靠它同步文案，
         # ⋯ 菜单里的「主题」动作转发到它 ⇒ 行为与原来逐字一致（不是重写一遍逻辑）。
-        self.btn_theme = QPushButton(T("☀ 亮色") if theme.current() == "dark" else T("🌙 暗色"), self)
+        self.btn_theme = QPushButton(T("亮色") if theme.current() == "dark" else T("暗色"), self)
         self.btn_theme.setProperty("_i18nDynamic", True)   # 随主题/语言变化，动态重建
         self.btn_theme.setToolTip("切换亮色/暗色主题")
         self.btn_theme.clicked.connect(self.toggle_theme)
@@ -885,39 +927,51 @@ class MainWindow(QMainWindow):
         #   这里是**主题 / 语言 / 快捷键 / 关于**这类设置项，放一起会被误当成同一组。
         #   所以中间加一条竖分隔线，让它单独成组、落在最右。
         more_sep = QFrame()
-        more_sep.setFrameShape(QFrame.VLine)
+        more_sep.setFixedWidth(1)
+        more_sep.setAttribute(Qt.WA_StyledBackground, True)
+        more_sep.setStyleSheet(f"background:{theme.V('border')};border:none;")
+        self._more_sep = more_sep
         tb.addWidget(more_sep)
         self.btn_more = QPushButton("⋯ 更多")
         self.btn_more.setMinimumHeight(32)
-        self.btn_more.setToolTip('主题、语言、快捷键、日志与关于')
+        self.btn_more.setToolTip('日志、数据管理与关于')
         self._more_menu = QMenu(self)
-        self.act_theme = self._more_menu.addAction("")
+        self.btn_settings = QPushButton("设置")
+        self.btn_settings.setMinimumHeight(32)
+        self._settings_menu = QMenu(self.btn_settings)
+        self.btn_settings.setMenu(self._settings_menu)
+        tb.addWidget(self.btn_settings)
+        self.act_theme = self._settings_menu.addAction("")
         self.act_theme.triggered.connect(lambda: self.btn_theme.click())
-        self._lang_menu = self._more_menu.addMenu(tr("language"))
+        self._lang_menu = self._settings_menu.addMenu(tr("language"))
         self.act_lang_zh = self._lang_menu.addAction("中文")
         self.act_lang_zh.setCheckable(True)
         self.act_lang_zh.triggered.connect(lambda: self.switch_lang(0))
         self.act_lang_en = self._lang_menu.addAction("English")
         self.act_lang_en.setCheckable(True)
         self.act_lang_en.triggered.connect(lambda: self.switch_lang(1))
-        self._more_menu.addSeparator()
-        self.act_hotkey = self._more_menu.addAction(tr("hotkeys"))
+        self._settings_menu.addSeparator()
+        self.act_hotkey = self._settings_menu.addAction(tr("hotkeys"))
         self.act_hotkey.triggered.connect(self.open_hotkeys)
         # ★ 2026-10-18 用户要求：加「导出全部日志…」—— 现场出问题时不折腾用户找目录，
-        #   一键把日志 + config 打成一个 zip，直接发给作者。
+        #   导出脱敏摘要，不包含用户配置。
         self.act_export_logs = self._more_menu.addAction(T("导出全部日志…"))
         self.act_data = self._more_menu.addAction("打开数据文件夹")
         self.act_data.triggered.connect(self._open_data_dir)
         self.act_data_management = self._more_menu.addAction(T("数据管理…"))
         from data_management import open_data_management
         self.act_data_management.triggered.connect(lambda: open_data_management(self))
-        self.act_export_logs.setToolTip(T("把日志与配置文件打包成 zip，方便反馈问题"))
+        self.act_export_logs.setToolTip(T("打包脱敏日志摘要，不含配置文件"))
         self.act_export_logs.triggered.connect(self.export_logs)
         self.act_about = self._more_menu.addAction(tr("about"))
         self.act_about.setToolTip(T("版本信息、第三方组件、反馈渠道"))
         self.act_about.triggered.connect(self.open_about)
         # ★ 码表入口**只从第 4 个页签进**（用户明确：2026-10「更多里面的删了」）。
         #   原来这里有一个「码表（演出端）…」弹窗项，已删除 —— 不要再加回来。
+        from dj_monitor import Controls
+        from release_center import install as install_release_center
+        self._dj_controls = Controls(self, tb)
+        install_release_center(self, self._more_menu)
         self.btn_more.setMenu(self._more_menu)
         tb.addWidget(self.btn_more)
         self._stage_toolbar = tb            # #11：单屏时三开关要挂在它末尾
@@ -980,9 +1034,15 @@ class MainWindow(QMainWindow):
         # 多屏模式的作用域提示（复制屏幕时显示"请选择原屏幕 xxx"）
         self.lbl_multi_scope = QLabel("")
         self.lbl_multi_scope.setWordWrap(True)
-        self.lbl_multi_scope.setStyleSheet(f"color:{theme.V('warn')};font-size:11px;padding:2px 4px;")
+        self.lbl_multi_scope.setStyleSheet("font-weight:600;padding:3px 6px;")
         self.lbl_multi_scope.hide()
-        rv.addWidget(self.lbl_multi_scope)
+        scope_row = QHBoxLayout()
+        scope_row.addWidget(self.lbl_multi_scope, 1)
+        self.btn_follow_global = QPushButton("恢复跟随全局")
+        self.btn_follow_global.hide()
+        self.btn_follow_global.clicked.connect(self._confirm_follow_global)
+        scope_row.addWidget(self.btn_follow_global)
+        rv.addLayout(scope_row)
         right_scroll = QScrollArea()
         right_scroll.setFrameShape(QFrame.NoFrame)
         right_scroll.setWidgetResizable(True)
@@ -1049,7 +1109,7 @@ class MainWindow(QMainWindow):
         #   以前它挂在 _update_preview 里（每 6 帧一次），而那条路只在**预览帧到达**时跑 ——
         #   换页 / 关预览 / 引擎不产帧时高亮就整个不动了（用户反馈过）。
         self._hl_timer = QTimer(self)
-        self._hl_timer.timeout.connect(lambda: self._layers_call("refresh_playing"))
+        self._hl_timer.timeout.connect(self._tick_playing_highlight)
         self._hl_timer.start(1000)
         self.engine.frame_ready.connect(self._on_engine_frame)
         try:
@@ -1071,12 +1131,12 @@ class MainWindow(QMainWindow):
         v = theme.V
         for b in getattr(self, "_page_btns", []):
             b.setStyleSheet(
-                f"QPushButton{{padding:4px 14px;border:1px solid transparent;"
-                f"background:transparent;color:{v('muted')};border-radius:6px;}}"
-                f"QPushButton:hover{{background:{v('btn_hov')};color:{v('text')};"
-                f"border-color:{v('border')};}}"
-                f"QPushButton:checked{{background:{v('accent_soft')};color:{v('accent_text')};"
-                f"border:1px solid {v('accent_border')};font-weight:bold;}}")
+                f"QPushButton{{padding:7px 14px;border:none;border-bottom:2px solid transparent;"
+                f"background:transparent;color:{v('muted')};border-radius:0;}}"
+                f"QPushButton:hover{{background:transparent;color:{v('text')};"
+                f"border-bottom-color:{v('border')};}}"
+                f"QPushButton:checked{{background:transparent;color:{v('text')};"
+                f"border-bottom:2px solid {v('accent_border')};font-weight:600;}}")
 
     def _build_pages(self, show_split):
         """★ 主区拆成**两界面**（`QStackedWidget`），共用同一个引擎。
@@ -1089,14 +1149,15 @@ class MainWindow(QMainWindow):
 
         # ---- 页签条（常显）----
         bar = QHBoxLayout()
-        bar.setSpacing(4)
+        bar.setContentsMargins(10, 0, 10, 0)
+        bar.setSpacing(2)
         self._page_group = QButtonGroup(self)
         self._page_btns = []
         for i, (txt, tip) in enumerate((
-                ("🎬 演出台", "现场：预览 / 图层 / 效果 / 输出"),
-                ("🗂 素材库", "全屏管理素材：搜索 / 筛选 / 导入 / 扫描素材（演出台那份原样不动）"),
-                ("🎵 音乐曲库", "演出前准备：导入音乐 + 扫描分析（指纹 / 节拍网格 / 能量段落）"),
-                ("🎞 码表", "演出前准备：管理 .ercue 码表（查看 / 添加 / 删除 / 定位）"))):
+                ("演出台", "现场：预览 / 图层 / 效果 / 输出"),
+                ("素材库", "全屏管理素材：搜索 / 筛选 / 导入 / 扫描素材（演出台那份原样不动）"),
+                ("音乐曲库", "演出前准备：导入音乐 + 扫描分析（指纹 / 节拍网格 / 能量段落）"),
+                ("码表", "演出前准备：管理 .ercue 码表（查看 / 添加 / 删除 / 定位）"))):
             b = QPushButton(T(txt))
             b.setCheckable(True)
             b.setMinimumHeight(28)
@@ -1148,15 +1209,15 @@ class MainWindow(QMainWindow):
         l2.setSpacing(8)
         # ★ 标题行（2026-10-30 用户「大砍刀」：右上角的「曲风映射…」按钮已删除）
         head = QHBoxLayout()
-        t2 = QLabel(T("🎵 音乐曲库"))
-        t2.setStyleSheet("font-weight:bold;font-size:15px;color:" + theme.V("text") + ";")
+        t2 = QLabel(T("音乐曲库"))
+        t2.setStyleSheet("font-weight:600;font-size:18px;color:" + theme.V("text") + ";")
         head.addWidget(t2)
         head.addStretch(1)
         l2.addLayout(head)
         self.lbl_p2_desc = QLabel(T(
             '导入音乐并扫描 BPM、节拍网格和能量段落。'))
         self.lbl_p2_desc.setWordWrap(True)
-        self.lbl_p2_desc.setStyleSheet("color:" + theme.V("muted") + ";")
+        self.lbl_p2_desc.setStyleSheet("color:" + theme.V("muted") + ";font-size:12px;")
         l2.addWidget(self.lbl_p2_desc)
         # ★ 用户要求：曲库管理**从弹窗改成整页**，左边加排序/筛选（见 MusicLibraryPanel）。
         #   ⚠ 面板的成员名与旧弹窗刻意对齐（refresh/progress/lbl/btn_scan/list）⇒
@@ -1388,13 +1449,13 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(6)
-        t = QLabel(T("🗂 素材库"))
-        t.setStyleSheet("font-weight:bold;font-size:15px;color:" + theme.V("text") + ";")
+        t = QLabel(T("素材库"))
+        t.setStyleSheet("font-weight:600;font-size:18px;color:" + theme.V("text") + ";")
         lay.addWidget(t)
         self.lbl_lib2_desc = QLabel(T(
             '双击素材发送到当前图层。拖放请在演出台操作。'))
         self.lbl_lib2_desc.setWordWrap(True)
-        self.lbl_lib2_desc.setStyleSheet("color:" + theme.V("muted") + ";")
+        self.lbl_lib2_desc.setStyleSheet("color:" + theme.V("muted") + ";font-size:12px;")
         lay.addWidget(self.lbl_lib2_desc)
 
         # ---- 筛选条（与演出台同一套状态）----
@@ -1408,13 +1469,18 @@ class MainWindow(QMainWindow):
             b.clicked.connect(lambda _c=False, ii=i: self.set_kind_filter(ii))
             self.kind_group2.addButton(b, i)
             fbar.addWidget(b)
+        # 「分类」放在动态/角色之前：全部 / 常用 / 已排除 / 未扫描 / 文件丢失
+        # （每项带当前数量；两页共用 cat_filter 与最近一次计数）
+        fbar.addWidget(QLabel("分类"))
+        self.cat_combo2 = self._make_lib_category_combo()
+        fbar.addWidget(self.cat_combo2, 0)
         # ★ 2026-10-30 用户「大砍刀」：标签筛选按钮删除后，**动态筛选必须留着**
         #   （用户第 1 时间就问「素材的动态选择过滤怎么没了」—— 动态扫描留着就是为了筛）。
         #   这里给一个专用下拉：全部 / 低动态 / 中动态 / 高动态 / 频闪。
         fbar.addWidget(QLabel("动态"))
         self.dyn_combo2 = ArrowComboBox()
         self.dyn_combo2.addItems(["全部", DYNAMIC_LOW, DYNAMIC_MID,
-                                 DYNAMIC_HIGH, DYNAMIC_FLICKER, "已排除", "未扫描"])
+                                 DYNAMIC_HIGH, DYNAMIC_FLICKER])
         self.dyn_combo2.setToolTip(_FILTER_TIP)
         self.dyn_combo2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.dyn_combo2.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -1450,7 +1516,11 @@ class MainWindow(QMainWindow):
         b3.setToolTip('后台扫描素材标签，支持继续扫描。')
         b3.clicked.connect(lambda: self.scan_tags())
         self.btn_scan_compact = b3          # ★ 未打标素材存在时绿色呼吸
-        for b in (b1, b2, b3):
+        from scan_review import open_review
+        review = QPushButton(T("异常素材"))
+        review.setObjectName("scanIssuesButton")
+        review.clicked.connect(lambda: open_review(self))
+        for b in (b1, b2, b3, review):
             sbar.addWidget(b)
         lay.addLayout(sbar)
 
@@ -1522,6 +1592,44 @@ class MainWindow(QMainWindow):
                     break
         self.refresh_grid()
 
+    def _make_lib_category_combo(self):
+        """创建「分类」下拉（两页同序：全部/常用/已排除/未扫描/文件丢失 + 数量）。"""
+        cb = ArrowComboBox()
+        cb.setToolTip(_LIB_CATEGORY_TIP)
+        cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        cb.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        counts = getattr(self, "_lib_cat_counts", (0,) * LIB_CATEGORY_COUNT)
+        for i, label in enumerate(LIB_CATEGORY_LABELS):
+            n = int(counts[i]) if i < len(counts) else 0
+            cb.addItem(f"{T(label)} ({n})")
+            cb.setItemData(i, label, i18n._ITEM_ROLE)
+        cb.currentIndexChanged.connect(self.set_cat_filter)
+        return cb
+
+    def _apply_lib_category_labels(self):
+        """按当前语言与最近一次计数刷新两页「分类」下拉文案（不重新扫描磁盘）。"""
+        counts = getattr(self, "_lib_cat_counts", (0,) * LIB_CATEGORY_COUNT)
+        cf = int(getattr(self, "cat_filter", 0) or 0)
+        for cb in (getattr(self, "cat_combo", None), getattr(self, "cat_combo2", None)):
+            if cb is None:
+                continue
+            cb.blockSignals(True)
+            try:
+                for i, label in enumerate(LIB_CATEGORY_LABELS):
+                    if i >= cb.count():
+                        continue
+                    n = int(counts[i]) if i < len(counts) else 0
+                    cb.setItemText(i, f"{T(label)} ({n})")
+                    cb.setItemData(i, label, i18n._ITEM_ROLE)
+                cb.setCurrentIndex(max(0, min(cb.count() - 1, cf)))
+            finally:
+                cb.blockSignals(False)
+
+    def _apply_lib_category_counts(self, counts):
+        """由媒体工作流在刷新网格时调用：保存计数并统一更新两页的下拉文案。"""
+        self._lib_cat_counts = tuple(int(n) for n in counts)
+        self._apply_lib_category_labels()
+
     def _sync_lib_controls(self):
         """把共享的筛选状态镜像到**两页**的控件上（避免两页显示不一致）。"""
         try:
@@ -1541,13 +1649,22 @@ class MainWindow(QMainWindow):
                 cb.setCurrentIndex(max(0, min(cb.count() - 1, rf)))
                 cb.blockSignals(False)
             # 动态筛选：两页共用同一个 `dyn_filter`（0~4 对应 全部/低/中/高/频闪）
+            # 兼容旧代码直接写 5/6（旧动态下拉的 已排除/未扫描）：转成新分类状态。
             df = int(getattr(self, "dyn_filter", 0) or 0)
+            if df in (5, 6):
+                self.cat_filter = (LIB_CAT_EXCLUDED if df == 5
+                                   else LIB_CAT_UNSCANNED)
+                self.dyn_filter = 0
+                df = 0
+            df = max(0, min(4, df))
             for cb in (getattr(self, "dyn_combo", None), getattr(self, "dyn_combo2", None)):
                 if cb is None:
                     continue
                 cb.blockSignals(True)
                 cb.setCurrentIndex(max(0, min(cb.count() - 1, df)))
                 cb.blockSignals(False)
+            # 分类筛选：两页共用 cat_filter；文案/数量由最近一次计数刷新
+            self._apply_lib_category_labels()
             kw = getattr(self, "lib_kw", "")
             for ed in (getattr(self, "search_box", None), getattr(self, "search_box2", None)):
                 if ed is None or ed.text() == kw:
@@ -1583,6 +1700,9 @@ class MainWindow(QMainWindow):
         except Exception:                                         # noqa: BLE001
             i = 0
         self.pages.setCurrentIndex(i)
+        if i == 2 and getattr(self, "_build_badges_dirty", False):
+            self.music_panel.refresh()
+            self._build_badges_dirty = False
         # ⚠ 全屏素材库那份是"不可见就不填充、先标脏"的（见 refresh_grid）⇒ 切过来时补上
         if i == 1 and getattr(self, "_lib_full_dirty", False):
             try:
@@ -2022,7 +2142,7 @@ class MainWindow(QMainWindow):
             os.makedirs(d, exist_ok=True)
             os.startfile(d)
         except Exception:
-            QMessageBox.information(self, "AutoVJ", d)
+            QMessageBox.information(self, "Easy Reality AutoVJ", d)
 
     def _clear_previews(self):
         self._hide_preview()
@@ -2048,20 +2168,27 @@ class MainWindow(QMainWindow):
         lay.setSpacing(5)
         self.kind_filter = 0   # 0 全部 / 1 图片 / 2 视频
         self.role_filter = 0   # 0 全部 / 1 前景 / 2 背景
+        # 分类筛选：0 全部 / 1 已扫描 / 2 排除扫描 / 3 未扫描 / 4 文件丢失
+        self.cat_filter = 0
         # 动态筛选：0 全部 / 1 低动态 / 2 中动态 / 3 高动态 / 4 频闪
         # （2026-10-30「大砍刀」后只剩动态/频闪/铺满度三组标签，动态筛选是最常用的一维）
         self.dyn_filter = 0
         self.lib_kw = ""       # 搜索词（两页共用，见 _build_library_page）
+        self._lib_cat_counts = (0,) * LIB_CATEGORY_COUNT
         bar = QHBoxLayout()
         t = QLabel("素材库")
         t.setStyleSheet("color:" + theme.V("muted") + ";font-weight:bold;")
         bar.addWidget(t)
         # ★ 2026-10-30：标签筛选按钮删除（同上），但**动态筛选保留**
         self.tag_selected = set()      # 保留字段：老配置/其它调用点仍会读它
+        # 「分类」放在动态/角色之前：全部 / 常用 / 已排除 / 未扫描 / 文件丢失
+        bar.addWidget(QLabel("分类"))
+        self.cat_combo = self._make_lib_category_combo()
+        bar.addWidget(self.cat_combo, 0)
         bar.addWidget(QLabel("动态"))
         self.dyn_combo = ArrowComboBox()
         self.dyn_combo.addItems(["全部", DYNAMIC_LOW, DYNAMIC_MID,
-                                DYNAMIC_HIGH, DYNAMIC_FLICKER, "已排除", "未扫描"])
+                                DYNAMIC_HIGH, DYNAMIC_FLICKER])
         self.dyn_combo.setToolTip(_FILTER_TIP)
         self.dyn_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.dyn_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -2147,13 +2274,27 @@ class MainWindow(QMainWindow):
             "intensity_up": lambda: self._nudge_intensity(1),
             "intensity_down": lambda: self._nudge_intensity(-1),
             "manual_transition": self.engine.manual_transition,
-            "lock_clip": self.toggle_lock,
             "output_fullscreen": self.out_win.toggle_fullscreen,
             "toggle_ui": self.toggle_ui,
             "color_bypass": self.toggle_color_bypass,
             "panic_reset": self.panic_reset,
+            "mark_build": self._edit_live_build,
+            "unmark_build": lambda: self._edit_live_build(True),
         }
         self.hotkeys = HotkeyManager(self, actions, self.cfg)
+
+    def _edit_live_build(self, remove=False):
+        from live_build import edit_current
+        try:
+            message = edit_current(self, remove)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("Live Build Up edit failed")
+            message = T("演出标记修改失败，请检查曲库")
+        self.statusBar().showMessage(message, 4500)
+        if self.music_panel.isVisible() and getattr(self, "_build_badges_dirty", False):
+            self.music_panel.refresh()
+            self._build_badges_dirty = False
 
     def sync_beat(self):
         ok = self.audio.sync_beat()
@@ -2176,7 +2317,7 @@ class MainWindow(QMainWindow):
             except Exception:                                    # noqa: BLE001
                 return
             have = {int(s) for (s, _n) in rows}
-            orphans = sorted(have - allow)
+            orphans = sorted(have - allow - set(getattr(getattr(self, "engine", None), "_cue_aliases", {})))
             if not orphans or len(orphans) > 8:
                 return
             try:
@@ -2343,9 +2484,15 @@ class MainWindow(QMainWindow):
                 _cn.close()
         except Exception:                                        # noqa: BLE001
             pass
+        for cue_id, imported_id in getattr(getattr(self, "engine", None), "_cue_aliases", {}).items():
+            if imported_id in ids:
+                ids.discard(cue_id)
         return ids
 
     def start_audio(self, silent=False):
+        source = getattr(getattr(self, "_dj_controls", None), "source", None)
+        if source is not None and source.settings.get("dj_only"):
+            return
         a = self.cfg["audio"]
         t = a.get("source_type", "system")
         dev = a.get("device_name", "") or ""
@@ -2385,10 +2532,26 @@ class MainWindow(QMainWindow):
             self.audio.set_input_gain(bool(gain_enabled), float(gain_db))
         except Exception:                                      # noqa: BLE001
             pass
-        self.audio.start(source_type, device, mono=mono, sr=int(sr), ch0=ch0, ch1=ch1)
+        source = getattr(getattr(self, "_dj_controls", None), "source", None)
+        if source is None or not source.settings.get("dj_only"):
+            self.audio.start(source_type, device, mono=mono, sr=int(sr), ch0=ch0, ch1=ch1)
+
+    def _make_audio_dialog(self):
+        dialog = AudioSourceDialog(self)
+        controls = self.octave_controls
+        dialog.add_octave_controls(controls)
+        controls.setToolTip(T("倍频修正立即生效"))
+        controls.show()
+        def detach(*_):
+            controls.hide()
+            controls.setParent(self)
+        dialog.finished.connect(detach)
+        return dialog
 
     def open_audio_dialog(self):
-        AudioSourceDialog(self).exec()
+        dialog = self._make_audio_dialog()
+        dialog.exec()
+        dialog.deleteLater()
 
     # ================= 运行控制 =================
     def _scan_breath_tick(self):
@@ -2432,48 +2595,52 @@ class MainWindow(QMainWindow):
                     b.setToolTip("还有 %d 个视频未打标 —— 点击扫描（后台、可续扫）" % n)
                 except Exception:                              # noqa: BLE001
                     pass
-        import math
-        ph = (time.perf_counter() - self._scan_breath_t0) % 2.2 / 2.2
-        wv = 0.5 - 0.5 * math.cos(ph * 2.0 * math.pi)
-        if theme.current() == "light":
-            c0, c1 = (46, 96, 62), (110, 200, 125)
-        else:
-            c0, c1 = (20, 62, 32), (56, 176, 92)
-        r, g, b = (int(a + (bb - a) * wv) for a, bb in zip(c0, c1))
-        ss = "background:rgb(%d,%d,%d);color:#fff;border-radius:3px;" % (r, g, b)
-        for btn in btns:
-            try:
-                btn.setStyleSheet(ss)
-            except Exception:                                  # noqa: BLE001
-                pass
-        self._scan_breath_active = True
+            ss = ("background:" + theme.V("accent_soft") +
+                  ";color:" + theme.V("live_border") +
+                  ";border:1px solid " + theme.V("accent_border") +
+                  ";border-radius:4px;font-weight:600;")
+            for btn in btns:
+                try:
+                    btn.setStyleSheet(ss)
+                except Exception:                              # noqa: BLE001
+                    pass
+            self._scan_breath_active = True
 
-    def _breath_tick(self):
-        """未运行时「开始自动VJ」按钮的慢速呼吸闪烁：绿色在暗↔亮之间平滑往复（周期 2.2s）。
-        亮暗主题各有一套起止色，切换主题时下一个 tick 自动跟随。运行中自动停表恢复普通绿。"""
-        if self.engine.running:
-            self._breath_timer.stop()
-            self.btn_run.setStyleSheet(
-                f"background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {theme.V('live_top')},stop:1 {theme.V('live_bot')});"
-                f"color:#fff;border:1px solid {theme.V('live_border')};border-radius:6px;font-weight:bold;")
-            return
-        import math
-        ph = (time.perf_counter() - self._breath_t0) % 2.2 / 2.2
-        wv = 0.5 - 0.5 * math.cos(ph * 2.0 * math.pi)     # 0..1 平滑呼吸波
-        if theme.current() == "light":
-            c0, c1 = (46, 96, 62), (82, 178, 102)         # 亮色主题：深绿 ↔ 亮绿
-        else:
-            c0, c1 = (24, 72, 42), (48, 152, 86)          # 暗色主题：更沉稳的舞台绿渐变
-        r, g, b = (int(a + (bb - a) * wv) for a, bb in zip(c0, c1))
-        r_top, g_top, b_top = min(255, r + 14), min(255, g + 18), min(255, b + 12)
-        self.btn_run.setStyleSheet(
-            f"background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 rgb({r_top},{g_top},{b_top}),stop:1 rgb({r},{g},{b}));"
-            f"color:#fff;border:1px solid {theme.V('live_border')};border-radius:6px;font-weight:bold;")
+    def _confirm_show_exit(self):
+        if not self.engine.running:
+            return True
+        if getattr(self, "_exit_prompt", None) is not None:
+            self._exit_prompt.raise_()
+            return False
+        prompt = QMessageBox(self)
+        self._exit_prompt = prompt
+        try:
+            prompt.setWindowTitle("Easy Reality AutoVJ")
+            prompt.setIcon(QMessageBox.Question)
+            prompt.setText(T("软件正在运行，是否确认退出？"))
+            confirm = prompt.addButton(T("确认退出"), QMessageBox.AcceptRole)
+            cancel = prompt.addButton(T("取消"), QMessageBox.RejectRole)
+            prompt.setDefaultButton(cancel)
+            prompt.setEscapeButton(cancel)
+            prompt.exec()
+            return prompt.clickedButton() is confirm
+        finally:
+            self._exit_prompt = None
+            prompt.deleteLater()
 
     def toggle_run(self):
-        if not self.audio.state.running:
-            self.start_audio()
-        running = self.engine.toggle_run()
+        if not self._confirm_show_exit():
+            return
+        # Stop immediately, before audio startup can enter a modal event loop.
+        self.btn_run.set_running(True)
+        try:
+            if not self.engine.running and not self.audio.state.running:
+                self.start_audio()
+            running = self.engine.toggle_run()
+        finally:
+            self.btn_run.set_running(self.engine.running)
+        if running is None:  # engine lock timeout: keep the existing show controls
+            return
         # ★★ 2026-10-07：NDI 音频跟「开始自动 VJ」绑定（用户要求）。
         #   未开始时一个样本都不推（连静音都不推）。这里同步给采集侧 +
         #   转发线程侧（两处都读同一个 `audio.state.ndi_running`）。
@@ -2483,19 +2650,7 @@ class MainWindow(QMainWindow):
             self.audio.state.ndi_running = bool(running)
         except Exception:                                      # noqa: BLE001
             pass
-        self.btn_run.setText("■ " + tr("stop") if running else "▶ " + tr("start"))
-        _live_css = (
-            f"background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {theme.V('live_top')},stop:1 {theme.V('live_bot')});"
-            f"color:#fff;border:1px solid {theme.V('live_border')};border-radius:6px;font-weight:bold;")
-        self.btn_run.setStyleSheet(_live_css if running else "")
-        # 「开始自动VJ」按钮：未运行时慢速呼吸闪烁（一闪一闪，周期 2.2s；亮暗主题两套色），
-        # 提示用户点击开始；运行中恢复普通绿底。
-        if running:
-            self._breath_timer.stop()
-            self.btn_run.setStyleSheet(_live_css)
-        else:
-            self._breath_t0 = time.perf_counter()
-            self._breath_timer.start()
+        self.btn_run.setText(tr("stop") if running else tr("start"))
         # 停止只停"自动切换"，输出/预览始终实时（画面照常播放）
         self.lbl_status.setText(tr("running") if running
                                 else tr("stopped") + T("（自动切换已停，画面实时）"))
@@ -2562,12 +2717,12 @@ class MainWindow(QMainWindow):
                     or self._any_output_window_visible())
             except Exception:
                 pass
-            # ★ 2026-11-26：演出中推迟的自动图层整行重建，在停止时补一次。
+            # Flush outstanding rows and allow missing thumbnails to be generated after stop.
             _pend = bool(getattr(self, "_auto_sync_pending", None))
-            _defer = bool(getattr(self, "_auto_sync_deferred", False))
+            _defer = bool(getattr(self, "_live_missing_thumbs", False))
             if _pend or _defer:
                 self._auto_sync_pending = set()
-                self._auto_sync_deferred = False
+                self._live_missing_thumbs = False
                 try:
                     self.refresh_all_layer_blocks()
                 except Exception as e:                         # noqa: BLE001
@@ -2608,31 +2763,33 @@ class MainWindow(QMainWindow):
                               ("pause_auto", self.toggle_pause_auto)):
             button = QPushButton(tr(key))
             button.setMinimumHeight(32)
-            if key in ("blackout", "freeze"):
-                button.setObjectName(key + "Toggle")
-                button.setCheckable(True)
-                button.setChecked(bool(getattr(self.engine, key)))
-                setattr(self, "btn_" + key, button)
+            button.setObjectName(key + "Toggle")
+            button.setCheckable(True)
+            button.setChecked(bool(getattr(self.engine, key)))
+            setattr(self, "btn_" + key, button)
             button.clicked.connect(callback)
             layout.addWidget(button)
 
     def _sync_output_hold_buttons(self):
         # Read the engine state so shortcuts and unsuccessful lock attempts agree.
-        for key in ("blackout", "freeze"):
+        for key in ("blackout", "freeze", "pause_auto"):
             button = getattr(self, "btn_" + key, None)
             if button is not None:
                 button.setChecked(bool(getattr(self.engine, key)))
 
     def toggle_pause_auto(self):
         self.engine.set_pause_auto(not self.engine.pause_auto)
+        self._sync_output_hold_buttons()
 
     def toggle_order_mode(self):
         """顺序/随机切换（作用于逐拍交替的成对挑素材；常规/快切模式不使用该项）"""
+        if (self._params_target_screen() or {}).get("type") in ("copy", "split"):
+            return
         try:
             cur = 1 if self.settings.beat_pick.currentIndex() == 0 else 0
         except Exception:                                      # noqa: BLE001
             cur = 1
-        self.beat_cfg("pick_mode", "seq" if cur == 1 else "rand")
+        self.beat_cfg("pick_mode", "seq" if cur == 0 else "rand")
         try:
             self.settings.beat_pick.blockSignals(True)
             self.settings.beat_pick.setCurrentIndex(cur)
@@ -2653,6 +2810,8 @@ class MainWindow(QMainWindow):
 
         当前作用域跟随设置面板：单屏=全局；多屏选中某块屏=该屏的 params.beat。
         """
+        if (self._params_target_screen() or {}).get("type") in ("copy", "split"):
+            return
         try:
             cur = bool(self.settings.chk_beat_alt.isChecked())
         except Exception:                                      # noqa: BLE001
@@ -2674,13 +2833,14 @@ class MainWindow(QMainWindow):
             pass
         self.lbl_status.setText(
             ("逐拍交替：开" if not cur else "逐拍交替：关")
-            + "（仅前景层 · 仅 drop 段）　" + self.lbl_status.text())
+            + "（仅前景层 · 仅 Drop 段）　" + self.lbl_status.text())
 
     def _nudge_intensity(self, d):
         # 5 档（关闭/低/中/高/极高）；配置里 -1=关闭、0~3=低~极高；
         # 下拉索引 = 配置值 + 1。setCurrentIndex 会触发 currentIndexChanged → 写回配置
-        v = max(-1, min(3, int(self.cfg["auto"]["intensity"]) + int(d)))
-        self.settings.intensity.setCurrentIndex(v + 1)
+        control = self.settings.intensity
+        control.setCurrentIndex(max(0, min(control.count() - 1, control.currentIndex() + int(d))))
+        self.statusBar().showMessage(T("画面跟拍缩放") + " · " + control.currentText(), 2000)
 
     def toggle_lock(self):
         self.engine.lock_clip()
@@ -2708,6 +2868,11 @@ class MainWindow(QMainWindow):
           之后任意一次 save 会把内存里的旧曲库又写回配置（"恢复默认"形同虚设），或反之
           重启后素材库/图层列表整体消失。这里选「**两者都复位**」，以"界面显示与配置一致"为准。
         """
+        if QMessageBox.warning(
+                self, T("重置软件设置和图层"),
+                T("将恢复默认设置并清空图层和素材库列表。磁盘文件会保留。确定重置吗？"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         self.cfg.reset()
         # 运行时一并复位。⚠ `engine.library` 与 `self.library` 是**同一个 dict 对象**
         #   （见 engine.__init__ `self.library = media_library`），必须**原地 clear**，
@@ -2741,8 +2906,21 @@ class MainWindow(QMainWindow):
     def store_screen_param(self, sec, key, val):
         return self._settings_ctrl.store_screen_param(sec, key, val)
 
+    def _reload_spectrum(self):
+        return self._settings_ctrl._reload_spectrum()
+
     def _reload_screen_params_ui(self):
         return self._settings_ctrl._reload_screen_params_ui()
+
+    def _confirm_follow_global(self):
+        screen = self._params_target_screen()
+        if not screen or screen.get("type") != "independent":
+            return
+        question = T("清除此屏的独立演出设置并跟随全局？素材和输出位置不会改变。")
+        if (QMessageBox.question(self, T("恢复跟随全局"), question,
+                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+                and self._params_target_screen() is screen):
+            self.clear_screen_param()
 
     def clear_screen_param(self, sec=None):
         return self._settings_ctrl.clear_screen_param(sec)
@@ -2900,22 +3078,9 @@ class MainWindow(QMainWindow):
         return self._media_wf.import_files()
 
     def _inject_song_grids(self):
-        """构建并注入 song_id → 离线节拍网格（八拍乐句）映射给引擎。
-
-        只保留**VDJ 真值来源 + 字段完整 + conf 足够高**的网格 —— 演出稳定性优先：
-        宁可退回现有实时拍钟，也不用不可信的网格去驱动切换。
-        网格结构见 beatgrid：统一约定 **八拍头 = anchor + 8n × beat_len**。
-
-        ★ 来源门槛 `src ∈ {"vdj", "bt"}`（**不能省，也不能用 conf 替代**）：
-          · `vdj` —— VirtualDJ 库的锚点，最准，且 0 成本（有就用）。
-          · `bt`  —— **Beat This! 本地小节检测**（2026-09-28 新增）。给**没有 VDJ 数据**的
-                     曲目补位：实测 21/21 小节头判对（偏置 ≤0.25 拍），单首约 1.9 秒。
-          · `local` —— **我们自己那套（`phase_of` + 组合特征）实测小节头 0/21 对**
-                     （偏 1~2 个整拍），**一律不用**。
-          ⚠ 为什么不能用 conf 代替来源判定：`local` 网格的 conf 也会顶到上限
-            （conf 反映的是「八拍相位对比度」，不是「锚点对不对」）——
-            历史上正是这个原因让 15 首错的本地网格差点全被放进网格模式。
-        """
+        """本机与导入网格共享可信度门槛。人工标注优先，旧 local 不接管演出。"""
+        from imported_lib import trusted_grid
+        manual_clears = set()
         meta = self.cfg["music_meta"] or {}
         # ★ 2026-11-25：只在「曲库管理里仍然可见」的本地曲目才注入网格/标记；
         #   已经从曲库删掉、看不到了的歌，不允许再用旧 meta 偷偷生效。
@@ -2953,17 +3118,10 @@ class MainWindow(QMainWindow):
                 conf = float(g.get("conf") or 0.0)
             except Exception:
                 continue
-            # 阈值理由：
-            #   - conf ≥ 0.6：VDJ 正常路径 conf≥0.80（可信）；本地自算需有八拍相位对比度证据
-            #     （0.55 为无对比度地基线）；VDJ 分析失败回退项 conf=0.5 予以剔除。
-            #   - beat_len ∈ (0.2, 1.5)：对应 BPM 40~300，排除异常值。
-            if not (0.2 < bl < 1.5):
+            if not trusted_grid(g, bl, anchor, conf, user_marked):
                 continue
-            if not user_marked:
-                if g.get("src") not in ("vdj", "bt"):
-                    continue
-                if conf < 0.6:
-                    continue
+            if g.get("build_origin") == "manual" and not (m.get("build_ups") or m.get("build_up")):
+                manual_clears.add(sid)
             item = {"bpm": g_eff.get("bpm"), "beat_len": bl, "anchor": anchor,
                     "conf": conf, "src": g_eff.get("src") or g.get("src"),
                     "dur": g.get("dur"),
@@ -3019,7 +3177,8 @@ class MainWindow(QMainWindow):
                     # 本机已有同名曲目 ⇒ 网格仍以本机为准，但 Build Up 是
                     # “这首歌的手工标记”，必须从导入包补到本机 song_id 上；
                     # 否则 DJ 机导出的标记在演出机永远不生效。
-                    if _local_sid in out and not out[_local_sid].get("build_up") and _bu:
+                    if (_local_sid in out and _local_sid not in manual_clears
+                            and not out[_local_sid].get("build_up") and _bu):
                         out[_local_sid]["build_up"] = _bu
                     continue
                 _manual = _g.get("manual") if isinstance(_g.get("manual"), dict) else None
@@ -3033,7 +3192,9 @@ class MainWindow(QMainWindow):
                     _item["segments"] = _gel["segments"]
                 if _gel.get("anchors"):
                     _item["anchors"] = _gel["anchors"]
-                if not _item.get("build_up"):
+                if _g.get("build_origin") == "manual":
+                    _item["build_up"] = _g.get("build_up")
+                elif not _item.get("build_up"):
                     _bu = _bu_by_name.get(os.path.basename(str(_fn)).lower()) if _fn else None
                     if _bu:
                         _item["build_up"] = _bu
@@ -3042,7 +3203,8 @@ class MainWindow(QMainWindow):
             # 只要本机有同名曲目且本机没标记，也把手工标记补过去。
             for _fn_key, _bu in _imp_bu_name.items():
                 _local_sid = _local_sid_by_name.get(_fn_key)
-                if (_local_sid in out and not out[_local_sid].get("build_up")):
+                if (_local_sid in out and _local_sid not in manual_clears
+                        and not out[_local_sid].get("build_up")):
                     out[_local_sid]["build_up"] = _bu
             if _imp:
                 print("[曲库] 合并导入包：+%d 条离线网格" % len(_imp))
@@ -3221,6 +3383,23 @@ class MainWindow(QMainWindow):
             songs = (self.cfg["cue"] or {}).get("fp_songs") or {}
         except Exception:                                        # noqa: BLE001
             songs = {}
+        # Recompute after either import order, outside the audio and render loops.
+        import imported_lib, sqlite3
+        from config import app_base_dir
+        try:
+            aliases = imported_lib.cue_aliases(app_base_dir(), songs)
+        except (OSError, sqlite3.Error) as exc:
+            print("[码表] 同曲查询失败", exc)
+            aliases = {}
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            engine._cue_imp_cache = None
+            try:
+                engine._cue_import_index()  # warm outside the render loop
+            except (OSError, sqlite3.Error) as exc:
+                print("[码表] 导入库索引更新失败", exc)
+            engine._cue_aliases = aliases
+            # The render thread invalidates each layer by alias snapshot identity.
         for _fp, rec in list(songs.items()):
             rec = rec or {}
             try:
@@ -3353,7 +3532,7 @@ class MainWindow(QMainWindow):
             try:
                 import traceback
                 from config import app_base_dir as _abd
-                with open(storage_join(_abd(), "engine_error.log"),
+                with open_log(storage_join(_abd(), "engine_error.log"),
                           "a", encoding="utf-8") as _f:
                     _f.write("[%s] 指纹库初始化失败：%s\n%s\n"
                              % (time.strftime("%Y-%m-%d %H:%M:%S"), e,
@@ -3547,6 +3726,15 @@ class MainWindow(QMainWindow):
     def _start_codec_probe(self):
         return self._media_wf._start_codec_probe()
 
+    def _on_codec_probe_progress(self, done, total):
+        return self._media_wf._on_codec_probe_progress(done, total)
+
+    def _on_codec_probe_done(self, n):
+        return self._media_wf._on_codec_probe_done(n)
+
+    def _on_codec_probe_finished(self):
+        return self._media_wf._on_codec_probe_finished()
+
     # ---- 一次性校正 alpha 判定（修好 av.open GBK bug 的收尾）----
     def _start_alpha_migration(self, tries=0):
         return self._media_wf._start_alpha_migration(tries)
@@ -3585,8 +3773,14 @@ class MainWindow(QMainWindow):
     def _tint_role(self, li, it):
         return self._media_wf._tint_role(li, it)
 
+    def refresh_lib_category_counts(self):
+        return self._media_wf.refresh_lib_category_counts()
+
     def set_kind_filter(self, i):
         return self._media_wf.set_kind_filter(i)
+
+    def set_cat_filter(self, i):
+        return self._media_wf.set_cat_filter(i)
 
     def set_dyn_filter(self, i):
         return self._media_wf.set_dyn_filter(i)
@@ -3649,6 +3843,12 @@ class MainWindow(QMainWindow):
 
     def _on_scan_progress(self, done, total):
         return self._media_wf._on_scan_progress(done, total)
+
+    def _hide_codec_bar(self):
+        return self._media_wf._hide_codec_bar()
+
+    def _show_scan_issues(self, worker, quiet=False):
+        return self._media_wf._show_scan_issues(worker, quiet)
 
     def _on_scan_done(self):
         return self._media_wf._on_scan_done()
@@ -3863,6 +4063,28 @@ class MainWindow(QMainWindow):
     def on_layer_pick(self, idx):
         self._cur_layer = idx
 
+    def _add_build_up_action(self, menu, lay):
+        from layer_policy import effect_target
+        if not effect_target(lay):
+            return
+        from build_up_fx import participates
+        action = menu.addAction(T("参与 Build Up 效果"))
+        action.setObjectName("layerBuildUp")
+        action.setCheckable(True)
+        action.setChecked(participates(lay))
+        if getattr(lay, "lock_motion", False):
+            from build_up_fx import LOCKED_HINT
+            action.setEnabled(False)
+            action.setToolTip(T(LOCKED_HINT))
+            return
+
+        def change(checked):
+            if not effect_target(lay) or getattr(lay, "lock_motion", False):
+                return
+            lay.build_up_enabled = bool(checked)
+            self.save_layers()
+        action.triggered.connect(change)
+
     def _cue_layer_menu(self, idx, lay, gpos):
         """码表图层的右键菜单 —— 只列**对它真正生效**的项。
 
@@ -3897,6 +4119,7 @@ class MainWindow(QMainWindow):
         a_solo.setCheckable(True)
         a_solo.setChecked(bool(getattr(lay, "solo", False)))
         m.addSeparator()
+        self._add_build_up_action(m, lay)
         a_unmount = m.addAction("卸下码表（变回普通图层）")
         a_unmount.setToolTip(T("清掉本次装载的码表，并把这个图层变回普通图层（会保存）；"
                               "下次启动不会再自动装回来"))
@@ -3958,10 +4181,13 @@ class MainWindow(QMainWindow):
             a_stop.setChecked(bool(getattr(lay, "stop_switch", False)))
             a_stop.setToolTip(T("勾选后，点「下一素材」时本层不会切换。\n"
                                 "只对手动图层生效；Kv 图层有自己的切换速度设置，不受影响。"))
-        a_sil = m.addAction("无声音时隐藏本层")
-        a_sil.setCheckable(True)
-        a_sil.setChecked(bool(lay.hide_silent))
-        a_sil.setToolTip(T("静音时停止显示本层（无声音时隐藏）"))
+        from layer_policy import effect_target
+        a_sil = None
+        if effect_target(lay):
+            a_sil = m.addAction("无声音时隐藏本层")
+            a_sil.setCheckable(True)
+            a_sil.setChecked(bool(lay.hide_silent))
+            a_sil.setToolTip(T("静音时停止显示本层（无声音时隐藏）"))
         # ★ 2026-11-16（用户要求）：删掉「静音时暂停播放」——只保留「无声音时隐藏本层」。
         #   旧配置里 pause_silent=True 的层在加载时会被强制关掉（见 engine.rebuild_from_cfg）。
         a_solo = m.addAction("Solo")
@@ -3976,10 +4202,13 @@ class MainWindow(QMainWindow):
             a.setCheckable(True)
             a.setChecked(abs(float(getattr(lay, "speed", 1.0) or 1.0) - v) < 1e-6)
             sp_acts.append((a, v))
-        a_lock = m.addAction("锁定画面")
-        a_lock.setToolTip(T("画面不随能量脉冲/漂移"))
-        a_lock.setCheckable(True)
-        a_lock.setChecked(bool(getattr(lay, "lock_motion", False)))
+        a_lock = None
+        if effect_target(lay):
+            a_lock = m.addAction("锁定画面")
+            a_lock.setToolTip(T("开启「锁定画面」后，本层不随能量脉冲缩放、不随氛围漂移，也不参与 Build Up 效果。素材选择不受影响。"))
+            a_lock.setCheckable(True)
+            a_lock.setChecked(bool(getattr(lay, "lock_motion", False)))
+            self._add_build_up_action(m, lay)
         a_alpha = m.addAction("保留透明通道")
         a_alpha.setToolTip(T("保留素材自带的 alpha 通道（透明区域）"))
         a_alpha.setCheckable(True)
@@ -4034,6 +4263,7 @@ class MainWindow(QMainWindow):
             lay.img_scale, lay.img_x, lay.img_y = 1.0, 0.0, 0.0
             lay.use_alpha = True
             lay.lock_motion = False
+            lay.build_up_enabled = None
             lay.visible = True
             self._layers_call("refresh_header", idx)
             self.save_layers()
@@ -4607,7 +4837,7 @@ class MainWindow(QMainWindow):
             except Exception:                                     # noqa: BLE001
                 base = tempfile.gettempdir()
             path = storage_join(str(base), "ui_stall.log")
-            with open(path, "a", encoding="utf-8") as f:
+            with open_log(path, "a", encoding="utf-8") as f:
                 f.write("[%s] %s: %r\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
                                            where, exc))
                 if exc is not None:
@@ -4627,6 +4857,8 @@ class MainWindow(QMainWindow):
         except Exception:                                         # noqa: BLE001
             running = False
         try:
+            self.single_mode_combo.setEnabled(not running)
+            self.single_cfg_menu.setEnabled(not running)
             self.btn_multi_out.setEnabled(not running)
             self.btn_multi_out.setToolTip(
                 T("停止 VJ 后才能切换") if running else
@@ -4637,6 +4869,7 @@ class MainWindow(QMainWindow):
         st = getattr(self, "output_studio", None)
         if st is not None:
             try:
+                st.btn_cfg_menu.setEnabled(not running)
                 st.mode_combo.setEnabled(not running)
                 st.mode_combo.setToolTip(
                     T("停止 VJ 后才能切换") if running else
@@ -4646,20 +4879,10 @@ class MainWindow(QMainWindow):
                 pass
 
     def _on_auto_layers_changed(self, idxs):
-        """自动图层素材池被重算：刷新对应行素材格 + 播放高亮。
-
-        ★ 2026-11-11（用户图1：正在播放的黄底没了）：**运行中也要同步素材格**。
-        但同步会扫缩略图/磁盘，换池时连续做多次会把 GUI 和引擎一起拖慢。
-        现在只立刻更新“正在播放”高亮；素材格用 180ms 合并刷新，一次最多刷一轮。
-        """
-        try:
-            self._auto_sync_pending.update(int(i) for i in (idxs or []))
-        except Exception:                                     # noqa: BLE001
-            self._auto_sync_pending = set(idxs or [])
-        try:
-            self._layers_call("refresh_playing", idxs)
-        except Exception:                                     # noqa: BLE001
-            pass
+        """Merge repeated changes. Live rows load cache misses asynchronously."""
+        if not hasattr(self, "_auto_sync_pending"):
+            self._auto_sync_pending = set()
+        self._auto_sync_pending.update(int(i) for i in (idxs or ()))
         t = getattr(self, "_auto_sync_timer", None)
         if t is None:
             from PySide6.QtCore import QTimer as _QT
@@ -4703,20 +4926,14 @@ class MainWindow(QMainWindow):
         HotkeyDialog(self).exec()
 
     def open_about(self):
-        AboutDialog(self).exec()
+        if getattr(self, "_about_dialog", None) is None:
+            self._about_dialog = AboutDialog(self)
+        self._about_dialog.exec()
 
     def export_logs(self):
-        """「⋯ 更多 → 导出全部日志…」：把日志 + config 打成 zip（2026-10-18 用户要求）。
-
-        打包内容：
-          · `%LOCALAPPDATA%\\AutoVJ\\*.log`（存在的全打。源码运行时是项目根）
-          · config.json（现场设置是排障关键：音源 / 输出 / 快捷键都在里面）
-          · environment.txt（BUILD_VER / 导出时间 / 系统 / Python / 数据目录）
-        失败**必须弹窗**（不要静默 —— 用户会以为导出了、拿着空文件来回传）。
-        """
-        import platform as _platform
-        import sys as _sys
-        import zipfile
+        """仅导出允许的日志摘要，配置和原始路径保留在本机。"""
+        from diagnostic_export import export_archive
+        import version as _v
 
         base = os.path.dirname(CONFIG_FILE)
         stamp = time.strftime("%Y%m%d_%H%M")
@@ -4735,44 +4952,40 @@ class MainWindow(QMainWindow):
         if not path.lower().endswith(".zip"):
             path += ".zip"
 
-        files = []
-        try:
-            for folder in dict.fromkeys((base, str(data_root()), str(data_root() / "logs"))):
-                if not os.path.isdir(folder):
-                    continue
-                for fn in sorted(os.listdir(folder)):
-                    fp = os.path.join(folder, fn)
-                    if fn.lower().endswith(".log") and os.path.isfile(fp):
-                        files.append(fp)
-            import version as _v
-            env = "\n".join([
-                "BUILD_VER: %s" % getattr(_v, "APP_VERSION", "dev"),
-                "BUILD_DATE: %s" % getattr(_v, "APP_BUILD", ""),
-                "EXPORTED_AT: %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
-                "OS: %s" % _platform.platform(),
-                "PYTHON: %s" % _platform.python_version(),
-                "FROZEN: %s" % bool(getattr(_sys, "frozen", False)),
-                "DATA_DIR: %s" % base,
-                "LOGS: %d" % len(files),
-            ]) + "\n"
-            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-                for fp in files:
-                    try:
-                        label = ("legacy/" if os.path.dirname(fp) != str(data_root() / "logs") else "logs/")
-                        z.write(fp, label + os.path.basename(fp))
-                    except Exception as _e:                    # noqa: BLE001
-                        # 单个日志被占用/权限不足不整包失败，但要把原因写进 zip
-                        z.writestr("SKIPPED_%s.txt" % os.path.basename(fp), str(_e))
-                z.writestr("environment.txt", env)
-                import json
-                z.writestr("config.json", json.dumps(self.cfg.data, ensure_ascii=False, indent=2))
-        except Exception as e:                                 # noqa: BLE001
-            QMessageBox.warning(self, T( T("导出全部日志")),
-                                T("导出失败：") + "%s" % e)
-            return
-        QMessageBox.information(
-            self, T( T("导出全部日志")),
-            (T("已导出 %d 个日志/配置文件到：") % len(files)) + "\n\n" + path)
+        # Filtering old multi-MB logs must not hold up the live UI. Only the
+        # parent-owned timer touches Qt widgets; the worker also survives close.
+        import queue
+        from PySide6.QtCore import QRunnable, QThreadPool
+        result = queue.SimpleQueue()
+        folders = (base, data_root(), data_root() / "logs")
+
+        class ExportLogs(QRunnable):
+            def run(self):
+                try:
+                    result.put(export_archive(path, folders, getattr(_v, "APP_VERSION", "dev")))
+                except Exception as exc:
+                    result.put(exc)
+
+        timer = QTimer(self)
+        def poll():
+            try:
+                outcome = result.get_nowait()
+            except queue.Empty:
+                return
+            timer.stop()
+            timer.deleteLater()
+            self.act_export_logs.setEnabled(True)
+            if isinstance(outcome, Exception):
+                QMessageBox.warning(self, T("导出全部日志"), T("导出失败：") + str(outcome))
+            else:
+                QMessageBox.information(
+                    self, T("导出全部日志"),
+                    (T("已导出 %d 个脱敏日志文件到：") % outcome) + "\n\n" + path)
+
+        self.act_export_logs.setEnabled(False)
+        timer.timeout.connect(poll)
+        timer.start(100)
+        QThreadPool.globalInstance().start(ExportLogs())
 
     def open_cuesheet(self):
         """码表（演出端）：轻量对话框（导入 / 最近 / 状态 / 绑图层 / 手动起拍 / 卸下）。
@@ -4812,6 +5025,11 @@ class MainWindow(QMainWindow):
             i18n.retranslate(self)
         except Exception:
             pass
+        # 「分类」下拉项带数量，i18n.retranslate 不处理动态数字，显式按当前计数重建
+        try:
+            self._apply_lib_category_labels()
+        except Exception:
+            pass
         try:
             i18n.retranslate(self.out_win)
         except Exception:
@@ -4827,6 +5045,8 @@ class MainWindow(QMainWindow):
             self.settings.retranslate_palette()
         except Exception:
             pass
+        if getattr(self, "_dj_controls", None):
+            self._dj_controls.retranslate()
         # 倍频状态标签（「÷2 → 140.0 / 等待 BPM / 确认中」是动态文本）
         try:
             self.octave_controls.update_status(self.octave_controls.status)
@@ -4874,10 +5094,15 @@ class MainWindow(QMainWindow):
         self.cfg["theme"] = name
         self.cfg.save()
         self._sync_theme_btn()
+        # 素材格文字色由 `_tint_role` 按当前主题写入 ⇒ 切主题后要重刷一次
+        try:
+            self.refresh_grid()
+        except Exception:                                      # noqa: BLE001
+            pass
 
     def _sync_theme_btn(self):
         """主题按钮文本（随主题与语言变化，动态文本，不能靠 i18n 静态记录）"""
-        self.btn_theme.setText(T("☀ 亮色") if theme.current() == "dark" else T("🌙 暗色"))
+        self.btn_theme.setText(T("亮色") if theme.current() == "dark" else T("暗色"))
         self.btn_theme.setToolTip(T("切换亮色/暗色主题"))
         self._sync_more_menu()
 
@@ -4887,7 +5112,7 @@ class MainWindow(QMainWindow):
         由 `_sync_theme_btn()` 带出来 ⇒ 切主题、切语言、retranslate_ui 三条路径都会走到。
         """
         try:
-            self.act_theme.setText(T("☀ 亮色") if theme.current() == "dark" else T("🌙 暗色"))
+            self.act_theme.setText(T("亮色") if theme.current() == "dark" else T("暗色"))
             self._lang_menu.setTitle(tr("language"))
             self.act_lang_zh.setChecked(i18n.lang() == "zh")
             self.act_lang_en.setChecked(i18n.lang() != "zh")
@@ -4896,7 +5121,7 @@ class MainWindow(QMainWindow):
             self.act_data.setText(T("打开数据文件夹"))
             self.act_data_management.setText(T("数据管理…"))
             self.act_about.setText(tr("about"))
-            self.btn_more.setToolTip(T("更多：主题 / 语言 / 快捷键 / 导出日志 / 数据文件夹 / 关于"))
+            self.btn_more.setToolTip(T("日志、数据管理与关于"))
         except Exception:
             pass
 
@@ -4950,6 +5175,11 @@ class MainWindow(QMainWindow):
         self._pending_seq = seq
         self._draw_latest_frame()
 
+    def _visible_output_windows(self):
+        windows = [getattr(self, "out_win", None)]
+        windows.extend((getattr(self, "out_wins", None) or {}).values())
+        return [w for w in windows if w is not None and w.isVisible() and not w.isMinimized()]
+
     def _covered_by_output(self):
         """输出窗口是否**完全盖住主窗**（全屏同屏 / 无边窗口包住主窗）。
 
@@ -4963,13 +5193,7 @@ class MainWindow(QMainWindow):
         self._cover_check_t = now
         cover = False
         try:
-            wins = []
-            ow0 = getattr(self, "out_win", None)
-            if ow0 is not None:
-                wins.append(ow0)
-            for w in (getattr(self, "out_wins", None) or {}).values():
-                if w is not None and w not in wins:
-                    wins.append(w)
+            wins = self._visible_output_windows()
             if wins and self.isVisible() and not self.isMinimized():
                 # 取主窗中心点，看实际最上层窗口是不是**任意一个**输出窗
                 # （多屏多路时不是主屏那个 out_win，而是 out_wins 里的窗口）。
@@ -4981,7 +5205,13 @@ class MainWindow(QMainWindow):
                 except Exception:
                     on_top = None
                 if on_top is not None and on_top in wins:
-                    if on_top.isFullScreen():
+                    _is_full = bool(on_top.isFullScreen())
+                    try:
+                        if hasattr(on_top, "is_output_fullscreen"):
+                            _is_full = bool(_is_full or on_top.is_output_fullscreen())
+                    except Exception:                              # noqa: BLE001
+                        pass
+                    if _is_full:
                         try:
                             s1, s2 = on_top.screen(), self.screen()
                             # 必须是**同一块物理屏**；只比较 geometry 会把
@@ -5010,13 +5240,7 @@ class MainWindow(QMainWindow):
         self._preview_cover_t = now
         got = False
         try:
-            wins = []
-            ow0 = getattr(self, "out_win", None)
-            if ow0 is not None:
-                wins.append(ow0)
-            for w in (getattr(self, "out_wins", None) or {}).values():
-                if w is not None and w not in wins:
-                    wins.append(w)
+            wins = self._visible_output_windows()
             pv = getattr(getattr(self, "preview_panel", None), "view", None)
             if (wins and pv is not None
                     and pv.isVisible() and pv.width() > 1 and pv.height() > 1):
@@ -5031,15 +5255,18 @@ class MainWindow(QMainWindow):
     def _draw_latest_frame(self):
         self._draw_scheduled = False
         seq = self._pending_seq
-        if seq == self._drawn_seq:
+        # 信号排队期间引擎可能已发布多帧。先读发布序号再取图，
+        # 否则读图期间到达的新帧会被误记为已画，跳过它的通知。
+        seq = max(seq, getattr(self.engine, "_frame_seq", seq))
+        if seq <= self._drawn_seq:
             return
         now = time.perf_counter()
         gap = (now - self._last_draw_t) if self._last_draw_t else 0.0
         backlog = seq - self._drawn_seq if self._drawn_seq >= 0 else 0
-        self._drawn_seq = seq
         img = self.engine.latest_frame()
         if img is None:
             return
+        self._drawn_seq = seq
         ow = getattr(self, "out_win", None)
         _probe = os.environ.get("AUTOVJ_DRAW_PROBE") == "1"
         _t0 = time.perf_counter()
@@ -5075,7 +5302,7 @@ class MainWindow(QMainWindow):
             # ★ 2026-12-01（用户：单屏模式用「窗口输出」时，不点那个输出窗，它的
             #   帧率就掉到十几帧；点一下让它盖住主窗反而正常）：
             #   输出窗**可见但没盖住主窗**时，GUI 线程每一帧仍在做预览缩放 +
-            #   多屏输出页卡片重绘（实测 4~9ms/帧），输出窗的贴图被同一线程拖慢。
+            #
             #   预览和输出页只是辅助信息，这里限到 15fps，把 GUI 时间优先留给
             #   输出窗；输出窗自己的 30fps 喂帧不受影响（上面已经贴过图）。
             _ow_vis = False
@@ -5091,6 +5318,9 @@ class MainWindow(QMainWindow):
                 _aux_ok = (_now2 - float(getattr(self, "_aux_draw_t", 0.0) or 0.0)) >= (1.0 / 15.0)
             if _aux_ok:
                 self._aux_draw_t = _now2
+                # The 500 ms status timer can skip beats. Reuse the 10 Hz engine snapshot.
+                if getattr(self, "_hud_base", None):
+                    self._refresh_build_up_hud(self.engine.ui_snapshot() or {})
                 self._update_preview(img, allow=not self._preview_covered())
                 _t2 = time.perf_counter()
                 try:
@@ -5214,6 +5444,15 @@ class MainWindow(QMainWindow):
         """
         if not isinstance(snap, dict):
             snap = {}
+        if snap.get("dj_action"):
+            if snap["dj_action"] == "fade":
+                return "DJ · " + T("已暂停")
+            if snap["dj_action"] == "hold":
+                return "DJ · " + T("保持")
+            tempo = snap.get("dj_bpm")
+            if type(tempo) in (float, int) and 10 <= tempo <= 500:
+                return prefix + f"{tempo:.1f} · DJ"
+            return prefix + "— · DJ"
         try:
             lib = float(snap.get("lib_bpm") or 0.0)
         except (TypeError, ValueError):
@@ -5305,6 +5544,31 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             return ""
 
+    def _refresh_build_up_hud(self, status, force=False):
+        visible = self.engine.running and not getattr(self.engine, "blackout", False)
+        beats = status.get("build_up_cd") if visible else None
+        section = status.get("section_cd") if visible and not getattr(self.engine, "pause_auto", False) else None
+        if (not force and beats == getattr(self, "_hud_build_up_cd", None)
+                and section == getattr(self, "_hud_section_cd", None)):
+            return
+        self._hud_build_up_cd = beats
+        self._hud_section_cd = section
+        hud = self._hud_base
+        if section is not None:
+            header, sep, details = hud.partition("\n")
+            hud = header + Tf("  |  距下一段 {} 拍", section) + sep + details
+        if beats is not None:
+            hud += "\n" + (Tf("距下一次 Build Up 演出还有 {} 拍", beats)
+                           if beats else T("Build Up 演出中"))
+        self.preview_panel.update_hud(hud)
+        # ★ 2026-11-11（用户图2）：多屏预览区右上角也要有同一份 HUD。
+        try:
+            _st_hud = getattr(self, "output_studio", None)
+            if _st_hud is not None:
+                _st_hud.set_hud(hud)
+        except Exception:                                      # noqa: BLE001
+            pass
+
     def _update_status(self):
         self._sync_output_hold_buttons()
         # ★ 2026-11-08 二修：主窗被全屏输出完全盖住时，这里的标签/HUD 更新
@@ -5312,10 +5576,19 @@ class MainWindow(QMainWindow):
         #   正好会拖慢输出窗口的重绘。盖住时直接跳过；露出后下一个 500ms 周期自动补上。
         if self._covered_by_output():
             return
+        self._media_wf.refresh_scan_pause()
         snap = self.audio.state.snapshot()
         # ★ 倍频修正（朋友提交）：本分支已移除整套敲拍/MIDI/手动混合 BPM 控件，
         #   只保留倍频开关与范围；状态由引擎每 tick 算好，这里无锁读。
-        octave = (self.engine.ui_snapshot() or {}).get("octave", {})
+        status = self.engine.ui_snapshot() or {}
+        octave = status.get("octave", {})
+        from dj_hud import dj_display, song_line
+        source = getattr(getattr(self, "_dj_controls", None), "source", None)
+        dj = dj_display(source)
+        if dj:
+            snap.update(dj)
+        elif not snap.get("running") or snap.get("silent_sec", 0) >= 2:
+            snap["recognized_song_id"] = -1
         self.octave_controls.update_status(octave)
         self.lbl_section.update_audio(
             snap, section_info=getattr(self.engine, "_sec_info", None))
@@ -5358,7 +5631,7 @@ class MainWindow(QMainWindow):
             if not is_manual:
                 _parts.append(T("自动"))
             if _kind == "section" and _secn:
-                _parts.append(Tf("跟随段落「{}」", _secn))
+                _parts.append(Tf("跟随段落「{}」", T(_secn)))
             else:
                 _parts.append(T(MODE_LABELS.get(m, m)))
             # 没点「开始」时拍钟不走，倒计时会恒显示 0 拍（像是在催人）⇒ 改说"未开始"
@@ -5410,56 +5683,28 @@ class MainWindow(QMainWindow):
         except Exception:                                        # noqa: BLE001
             _us = {}
 
-        # HUD：第一行 模式+倒计时+BPM+能量；第二行 歌名（避免单行过长显示不全）
-        # 段落显示已移除（用户反馈：段落判断不准，预览里不再显示）
+        # Both previews share the same playhead. Tempo and energy live in the status bar.
         hud = f"{T(MODE_LABELS.get(m, m))}"
-        remain_n = _us.get("switch_cd")
         if not self.engine.running:
             hud += "  |  " + T("未开始")
         elif self.engine.pause_auto:
             hud += "  |  " + T("自动切换已暂停")
-        elif remain_n is not None:
-            # 倒计时从「间隔-1」开始数（刚切完显示 15 / 快切 7），数到 0 就是下一个切换点；
-            # 实际间隔仍是完整 16 / 8 拍并踩小节线（计算在 engine.switch_countdown 里）。
-            # ★ 2026-11-06（用户：「有段落的时候 HUD 那个距离下一次切换素材还有多少的文案要改」）：
-            #   段落接管时目标点是**段落边界**，说「还有 N 拍切换」会让人以为是按拍切的；
-            #   改成「距下一段 N 拍」。`switch_kind` 由引擎在排程时写死，切完/换歌会重算。
-            if _us.get("switch_kind") == "section":
-                hud += Tf("  |  距下一段 {} 拍", f"{remain_n}")
-            else:
-                hud += Tf("  |  还有 {} 拍切换", f"{remain_n}")
         # 网格模式：附带「距下一个八拍头还有几拍（几秒）」——VJ 现场据此判断八拍对齐
         # 跟音乐合不合。仅在全局开关「节拍网格」打开且认出的歌有网格时才有值
         # （phrase_countdown 内部走同一个 _grid_state 门控，关闭/无网格/未识别返回 None）。
         # 复用本 HUD 的刷新节奏，不新增定时器、不新增每帧重活。
         pc = _us.get("phrase_cd")
-        if pc is not None:
+        if pc is not None and snap.get("dj_action") != "fade":
             pb, ps = pc
             hud += Tf("  |  距八拍头 {} 拍（{} 秒）", "%.1f" % pb, "%.1f" % ps)
         # T05②：有分段 / 多锚时追加「当前段」——现场一眼看出此刻用的是哪一段
         # （BPM 与锚点都是引擎**当前实际生效**的那一组，不是按进度猜的）。
         # 无分段/多锚（老曲目）时 `_hud_grid_seg` 返回空串 ⇒ HUD 逐字不变。
-        hud += _hud_grid_seg(_us)
-        hud += ("  |  " + self._bpm_text(snap) + self._rate_text(snap)
-                + f"  {T('能量')} {snap['energy']:.2f}")
-        sid_now = snap.get("recognized_song_id", -1)
-        song_meta = self._song_meta_by_id.get(sid_now)
-        song_line = ""
-        if song_meta:
-            title = song_meta.get("title") or ""
-            genres = song_meta.get("genres") or []
-            song_line = f"🎵 {title}"
-            if genres:
-                song_line += f"  {'·'.join(genres[:3])}"
-            elif song_meta.get("artist"):
-                # 码表包带来的歌没有艺人信息 ⇒ 退而显示文件名（总比空白强）
-                song_line += f"  {song_meta['artist']}"
-        else:
-            genre = getattr(self.audio.state, "genre_tags", None) or []
-            if genre:
-                song_line = f"🎵 {'·'.join(genre[:3])}"
-        if song_line:
-            hud += "\n" + song_line
+        if not dj:
+            hud += _hud_grid_seg(_us)
+        line = song_line(snap, self._song_meta_by_id, getattr(self.audio.state, "genre_tags", None))
+        if line:
+            hud += "\n" + line
         # ★ 2026-10-18（用户："多层编排还是没在 era 里看见"）：
         #   码表是**容器层**，一帧里可能同时画好几层，肉眼很难判断"是只有一层，还是多层都在"。
         #   这里把实况直接写在 HUD 上：`🎬 码表 3层 · 2在播`。
@@ -5467,20 +5712,16 @@ class MainWindow(QMainWindow):
         try:
             _cs = self.engine.cuesheet_status() or {}
             if _cs.get("loaded") and _cs.get("active_layers"):
-                hud += "\n🎬 %s %d层 · %d在播" % (
+                hud += "\n%s %d层 · %d在播" % (
                     T("码表"), int(_cs.get("sub_states", 0) or 0),
                     int(_cs.get("sub_active", 0) or 0))
         except Exception:                                        # noqa: BLE001
             pass
-        self.preview_panel.update_hud(hud)
-        # ★ 2026-11-11（用户图2）：多屏预览区右上角也要有同一份 HUD。
-        try:
-            _st_hud = getattr(self, "output_studio", None)
-            if _st_hud is not None:
-                _st_hud.set_hud(hud)
-        except Exception:                                      # noqa: BLE001
-            pass
-        if snap["error"]:
+        self._hud_base = hud
+        self._refresh_build_up_hud(_us, force=True)
+        if source is not None and source.settings.get("dj_only"):
+            self.lbl_warn.setText("" if dj else T("等待 DJ 数据"))
+        elif snap["error"]:
             self.lbl_warn.setText(snap["error"])
         elif snap.get("lan_failed"):
             # 局域网音源失败：**不自动回退**系统声音，必须显式告诉用户当前没声
@@ -5515,7 +5756,14 @@ class MainWindow(QMainWindow):
                 self._log_ui_error("Close output window", exc)
 
     def closeEvent(self, ev):
+        if not self._confirm_show_exit():
+            ev.ignore()
+            return
         self._closing = True
+        from scan_review import close_review, finish_scan_records
+        close_review(self)
+        if getattr(self, "_dj_controls", None):
+            self._dj_controls.shutdown()
         try:
             self._flush_pending()
         except Exception:                                          # noqa: BLE001
@@ -5620,6 +5868,10 @@ class MainWindow(QMainWindow):
         else:
             self.engine.close()
         self.audio.shutdown()
+        try:
+            finish_scan_records(self)
+        except Exception as exc:
+            self._log_ui_error("Final scan records", exc)
         try:
             self.cfg.quiesce()
         except Exception as exc:

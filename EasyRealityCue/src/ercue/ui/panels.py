@@ -26,7 +26,7 @@ from PySide6.QtGui import QColor, QDrag, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu,
-    QPushButton, QVBoxLayout, QWidget,
+    QPushButton, QToolButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import theme
@@ -43,10 +43,8 @@ _HOW = "color:%s;font-size:11px;" % theme.c("fg_dim")
 #   同一个系数互相抵消 ⇒ 比较回**秒差**；位置来自原曲播放秒数，不靠拍钟累加。
 #   BPM 只影响「按小节查看/对齐」，所以措辞必须是**可选**，不能吓唬用户。
 _BPM_TIP = (
-    "BPM 只影响「按小节查看 / 对齐」，<b>不影响演出</b>：\n"
-    "留 0 也能正常导出和演出（两端换算一致，片段位置不会错）。\n"
-    "想按拍编排就填一下，或点旁边的「自动识别」让软件自己听（后台算，不卡界面）；\n"
-    "也可以从演出端曲库列表的 BPM 列抄。")
+    "BPM 用于按小节查看和对齐。留 0 也能导出和演出。\n"
+    "点「自动识别」，或填写 Easy Reality AutoVJ 音乐曲库中显示的 BPM。")
 
 
 # ==========================================================================
@@ -162,14 +160,17 @@ class PkgPanel(QWidget):
         lv.setContentsMargins(6, 6, 6, 6)
         lv.setSpacing(5)
         how = QLabel(
-            '新建或导入码表，添加曲目与素材，再拖放到时间轴编排。')
+            "先新建或导入码表，再导入歌曲、添加素材，最后把素材拖到时间轴。"
+            "每张码表可包含多首歌曲。")
         how.setWordWrap(True)
         how.setStyleSheet(_HOW)
         self.lbl_how = how          # ★ 2026-11-03：四段竖排后由主窗口把它收进标题条 tooltip
         lv.addWidget(how)
 
-        lv.addWidget(QLabel("码表包"))
+
         self.lst = QListWidget()
+        self.lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lst.setTextElideMode(Qt.ElideMiddle)
         self.lst.currentItemChanged.connect(self._on_pick)
         lv.addWidget(self.lst, 1)
 
@@ -183,11 +184,8 @@ class PkgPanel(QWidget):
         b_del = QPushButton("删除这张码表包")
         b_del.setToolTip("从列表里移除（<b>不会删磁盘上的 .ercue 文件</b>）")
         b_del.clicked.connect(self.deleteSheet.emit)
-        lv.addWidget(b_del)
-        b_dir = QPushButton("指定素材目录…")
-        b_dir.setToolTip("素材换过目录时：记住这个目录，重新按文件名挂载丢失素材")
-        b_dir.clicked.connect(self.pickMediaDir.emit)
-        lv.addWidget(b_dir)
+        b_del.setText("移除")
+        row.addWidget(b_del)
 
     def _on_pick(self, *_):
         it = self.lst.currentItem()
@@ -239,7 +237,10 @@ class TrackPanel(QWidget):
         lv.setContentsMargins(6, 6, 6, 6)
         lv.setSpacing(5)
         how = QLabel(
-            '选择曲目以编辑编排。BPM 用于小节对齐，可自动识别或手动填写；留空仍可导出和演出。')
+            "一张码表按<b>曲目</b>组织（每首歌一份编排）。\n"
+            "「导入音频…」用 mutagen 读标签与时长（没有标签时曲名取文件名）；<b>BPM 可自动识别</b>（也可手填）——\n"
+            "它只影响按小节对齐，不填也能正常导出和演出。\n"
+            "选中哪一首，下面编辑的就是哪一首的编排。")
         how.setTextFormat(Qt.TextFormat.RichText)   # ★ 原写 `**曲目**`（Markdown）⇒ QLabel 只认 HTML，会显示字面星号
         how.setWordWrap(True)
         how.setStyleSheet(_HOW)
@@ -250,24 +251,43 @@ class TrackPanel(QWidget):
         # ★ 2026-11-03 02:10（用户「去掉曲目里面那个加曲目那个选项，直接合并到那个
         #   导入音频里面」）：**「＋ 曲目」按钮已去掉** —— 曲目一律由「导入音频…」产生
         #   （选中音频文件即新建一条曲目）。`addTrack` 信号保留：别处（拖入音频等）仍可复用。
-        b_imp = QPushButton("导入音频…")
+        self.btn_import = b_imp = QPushButton("导入音频…")
+        b_imp.setObjectName("audioImport")
         b_imp.setToolTip("选一个音频文件 ⇒ 自动新建一条曲目（读标签/时长；"
                          "没有标签时曲名用文件名；BPM 可再点自动识别）")
         b_imp.clicked.connect(self.importAudio.emit)
         row.addWidget(b_imp)
-        b_del = QPushButton("删除曲目")
+        self.btn_remove = b_del = QPushButton("删除曲目")
         b_del.clicked.connect(self.delTrack.emit)
         row.addWidget(b_del)
-        row.addStretch(1)
+        row.setStretch(0, 1)
         lv.addLayout(row)
 
         self.lst = QListWidget()
-        self.lst.setMaximumHeight(140)
+        self.lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.lst.setTextElideMode(Qt.ElideMiddle)
+        self.lst.setMinimumHeight(40)
+        self.lst.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.lst.currentRowChanged.connect(self._on_pick)
-        lv.addWidget(self.lst)
+        lv.addWidget(self.lst, 2)
 
-        box = QGroupBox("这首曲目的信息（也是「认歌」用的身份）")
+        self.info_toggle = QToolButton()
+        self.info_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.info_toggle.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.info_toggle.setText("曲目信息与指纹")
+        self.info_toggle.setCheckable(True)
+        self.info_toggle.setChecked(True)
+        self.info_toggle.setArrowType(Qt.DownArrow)
+        self.info_toggle.setToolTip("收起详情可显示更多歌曲")
+        self.info_toggle.setStyleSheet(
+            "QToolButton { background:%s; color:%s; padding:3px; border:0; text-align:left; }"
+            "QToolButton:hover { background:%s; }" %
+            (theme.c("panel"), theme.c("fg"), theme.c("select_bg")))
+        lv.addWidget(self.info_toggle)
+        box = QWidget()
         g = QGridLayout(box)
+        g.setContentsMargins(4, 1, 4, 1)
+        g.setAlignment(Qt.AlignTop)
         g.setVerticalSpacing(4)
         r = 0
         self.le_title = QLineEdit()
@@ -327,10 +347,36 @@ class TrackPanel(QWidget):
         # ★ 身份扫描状态（进度 / 失败**可见** —— 绝不静默）
         self.lbl_id = QLabel("")
         self.lbl_id.setWordWrap(True)
-        g.addWidget(QLabel("身份"), r, 0)
+        self.id_caption = QLabel("识别状态")
+        g.addWidget(self.id_caption, r, 0, Qt.AlignTop)
         g.addWidget(self.lbl_id, r, 1)
-        lv.addWidget(box)
-        lv.addStretch(1)
+        from .section_stack import wrap_scroll
+        self.details = wrap_scroll(box)
+        lv.addWidget(self.details, 3)
+        self.info_toggle.toggled.connect(self._show_details)
+        self.empty_tip = QLabel("导入一首歌，即可开始编排。")
+        self.empty_tip.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.empty_tip.setWordWrap(True)
+        self.empty_tip.setStyleSheet(_HOW)
+        lv.addWidget(self.empty_tip)
+        self.lst.setTextElideMode(Qt.ElideMiddle)
+
+    def _show_details(self, opened):
+        self.info_toggle.setArrowType(Qt.DownArrow if opened else Qt.RightArrow)
+        self.details.setVisible(bool(opened and self.lst.count()))
+
+    def _fit_details(self):
+        # 详情最多占用表单实际高度。列表接收余量，短窗口可滚动表单。
+        form = self.details.widget()
+        layout = form.layout()
+        layout.activate()
+        height = max(layout.sizeHint().height(), layout.totalHeightForWidth(max(1, self.details.width())))
+        self.details.setMaximumHeight(height + 2 * self.details.frameWidth())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "details"):
+            self._fit_details()
 
     def _on_pick(self, row):
         if self._tloading:
@@ -348,8 +394,15 @@ class TrackPanel(QWidget):
         self.lst.blockSignals(True)
         try:
             self.lst.clear()
+            self.btn_remove.setEnabled(bool(labels))
+            self.info_toggle.setVisible(bool(labels))
+            self.details.setVisible(bool(labels) and self.info_toggle.isChecked())
+            self.lst.setVisible(bool(labels))
+            self.empty_tip.setVisible(not labels)
             for nm in labels:
-                self.lst.addItem(nm)
+                item = QListWidgetItem(nm)
+                item.setToolTip(nm)
+                self.lst.addItem(item)
             if self.lst.count():
                 i = max(0, min(int(current_index or 0), self.lst.count() - 1))
                 self.lst.setCurrentRow(i)
@@ -376,7 +429,12 @@ class TrackPanel(QWidget):
                 self.le_md5.setToolTip(md5 or "（还没算；导入音频后会自动后台计算）")
                 self.sp_dur.setValue(float(identity.duration_sec or 0.0))
                 self.sp_bpm.setValue(float(identity.bpm or 0.0))
-            self.lbl_id.setText(id_status or "")
+            status = str(id_status or "").strip()
+            self.lbl_id.setText(status)
+            self.lbl_id.setToolTip(status)
+            self.id_caption.setVisible(bool(status))
+            self.lbl_id.setVisible(bool(status))
+            self._fit_details()
         finally:
             self._tloading = False                           # ② 复位之一
         self._tloading = False                               # ③ 独立复位之二（防御）
@@ -417,6 +475,7 @@ class MediaPanel(QWidget):
     addMedia = Signal()
     pickMediaDir = Signal()
     addToTimeline = Signal(str)          # 双击 → 在播放头给当前层加片段（clip_id）
+    replaceRequested = Signal(str)
     revealRequested = Signal(str)        # 右键「定位」（clip_id）
     removeRequested = Signal(str)        # 右键「从这张码表里去掉」（clip_id）
 
@@ -432,7 +491,9 @@ class MediaPanel(QWidget):
         lv.setContentsMargins(6, 6, 6, 6)
         lv.setSpacing(5)
         how = QLabel(
-            '双击素材添加到当前层播放头位置，或拖放到时间轴。文件移位后可用「指定素材目录…」重新定位。')
+            "这里放的是这张码表用到的素材（时间轴上能挑的就是它们）。\n"
+            "只记路径、不拷贝文件；素材换过位置就用「指定素材目录…」按同名文件重挂。\n"
+            "双击后在播放头位置添加片段；也可拖到时间轴某一层。")
         how.setWordWrap(True)
         how.setStyleSheet(_HOW)
         self.lbl_how = how          # ★ 2026-11-03：同上，收起后挂标题条 tooltip
@@ -441,7 +502,14 @@ class MediaPanel(QWidget):
         b_add = QPushButton("＋ 素材…")
         b_add.setToolTip("把视频 / 图片加进当前码表（多选）")
         b_add.clicked.connect(self.addMedia.emit)
-        lv.addWidget(b_add)
+        bar = QHBoxLayout()
+        bar.addWidget(b_add)
+        self.search = QLineEdit()
+        self.search.setClearButtonEnabled(True)
+        self.search.setPlaceholderText("搜索素材")
+        self.search.textChanged.connect(self._filter_media)
+        bar.addWidget(self.search, 1)
+        lv.addLayout(bar)
 
         self.lst = ClipList()
         # ★★ 2026-11-03（用户：「改成图标形式……就改成那种网格的」）：
@@ -454,7 +522,7 @@ class MediaPanel(QWidget):
         self.lst.setWrapping(True)
         self.lst.setResizeMode(QListView.Adjust)      # 窗口变宽 ⇒ 自动多排一列
         self.lst.setMovement(QListView.Static)        # 不许拖图标乱挪位置
-        self.lst.setUniformItemSizes(True)
+        self.lst.setUniformItemSizes(False)
         self.lst.setWordWrap(False)
         self.lst.setSpacing(2)
         self.lst.setTextElideMode(Qt.ElideMiddle)
@@ -469,7 +537,7 @@ class MediaPanel(QWidget):
         self.lst.customContextMenuRequested.connect(self._on_menu)
         lv.addWidget(self.lst, 1)
 
-        b_dir = QPushButton("指定素材目录…")
+        self.btn_dir = b_dir = QPushButton("指定素材目录…")
         b_dir.clicked.connect(self.pickMediaDir.emit)
         lv.addWidget(b_dir)
         self.lbl_stat = QLabel("")
@@ -527,13 +595,15 @@ class MediaPanel(QWidget):
         self.lst.setIconSize(QSize(w, h))
         # 格子 = 缩略图 + **一行**文件名。
         # ⚠ 别开 wordWrap：文件名很长时文字要 3~4 行，Qt 会把图标垂直压扁
-        #   （实测 144x81 的图标被压成 ~140x35，看起来像"只有一条"），
+        #
         #   而且格子里塞不下就干脆不画文字。改用单行 + 中间省略号。
         # ★ 2026-11-03：**两处留白只能算一处**。
         #   原来 `gridSize = w+16` **又** `spacing = w//12`（144 档 = 12px），
         #   Qt 在 IconMode 下两者**叠加** ⇒ 视觉空隙接近 28px，看着稀稀拉拉。
         #   现在：格子只留 8px 横向、20px 给文件名那一行；spacing 归 2。
-        self.lst.setGridSize(QSize(w + 8, h + 20))
+        self.lst.setGridSize(QSize(w + 8, h + self.lst.fontMetrics().height() + 18))
+        for row in range(self.lst.count()):
+            self.lst.item(row).setSizeHint(self.lst.gridSize())
         self.lst.setSpacing(2)
 
     def _set_icon_size(self, level):
@@ -560,6 +630,9 @@ class MediaPanel(QWidget):
         if on_item:
             a_reveal.triggered.connect(
                 lambda _c=False, x=cid: self.revealRequested.emit(x))
+        change = m.addAction("替换素材并保留编排…")
+        change.setEnabled(on_item)
+        change.triggered.connect(lambda checked=False: self.replaceRequested.emit(cid))
         a_del = m.addAction("从这张码表里去掉")
         a_del.setEnabled(on_item)
         if on_item:
@@ -611,38 +684,55 @@ class MediaPanel(QWidget):
             lines.append("素材编号：%s" % cid)
         return "\n".join(lines)
 
+    def _filter_media(self, text):
+        query = text.strip().casefold()
+        for row in range(self.lst.count()):
+            item = self.lst.item(row)
+            item.setHidden(query not in item.text().casefold())
+
     def fill(self, sheet, media_paths, cache_dir=None):
         """重填素材列表（B1：blockSignals）。缺失素材**标红**并加「（缺失）」。"""
         self.lst.blockSignals(True)
         try:
-            self.lst.clear()
+            previous = self.lst.currentItem()
+            selected = previous.data(Qt.UserRole) if previous else None
+            scroll = self.lst.verticalScrollBar().value()
             if sheet is None:
+                self.lst.clear()
                 self.lbl_stat.setText("")
                 return
             missing = 0
-            for m in sheet.media:
+            for row, m in enumerate(sheet.media):
                 path = media_paths.get(m.clip_id) or ""
                 ok = bool(path) and os.path.isfile(path)
-                if not ok:
-                    missing += 1
-                text = m.name or m.clip_id
-                if not ok:
-                    text = "%s（丢失）" % text
-                it = QListWidgetItem(text)
-                it.setData(Qt.UserRole, m.clip_id)           # ★ B6：UserRole = clip_id
-                it.setData(Qt.UserRole + 1, path)            # 路径另存
-                # ★ 2026-11-03：tooltip 放**完整名字**（列表里那行永远是被 ElideMiddle
-                #   截断的短名，两者刻意不同 —— 见 `_media_tooltip`）。
+                missing += int(not ok)
+                key = (m.clip_id, path, m.name, ok, m.duration_sec, m.has_alpha,
+                       self._icon_key(path) if ok else "")
+                old = self.lst.item(row)
+                if old is not None and old.data(Qt.UserRole + 2) == key:
+                    continue
+                if old is not None:
+                    self.lst.takeItem(row)
+                it = QListWidgetItem((m.name or m.clip_id) + ("" if ok else "（丢失）"))
+                it.setData(Qt.UserRole, m.clip_id)
+                it.setData(Qt.UserRole + 1, path)
+                it.setData(Qt.UserRole + 2, key)
                 it.setToolTip(self._media_tooltip(m, path, ok))
                 if not ok:
-                    # ★ 规格书 §15：前面加红色圆点 + 名称变灰 + 后缀「（丢失）」
                     it.setIcon(red_dot_icon())
                     it.setForeground(QColor(theme.c("fg_dim")))
                 else:
                     icon = self._thumbs_ready.get(self._icon_key(path))
                     if icon is not None:
                         it.setIcon(icon)
-                self.lst.addItem(it)
+                it.setSizeHint(self.lst.gridSize())
+                self.lst.insertItem(row, it)
+            while self.lst.count() > len(sheet.media):
+                self.lst.takeItem(self.lst.count()-1)
+            if selected:
+                self.lst.setCurrentRow(next((i for i,m in enumerate(sheet.media) if m.clip_id == selected), -1))
+            self._filter_media(self.search.text())
+            self.lst.verticalScrollBar().setValue(scroll)
             self.lbl_stat.setText("共 %d 个素材，缺失 %d 个" % (len(sheet.media), missing))
         finally:
             self.lst.blockSignals(False)
@@ -659,5 +749,7 @@ class MediaPanel(QWidget):
     def stop_worker(self):
         if self._worker is not None:
             self._worker.stop()
-            self._worker.wait(1500)
+            if not self._worker.wait(1500):
+                from .thread_guard import orphan_thread
+                orphan_thread(self._worker)
             self._worker = None

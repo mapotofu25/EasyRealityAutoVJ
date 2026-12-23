@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 r"""打包 erlib 独立小软件（DJ 端曲库分析器）。
 
 ## 体积的关键一招
@@ -33,9 +33,12 @@ OUT_NAME = "ERLIB曲库分析"
 
 # ★ 2026-10-30「大砍刀」：曲风模型（discogs）已删除 ⇒ 只带节拍模型。
 #   `_model_datas()` 对不存在的目录只打警告，但留着会让每次打包都刷一行"不存在"。
-_MODELS = ("beat_this",)
+_MODELS = ("beat_this", "build_voice")
 
 _HIDDEN = [
+    "scan_grid", "scan_core", "scan_versions", "erlib.dj2106.scan16",
+    "erlib.dj809.runtime", "erlib.auto_build", "erlib.build_classifier",
+    "erlib.drop_dip", "erlib.vocal_features",
     "erlib", "erlib.format", "erlib.scanner", "erlib.app", "erlib.transfer",
     "erlib.cover",
     # ★ 2026-10-27：详情页对话框 —— app.py 里 `_open_detail` 是**函数内延迟 import**
@@ -112,6 +115,12 @@ def _model_datas():
             dest = os.path.join("assets", "models", rel)
             for fn in fns:
                 out.append((os.path.join(dirpath, fn), dest))
+    for package, count in (("dj809", 7), ("dj2106", 4)):
+        folder = os.path.join(SRC, "erlib", package)
+        weights = sorted(fn for fn in os.listdir(folder) if fn.endswith(".npz"))
+        if len(weights) < count:
+            raise FileNotFoundError(folder)
+        out.extend((os.path.join(folder, fn), "erlib/" + package) for fn in weights)
     # Shipped 6-class phrase-type model (numpy-only runtime; ~8 KB).
     local = os.path.join(SRC, "models")
     if os.path.isdir(local):

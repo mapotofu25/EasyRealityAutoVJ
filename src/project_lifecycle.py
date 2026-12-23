@@ -18,7 +18,9 @@ def recover_active_project(store, state):
     if not isinstance(active, dict):
         return state
     try:
-        read_project(active["path"])
+        doc = read_project(active["path"], allow_legacy=True)
+        if active.get("id") and active["id"] != doc["id"]:
+            raise ValueError("Project identity changed")
         return state
     except (OSError, ValueError, KeyError):
         pass
@@ -30,7 +32,7 @@ def recover_active_project(store, state):
     box.addButton(QMessageBox.Cancel)
     box.exec()
     if box.clickedButton() == locate:
-        path, _ = QFileDialog.getOpenFileName(None, T("打开工程…"), "", "EasyReality (*.eravjproject)")
+        path, _ = QFileDialog.getOpenFileName(None, T("打开工程…"), "", "Easy Reality AutoVJ (*.eravjproject)")
         if not path:
             raise InterruptedError("Project recovery cancelled")
     elif box.clickedButton() == default:
@@ -41,7 +43,7 @@ def recover_active_project(store, state):
             write_project(path, split_state(DEFAULTS).project, name="Default")
     else:
         raise InterruptedError("Project recovery cancelled")
-    document = read_project(path)
+    document = read_project(path, allow_legacy=True)
     from data_schema import split_state, join_state
     parts = split_state(state)
     parts.project, parts.devices = document["project"], {}
@@ -57,7 +59,7 @@ def finish_request(app, window, request, application_lock, legacy_lock=None):
     suite = QLockFile(str(data_root() / "erlib.lock"))
     try:
         if not suite.tryLock(0):
-            raise ValueError(T("请先关闭 ERLIB 曲库工具，再管理数据。"))
+            raise ValueError(T("请先关闭 Easy Reality Library，再管理数据。"))
         if request["kind"] == "open":
             state = window.cfg.projects.activate(window.cfg.data, Path(request["path"]))
             window.cfg._store.save(state)

@@ -808,6 +808,7 @@ def ingest_sheet(cfg, db, pkg_path) -> dict:
             pending += 1
             fp_songs[fp_id] = {
                 "song_id": int(song_id),
+                "file_md5": tr.get("file_md5") or "",
                 "title": tr["title"],
                 "artist": tr["artist"],
                 "duration": float(tr["duration"]),
@@ -1003,7 +1004,7 @@ class _Job:
                 # ★★ 2026-10-30（用户：「导入 时给个弹窗提示？」）：灌库之后立刻做一次
                 #   **指纹内容对账**，算出"这张码表里哪些歌本机曲库已经有"。
                 #   为什么必须在这个后台线程里：读包 + 查库 1~2 秒/首
-                #   （实测 4 首 5.8 秒），放 GUI 线程会把界面冻住。
+                #
                 #   结果写进 `result["same"]`（fp_id → 本机路径）+ `same_tracks`（明细），
                 #   由 `cue_page._fp_poll` 在主线程弹窗。
                 try:

@@ -137,7 +137,7 @@ class BpmAnchor(threading.Thread):
         if st.analysis_epoch != self._epoch or st.silent_sec >= 3.0:
             return False, ""
         req = float(getattr(st, "anchor_req", 0.0) or 0.0)
-        # ★ 必须接近满窗（95%）：短窗会算出另一个 BPM（实测 20s→152 / 30s→190）
+        #
         ready = self._filled >= int(self.win_sec * self.sr * 0.95)
         if not ready:
             stages = (8.0, 12.0, 20.0)

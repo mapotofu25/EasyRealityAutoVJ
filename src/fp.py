@@ -212,7 +212,7 @@ def _hashes(peaks):
     """峰对 → [(hash, offset)]。
 
     ⚠⚠ **不要改这里的哈希算法**：换了就等于换指纹格式，用户库里 1421 首得整库重扫
-    （`FP_SCHEMA_VERSION` 会检测到并清空 fingerprints 表）。所以下面只做
+    （`FP_SCHEMA_VERSION` 会检测到并归档旧 fingerprints 表）。所以下面只做
     「输出逐字节相同」的加速：
       · `f1 // FREQ_QUANT` 提到内层循环外（原来每对峰都重算一次）；
       · `b"%d|%d|%d" % (...)` 直接产 bytes，省掉 str→encode 的一次分配；
@@ -399,6 +399,11 @@ class FingerprintDB:
     def __init__(self, path):
         # check_same_thread=False：指纹库在主线程创建、识别线程读取（扫描建库在后台线程写）
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
+        try:
+            self._prepare_schema()
+        except Exception:
+            self.conn.close()
+            raise
         # ★★ 2026-11-11（用户：识别要十几秒）：指纹库 3.5M 行 / ~300MB，
         #   SQLite 默认只有 2MB 页缓存（PRAGMA cache_size=-2000）且 mmap=0，
         #   现场 5~10 路视频同时读盘时，一次 4.5s 窗的随机 hash 查询会被拖到几秒。
@@ -428,24 +433,36 @@ class FingerprintDB:
         #   None = 不限制（兼容旧行为 / 单元测试）。
         self.allowed = None
         self._scan_orig_sync = None
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS fingerprints ("
-            "hash TEXT NOT NULL, song_id INTEGER NOT NULL, offset INTEGER NOT NULL)")
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_hash ON fingerprints(hash)")
-        # ★ 2026-09-26：`add_song` 里的 `DELETE FROM fingerprints WHERE song_id=?`
-        #   原先**没有 song_id 索引** ⇒ 每次都是全表扫描，库越大越慢
-        #   （实测：2M 行 0.15s → 24M 行 1.1s，而扫描时**每一首歌**都要付这个成本）。
-        #   加上索引后按 song_id 直接定位。`IF NOT EXISTS` 幂等：老库只在第一次补建
-        #   （大库补建可能花几秒~几十秒，但发生在**扫描线程**里，不影响界面与演出）。
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_song ON fingerprints(song_id)")
-        # 指纹算法版本：参数/峰值检测变了 → 旧指纹不兼容，自动清库强制重扫
-        stored = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if stored != FP_SCHEMA_VERSION:
-            self.conn.execute("DELETE FROM fingerprints")
-            self.conn.execute(f"PRAGMA user_version={FP_SCHEMA_VERSION}")
-        self.conn.commit()
+
+    def _prepare_schema(self):
+        # Keep normal opens cheap. Migrate incompatible fingerprints transactionally,
+        # before WAL setup, without exposing a half-migrated DB to a second writer.
+        db = self.conn
+        stored = db.execute("PRAGMA user_version").fetchone()[0]
+        if not 0 <= stored <= FP_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported fingerprint database version: {stored}")
+        with db:
+            if stored < FP_SCHEMA_VERSION:
+                db.execute("BEGIN IMMEDIATE")
+                stored = db.execute("PRAGMA user_version").fetchone()[0]
+                if not 0 <= stored <= FP_SCHEMA_VERSION:
+                    raise ValueError(f"Unsupported fingerprint database version: {stored}")
+                exists = db.execute("SELECT 1 FROM sqlite_master "
+                                    "WHERE type='table' AND name='fingerprints'").fetchone()
+                if stored < FP_SCHEMA_VERSION and exists and db.execute(
+                        "SELECT 1 FROM fingerprints LIMIT 1").fetchone():
+                    # No DROP TABLE or overwrite. A colliding archive aborts the transaction.
+                    db.execute(f"ALTER TABLE fingerprints RENAME TO fingerprints_legacy_v{stored}")
+                    for index in ("idx_hash", "idx_song"):
+                        if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                                      "AND name=? AND tbl_name=?",
+                                      (index, f"fingerprints_legacy_v{stored}")).fetchone():
+                            db.execute(f"DROP INDEX {index}")
+                db.execute(f"PRAGMA user_version={FP_SCHEMA_VERSION}")
+            db.execute("CREATE TABLE IF NOT EXISTS fingerprints ("
+                       "hash TEXT NOT NULL, song_id INTEGER NOT NULL, offset INTEGER NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_hash ON fingerprints(hash)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_song ON fingerprints(song_id)")
 
     def add_song(self, song_id, sig, sr, commit=True, hashes=None, want_sig=False):
         """把一首歌的指纹入库。返回**入库行数**；`want_sig=True` 时返回 `(行数, 签名)`。
@@ -464,7 +481,7 @@ class FingerprintDB:
                          就拿 `int`，行为与改动前**逐值一致**。
         """
         # 重扫时先删该曲旧指纹，防止库膨胀、匹配变慢（DELETE+INSERT 同一隐式事务）
-        # ★ `idx_song` 索引让这条 DELETE 从"全表扫描"变成按索引定位（2026-09-26 实测 0.000s）。
+        #
         self.conn.execute("DELETE FROM fingerprints WHERE song_id=?", (song_id,))
         hs = hashes if hashes is not None else fingerprint_audio(sig, sr)
         rows = [(h, song_id, off) for h, off in hs]
@@ -570,7 +587,7 @@ class FingerprintDB:
                 #   它把真实位置（182 票）挤掉 ⇒ `raw` 在 29/34/1 之间跳 ⇒
                 #   电荷条的"每拍 +0.5s"判据永远不成立 ⇒ 永不确认。
                 #   判据取 `max(3, 全局最高票 × 10%)`：
-                #     · 同一段音频在歌里出现两次 ⇒ 两处票数同量级（实测 35 vs 58 = 60%）
+                #
                 #       ⇒ 仍然会被选中，**原有"防重复段落挑错位置"的能力不受影响**；
                 #     · 纯噪声候选只有 1~3 票 ⇒ 被拒 ⇒ 退回全局众数（等于没有 hint）。
                 #   ⚠ 早先 QA 结论是"投票比区分不了 hint 正确但弱 / hint 错误"——
@@ -628,6 +645,7 @@ class FingerprintDB:
         #   单曲的 (qoff, dboff)）。只是一个 list 引用，零拷贝、零计算。
         self.last_hs = hs
         if not hs:
+            self.last_song_votes = {}
             self.last_hit_rate = 0.0
             self.last_song_best = {}
             self.last_global_song = -1
@@ -646,7 +664,7 @@ class FingerprintDB:
         # ★ 2026-10-25：**命中哈希率**（有多少查询哈希在库里出现过，不看白名单）。
         #   为什么要它：DJ 混音视频里的歌常被 beatmatch 调速（保留音高、只改速度），
         #   谱峰频率不变 ⇒ 哈希照样命中，但**位置整体漂移** ⇒ 单对齐票被打散、
-        #   过不了「单点 ≥80」的门槛。命中率高（实测 85~91%）说明"库里就是这段录音"，
+        #
         #   这比单点票更可靠地区分「同一首歌被变速」与「另一首相似的歌」。
         seen = set()
         # 批量 IN 查询（分块避开 SQLite 999 变量上限）

@@ -23,7 +23,7 @@
 
 from __future__ import annotations
 
-import json
+from ercue.model.sheet_session import SheetSession
 import logging
 import os
 import tempfile
@@ -34,19 +34,27 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QMainWindow, QMenu,
-    QPlainTextEdit, QPushButton, QSlider, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QSlider, QSplitter, QVBoxLayout, QWidget,
 )
 
 from ercue import config as app_config
-from ercue.audio.player import AudioPlayer, BLOCK_SEC as AUDIO_BLOCK_SEC
+from ercue.audio.player import AudioPlayer
+from .transport import TransportMixin
+from .display import DisplayMixin
+from .export_fingerprints import FingerprintExportMixin
+from .workspace import AUTOSAVE_DEBOUNCE_MS, WorkspaceMixin
 from ercue.media import probe, thumbs
+from ercue.model import package_assets
+from concurrent.futures import CancelledError
+from copy import deepcopy
 from ercue.model import ercue_io, precheck, session_store, units
-from ercue.model import fp_pack                       # ★ 指纹包格式（fp/<fp_id>.bin）
 from ercue.model.cuesheet import (
     CompLayer, Composition, CueItem, CueSheet, Identity, MediaRef, TrackEntry,
     reconcile_item_timing,
 )
 from ercue.model.timeline import CueRuntime
+from ercue.ui.av_sync import SyncMixin
+from ercue.ui.batch_sync import BatchMixin, TITLE as PAIR_TITLE
 from . import dialogs, theme
 from . import identity_scan                            # ★ 哈希序列缓存 / 导出补算共用实现
 from .identity_scan import IdentityScanWorker
@@ -55,8 +63,9 @@ from .media_probe import MediaProbeWorker
 from .panels import MediaPanel, PkgPanel, TrackPanel
 from .preview import PreviewCanvas
 from .props_panel import PropsPanel
-from .section_stack import SectionStack, make_tabs, wrap_scroll
+from .section_stack import SectionStack, wrap_scroll
 from .timeline_widget import CueTimeline, mmss
+from .. import PRODUCT_NAME
 from .thread_guard import orphan_thread
 
 log = logging.getLogger("ercue.ui.window")
@@ -76,12 +85,12 @@ def _app_version() -> str:
         return "0.0.0-dev"
 
 
-APP_VERSION = (_app_version()) + "-RC4"
+APP_VERSION = _app_version()
 
-# ★ 2026-11-26：对外产品版本（1.3 正式版）。`APP_VERSION` 继续保留构建日期号，
+# 兼容比较使用构建日期，产品版本单独展示。
 #   供 `.ercue` 的 min_app_version 兼容比较使用；窗口标题/关于只显示这个。
-PRODUCT_VERSION = "1.3 正式版"
-UNDO_CAP = 50
+PRODUCT_VERSION = "1.6"
+
 # 滑杆 seek 防抖：拖动停止这么久之后才真正给音频重定位一次（P1，避免每帧重启音频）
 SEEK_DEBOUNCE_MS = 100
 # ★ 导出包内缩略图（`thumbs/<clip_id>.png`，与演出端约定：PNG、长边 ≤256、保留 alpha）
@@ -89,7 +98,7 @@ THUMB_EXPORT_SIDE = 256          # 首选长边（单张一般 20~80KB）
 THUMB_EXPORT_SIDE_SMALL = 128    # 总量超限时的降级长边
 THUMB_EXPORT_MAX_BYTES = 8 * 1024 * 1024   # 缩略图总量上限（超过就降级，别撑爆包）
 # ★ T02（#5）自动保存：编辑停顿 1.5s 落一次盘；另有 30s 安全网兜底（见 `_flush_autosave`）。
-AUTOSAVE_DEBOUNCE_MS = 1500
+
 AUTOSAVE_SAFETY_MS = 30000
 
 # ==========================================================================
@@ -211,58 +220,6 @@ def _scan_media_index(root, max_depth=SCAN_MAX_DEPTH) -> dict:
 # ==========================================================================
 # 一张码表 = 一个 session（架构方案 §3.3）
 # ==========================================================================
-class SheetSession:
-    """一张码表的全部状态：模型 + 素材目录 + dirty + 撤销栈 + 素材路径映射。
-
-    **不 import Qt**，纯数据容器；切换码表只是换 `current_key`，不拼装字段。
-    """
-
-    def __init__(self, key, sheet, media_dir=""):
-        self.key = key
-        self.sheet = sheet
-        self.dir = media_dir
-        self.dirty = False
-        self.undo = []                 # [json 快照]，上限 UNDO_CAP
-        self.redo = []
-        self.media_paths = {}          # clip_id -> 磁盘路径
-        self.track_audio = {}          # 曲目 index -> 音频文件路径（导入音频时记下）
-        # ★ T07（需求 11）：素材音轨波形数据 `{clip_id: WaveformData}`（**session 级缓存**，
-        #   切码表各自独立；由 `window._ensure_clip_waves` 后台按需填充，重复开关不重算）
-        self.clip_waves = {}
-        self.backing_path = ""         # 导入/另存后的 .ercue 路径（导出默认落点）
-        self.ti = 0                    # ★ B3：快照里要一并保存的"当前曲目下标"
-
-    def snapshot(self, ti=None) -> str:
-        """内部状态快照（**秒**坐标）—— 撤销栈专用，绝不用文件形态（§3.5）。
-
-        ★ B3：除 `sheet` 外，**还把"当前曲目下标 + 音频/素材映射"一起快照** ——
-        否则撤销后当前曲目会被打回第 1 首，且撤销后音频映射 / 身份会不同步。
-        """
-        return json.dumps({
-            "sheet": self.sheet.to_state_dict(),
-            "ti": int(ti if ti is not None else getattr(self, "ti", 0) or 0),
-            "track_audio": {str(k): str(v) for k, v in (self.track_audio or {}).items()},
-            "media_paths": {str(k): str(v) for k, v in (self.media_paths or {}).items()},
-        }, ensure_ascii=False)
-
-    def load_snapshot(self, snap):
-        """从快照恢复。**兼容旧格式**（只含裸 `sheet` 的旧快照照常能恢复）。"""
-        try:
-            d = json.loads(snap)
-        except (TypeError, ValueError):
-            log.warning("快照解析失败，忽略：%r", str(snap)[:64])
-            return
-        if isinstance(d, dict) and "sheet" in d:
-            self.sheet = CueSheet.from_state_dict(d.get("sheet"))
-            self.ti = max(0, int(d.get("ti") or 0))
-            ta = d.get("track_audio")
-            if isinstance(ta, dict):
-                self.track_audio = {int(k): str(v) for k, v in ta.items()}
-            mp = d.get("media_paths")
-            if isinstance(mp, dict):
-                self.media_paths = {str(k): str(v) for k, v in mp.items()}
-        else:
-            self.sheet = CueSheet.from_state_dict(d)   # 旧格式（裸 sheet 快照）
 
 
 # ==========================================================================
@@ -308,15 +265,41 @@ UI_LEN_EPS = 0.006
 # ==========================================================================
 # 主窗口
 # ==========================================================================
-class MainWindow(QMainWindow):
+def _sheet_icon():
+    """顶栏码表菜单的叠层图标。"""
+    from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+    pix = QPixmap(64, 64)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(theme.c("accent2")), 5, Qt.SolidLine, Qt.RoundCap))
+        for y in (18, 30, 42):
+            painter.drawLine(6, y, 32, y + 12)
+            painter.drawLine(32, y + 12, 58, y)
+        painter.drawLine(6, 18, 32, 6)
+        painter.drawLine(32, 6, 58, 18)
+    finally:
+        painter.end()
+    return QIcon(pix)
+
+
+class TransportButton(QPushButton):
+    """保留播放状态符号接口，绘制中文标签以适配缺少媒体符号的字体。"""
+
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        option.text = {"▶": "播放", "⏸": "暂停"}.get(option.text, option.text)
+
+
+class MainWindow(BatchMixin, SyncMixin, DisplayMixin, WorkspaceMixin, FingerprintExportMixin, TransportMixin, QMainWindow):
     def __init__(self, parent=None, *, restore_workspace=True, autosave=True):
         """`restore_workspace=False` ⇒ 不恢复自动保存（测试隔离）；`autosave=False` ⇒ 关自动保存。
         环境变量 `ERCUE_NO_AUTOSAVE=1` 也会全关（P0 测试隔离）。
         """
         super().__init__(parent)
-        self.setWindowTitle("EasyRealityCue —— DJ 码表编排编辑器 · %s"
-                            % PRODUCT_VERSION)
-        self.resize(1240, 800)
+        self.setWindowTitle(f"{PRODUCT_NAME} —— DJ 码表编排编辑器 · {PRODUCT_VERSION}")
+
         self.setStyleSheet(theme.stylesheet())
         # ★★ 2026-11-03 03:56（用户：「鼠标悬停在选项上滚轮会调整选项，经常误操作，去掉」）：
         #   装**一次**应用级滚轮护栏 —— 组合框 / 数字框 / 滑条不再被滚轮改值，
@@ -379,7 +362,16 @@ class MainWindow(QMainWindow):
         self._autosave_safety.setInterval(AUTOSAVE_SAFETY_MS)
         self._autosave_safety.timeout.connect(self._flush_autosave)
 
+        self._duration_cache = {}
+        self._wave_targets = {}
+        self._view_target = None
+        self._save_error = False
         self._build()
+        self._init_sync()
+        self._init_display()
+        self._probe_refresh = QTimer(self)
+        self._probe_refresh.setSingleShot(True)
+        self._probe_refresh.timeout.connect(self._finish_probe_batch)
         self._wire()
         # ★ T02：恢复上次工作区；**失败/为空不阻断**（回落新建一张空码表）。
         restored = self._restore_workspace() if (self._restore_workspace_wanted
@@ -393,9 +385,9 @@ class MainWindow(QMainWindow):
         self._play_timer.setInterval(33)
         # ★ 帧率修复（本文件最关键的一行）：QTimer **默认是 `Qt.CoarseTimer`**，在 Windows 上
         #   受系统定时器精度（默认 15.625ms）量化 ⇒ `setInterval(33)` 实际被抬到 ~46.9ms，
-        #   行走带只跑到 **21 Hz**（实测 21.0Hz，且与负载无关）——于是"播放头的有效推进"
+        #
         #   只有 21 次/秒，预览里视频**肉眼就是 21fps**，用户报的"帧率非常低"正是它。
-        #   改 `Qt.PreciseTimer` 后实测 30.0Hz（33→30.0 / 30→33.3 / 16→62.3）。
+        #
         #   ⚠ 位置精度不受影响：本计时器只决定**采样频率**，位置本身仍按音频/挂钟真实时间算。
         self._play_timer.setTimerType(Qt.PreciseTimer)
         self._play_timer.timeout.connect(self._play_tick)
@@ -412,30 +404,42 @@ class MainWindow(QMainWindow):
         self._audio_poll.timeout.connect(self._poll_audio_ready)
 
         self._refresh_all()
+        if restored:
+            self._preload_audio()
 
     # ==================================================================
     # 构建
     # ==================================================================
     def _build(self):
+        from PySide6.QtWidgets import QSizePolicy
         root = QWidget()
         self.setCentralWidget(root)
         v = QVBoxLayout(root)
-        v.setSpacing(4)
+        v.setSpacing(7)
 
         # ---------- 顶栏 ----------
         top = QHBoxLayout()
-        top.addWidget(QLabel("当前码表："))
-        self.cb_sheet = QComboBox()
-        self.cb_sheet.setMinimumWidth(220)
-        top.addWidget(self.cb_sheet)
-        self.btn_pkg = QPushButton("码表 ▾")
+        self.btn_pkg = QPushButton(_sheet_icon(), "码表")
+        self.btn_pkg.setObjectName("sheetMenu")
         self.btn_pkg.setMenu(self._pkg_menu())
         top.addWidget(self.btn_pkg)
+        self.cb_sheet = QComboBox()
+        self.cb_sheet.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_sheet.setMinimumContentsLength(10)
+        self.cb_sheet.setMinimumWidth(220)
+        top.addWidget(self.cb_sheet)
+        self.cb_sheet.setAccessibleName("当前码表")
         top.addSpacing(10)
         self.btn_undo = QPushButton("撤销")
         top.addWidget(self.btn_undo)
         self.btn_redo = QPushButton("重做")
         top.addWidget(self.btn_redo)
+        top.addSpacing(8)
+        self.btn_pair = QPushButton(PAIR_TITLE)
+        self.btn_pair.setObjectName("audioImport")
+        self.btn_pair.setToolTip("按视频原声匹配整张码表，自动放入空时间轴。已有编排会跳过，支持整批撤销。")
+        self.btn_pair.clicked.connect(self._batch_pair)
+        top.addWidget(self.btn_pair)
         # ★ 2026-11-03：左侧四段的一键展开 / 收起（默认全展开；收起来才回到"省地方"的用法）
         top.addSpacing(8)
         self.btn_sec_expand = QPushButton("展开全部")
@@ -445,16 +449,19 @@ class MainWindow(QMainWindow):
         self.btn_sec_collapse.setToolTip("把四段都收起，只留标题条（再点标题条可单独展开）")
         top.addWidget(self.btn_sec_collapse)
         top.addStretch(1)
+        self.save_state = QLabel("等待保存" if self._autosave_enabled else "自动保存已关闭")
+        self.save_state.setToolTip("工作区仅保存在本机。要在 Easy Reality AutoVJ 中演出，请先导出码表。")
+        top.addWidget(self.save_state)
+        top.addSpacing(8)
         # ★ 需求 6：顶栏**右上角**独立「导出」入口（裁定=双入口，保留「码表▾ / ① 码表包」原入口）
         #   ★ T02（#8）：文案明确为「导出当前码表」+ **视觉强调**（强调色底 + 加粗）
         self.btn_export = QPushButton("导出当前码表")
-        self.btn_export.setToolTip("把当前码表导出（另存）为 .ercue；"
-                                   "与「码表▾ / ① 码表包」的导出是同一个动作")
+        self.btn_export.setToolTip("把码表和素材保存为 .ercue 文件，供 Easy Reality AutoVJ 导入。")
         _ac = theme.c("accent")
         self.btn_export.setStyleSheet(
-            "QPushButton{background:%s;color:#10231c;font-weight:bold;padding:5px 14px;"
+            "QPushButton{background:%s;color:white;font-weight:bold;padding:5px 14px;"
             "border:1px solid %s;border-radius:4px;}"
-            "QPushButton:hover{background:%s;}"
+            "QPushButton:hover{background:%s;color:#10231c;}"
             "QPushButton:disabled{background:#3a3a3a;color:#8a8a8a;font-weight:normal;}"
             % (_ac, _ac, theme.c("accent2")))
         top.addWidget(self.btn_export)
@@ -463,7 +470,8 @@ class MainWindow(QMainWindow):
         # ---------- 状态行 ----------
         self.lbl_state = QLabel("")
         self.lbl_state.setStyleSheet("color:%s;font-size:11px;" % theme.c("fg_dim"))
-        v.addWidget(self.lbl_state)
+        self.lbl_state.setMinimumWidth(0)
+        self.lbl_state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         # ---------- 主区 ----------
         # ★★ 2026-11-03 01:42（用户）：**整窗两栏**
@@ -471,8 +479,8 @@ class MainWindow(QMainWindow):
         #     时间轴 / 片段属性 / 预览 占右边一块」
         #   ⇒ 外层 `hsplit`（左列 | 右块），右块内部再 `vsplit`（预览 / 时间轴 / ④）。
         #   ⚠ 与旧布局的区别：时间轴**不再整窗通宽**，它只在右块里。
-        hsplit = QSplitter(Qt.Horizontal)
-        vsplit = QSplitter(Qt.Vertical)
+        self.hsplit = hsplit = QSplitter(Qt.Horizontal)
+        self.vsplit = vsplit = QSplitter(Qt.Vertical)
 
         # ★★ 2026-11-03（用户：「把那四个折叠起来内容给它展开」）：
         #   原来是 QTabWidget —— 一次只显示一块，另外三块等于折叠在标签后面。
@@ -483,17 +491,13 @@ class MainWindow(QMainWindow):
         self.tabs = SectionStack()
         self.pkg_panel = PkgPanel()
         self.track_panel = TrackPanel()
+        self.track_panel.info_toggle.setChecked(False)
+        self.track_panel.lst.setObjectName("songs")
         self.media_panel = MediaPanel()
         self.props_panel = PropsPanel()
-        # ★★ 2026-11-03 02:08（用户：「把码表包和曲目还是改成一开始那种，
-        #   点击上方栏目然后切换的样子」）：**合并成一段 + 段内页签**。
-        #   —— 上一版是段内上下并排，两个都要占高度；页签一次只显示一个，
-        #     同样是 560px，单个面板能拿满，不再互相挤压。
-        #   曲目那块是表单（信息十几行），包滚动区，窗口矮时自己滚。
-        _pk_tk = make_tabs([(self.pkg_panel, "① 码表包", False),
-                            (self.track_panel, "② 曲目", True)])
-        self.tabs.add_section(_pk_tk, "① 码表包 / ② 曲目", default_h=560)
-        self.tabs.add_section(self.media_panel, "③ 素材", default_h=420)
+        self.tabs.add_section(self.pkg_panel, "① 码表包", default_h=230)
+        self.tabs.add_section(self.track_panel, "② 曲目", default_h=410)
+        self.tabs.add_section(self.media_panel, "③ 素材", default_h=340)
         # ★ 2026-11-03：四段竖排后每段只有 90~200px，面板顶部那段 onboarding 说明
         #   （3 行）会把列表挤到只剩一行（截图实测：① 只剩一条「sheet2」、③ 连缩略图都没有）。
         #   ⇒ 说明文字**保留**（仍在 `lbl_how.text()` 里，自检脚本靠它断言），
@@ -502,8 +506,6 @@ class MainWindow(QMainWindow):
             _lb = getattr(_p, "lbl_how", None)
             if _lb is None:
                 continue
-            # ⚠ 索引用 `indexOf` 动态取：①② 合并后 track_panel 也属于第 0 段，
-            #   写死 enumerate 的下标会把 tooltip 挂到错的段上。
             _i = self.tabs.indexOf(_p)
             if _i >= 0:
                 _tip = self.tabs._secs[_i].header.toolTip()
@@ -513,35 +515,66 @@ class MainWindow(QMainWindow):
         hsplit.addWidget(self.tabs)
 
         # 右上：节目监视器 + 传输条
-        prevw = QWidget()
+        self.preview_area = prevw = QWidget()
         pv = QVBoxLayout(prevw)
         pv.setContentsMargins(0, 0, 0, 0)
-        pv.setSpacing(4)
+        pv.setSpacing(7)
         ph = QHBoxLayout()
         # ★ T02（#11）：预览标签**显示当前码表名**（`码表预览 —— <名>`），随切换/改名更新
         self.lbl_preview = QLabel(self._preview_label())
-        self.lbl_preview.setStyleSheet("font-weight:bold;")
-        ph.addWidget(self.lbl_preview)
-        ph.addStretch(1)
+        self.lbl_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_preview.setMinimumWidth(90)
+        self.lbl_preview.setObjectName("section")
+        ph.addWidget(self.lbl_preview, 1)
+        ph.addSpacing(4)
+        self.format_label = QLabel()
+        self.format_label.setObjectName("format")
+        ph.addWidget(self.format_label)
         pv.addLayout(ph)
         self.preview = PreviewCanvas()
+        self.guide = QWidget(self.preview)
+        self.guide.setObjectName("emptyGuide")
+        guide = QVBoxLayout(self.guide)
+        guide.setSpacing(10)
+        guide.addStretch(1)
+        self.guide_title = QLabel()
+        self.guide_title.setObjectName("guideTitle")
+        self.guide_tip = QLabel()
+        self.guide_tip.setObjectName("guideTip")
+        self.guide_tip.setWordWrap(True)
+        for label in (self.guide_title, self.guide_tip):
+            label.setAlignment(Qt.AlignCenter)
+            guide.addWidget(label)
+        self.guide_action = QPushButton()
+        self.guide_action.setObjectName("guideAction")
+        self.guide_action.clicked.connect(self._next_step)
+        guide.addWidget(self.guide_action, 0, Qt.AlignCenter)
+        guide.addStretch(1)
+        overlay = QVBoxLayout(self.preview)
+        overlay.setContentsMargins(0, 0, 0, 0)
+        overlay.addWidget(self.guide)
+        overlay.setSizeConstraint(QVBoxLayout.SetNoConstraint)
         pv.addWidget(self.preview, 1)
         bot = QHBoxLayout()
-        self.btn_rew = QPushButton("⏮")
-        self.btn_rew.setFixedWidth(34)
+        self.btn_rew = QPushButton("归零")
+        self.btn_rew.setFixedWidth(56)
         self.btn_rew.setToolTip("回到开头")
         bot.addWidget(self.btn_rew)
-        self.btn_play = QPushButton("▶")
-        self.btn_play.setFixedWidth(42)
+        self.btn_play = TransportButton("▶")
+        self.btn_play.setObjectName("play")
+        self.btn_play.setFixedWidth(82)
+        self.btn_play.setToolTip("播放或暂停预览")
+        self.btn_play.setAccessibleName("播放或暂停预览")
         bot.addWidget(self.btn_play)
         self.chk_loop = QCheckBox("循环")
         bot.addWidget(self.chk_loop)
-        bot.addWidget(QLabel("位置"))
+        bot.addSpacing(4)
         self.sld = QSlider(Qt.Horizontal)
         self.sld.setRange(0, 100)
         bot.addWidget(self.sld, 1)
         self.lbl_pos = QLabel("0:00（0.0 秒）")
         self.lbl_pos.setMinimumWidth(130)
+        self.lbl_pos.setObjectName("clock")
         bot.addWidget(self.lbl_pos)
         self.lbl_total = QLabel("总长 0:00")
         self.lbl_total.setStyleSheet("color:%s;font-size:11px;" % theme.c("fg_dim"))
@@ -549,7 +582,8 @@ class MainWindow(QMainWindow):
         pv.addLayout(bot)
         # ★★ 2026-11-03 01:44（用户）：**预览中上 | 属性右上 / 时间轴下方**
         #   「素材属性放到右上角，时间放到右下角和中间，预览放到正中间上面」
-        toprow = QSplitter(Qt.Horizontal)
+        self.toprow = toprow = QSplitter(Qt.Horizontal)
+        toprow.setChildrenCollapsible(False)
         toprow.addWidget(prevw)
 
         # 下：时间轴（全宽）+ 工具条
@@ -560,14 +594,22 @@ class MainWindow(QMainWindow):
         # ★ T02（#7）：**已去掉「放大 / 缩小」两个按钮** —— 时间轴缩放改由
         #   `Ctrl+滚轮`（见 `timeline_widget` 的滚轮处理）承担，工具条只留"层"相关操作。
         #   ⚠ 同步改了 `tools/_t03_verify.py` / `brand/ui_audit/_walk_ui_audit.py` 里对这两个按钮的引用。
-        self.btn_add_layer = QPushButton("＋ 层")
+        title = QLabel("时间轴")
+        title.setObjectName("section")
+        bar.addWidget(title)
+        self.btn_add_layer = QPushButton("＋ 图层")
         bar.addWidget(self.btn_add_layer)
         self.btn_del_layer = QPushButton("删除层")
         bar.addWidget(self.btn_del_layer)
         bar.addStretch(1)
-        hint = QLabel("横轴 = 时间（秒）；滚轮=上下 / Shift=平移 / Ctrl=缩放 / Alt=行高")
+        self.inspector = QPushButton("④ 片段属性")
+        self.inspector.setCheckable(True)
+        self.inspector.toggled.connect(self._toggle_inspector)
+        bar.addWidget(self.inspector)
+        self.timeline_help = hint = QLabel("滚轮滚动    Shift 平移    Ctrl 缩放    Alt 行高")
         hint.setStyleSheet("color:%s;font-size:11px;" % theme.c("fg_dim"))
         bar.addWidget(hint)
+        self.btn_add_layer.setToolTip(hint.text())
         dv.addLayout(bar)
         self.timeline = CueTimeline()
         dv.addWidget(self.timeline, 1)
@@ -610,7 +652,7 @@ class MainWindow(QMainWindow):
         # ★ 2026-11-03：属性栏给到 520（面板宽 ≥ 500 才会排 2 列，见 `_reflow`）；
         #   太窄时它会自动降到 1 列并纵向滚动，不会把控件切掉。
         self.props_panel.setMinimumWidth(340)
-        toprow.setSizes([900, 520])
+        toprow.setSizes([950, 440])
         vsplit.addWidget(toprow)      # 右块上排：预览 | 属性
 
         vsplit.addWidget(down)        # 右块下：时间轴（横跨"中间 + 右下"）
@@ -618,16 +660,26 @@ class MainWindow(QMainWindow):
 
         hsplit.addWidget(vsplit)
         # 左列 420 / 右块其余；用户拖过之后以拖动结果为准
-        hsplit.setSizes([400, 1200])
+        hsplit.setSizes([360, 1240])
         # 左列三段按"谁更要地方"给默认高度（贯穿全高，每段约 300）
-        self.tabs.set_default_sizes([620, 360])
+        self.tabs.set_default_sizes([180, 310, 440])
+        self.tabs._secs[0].set_expanded(False)
+        for splitter in (hsplit, vsplit, toprow):
+            splitter.setHandleWidth(8)
         v.addWidget(hsplit, 1)
 
         # ---------- 日志 ----------
         self.txt = QPlainTextEdit()
         self.txt.setReadOnly(True)
+        self.txt.setMaximumBlockCount(2000)
         self.txt.setMaximumHeight(64)
         v.addWidget(self.txt)
+        footer = QHBoxLayout()
+        footer.addWidget(self.lbl_state, 1)
+        self.log_button = QPushButton("运行日志")
+        self.log_button.clicked.connect(self._show_log)
+        footer.addWidget(self.log_button)
+        v.addLayout(footer)
 
     def _pkg_menu(self) -> QMenu:
         m = QMenu(self)
@@ -638,6 +690,13 @@ class MainWindow(QMainWindow):
         #   （顶栏「导出当前码表」/「① 码表包 → 导出…」都走同一个 `_export_dialog`）。
         self.recent_menu = m.addMenu("打开最近")
         self._fill_recent_menu()
+        m.addSeparator()
+        m.addAction(PAIR_TITLE).triggered.connect(self._batch_pair)
+        m.addAction("指定素材目录…").triggered.connect(self._pick_media_dir_dialog)
+        m.addAction("使用教程…").triggered.connect(self._open_tutorial)
+        m.addAction("查看日志").triggered.connect(self._show_log)
+        m.addAction("展开全部面板").triggered.connect(self._expand_all_sections)
+        m.addAction("折叠全部面板").triggered.connect(self._collapse_all_sections)
         m.addSeparator()
         m.addAction("关闭").triggered.connect(self._close_sheet)
         return m
@@ -732,6 +791,7 @@ class MainWindow(QMainWindow):
         self.media_panel.pickMediaDir.connect(self._pick_media_dir_dialog)
         self.media_panel.addToTimeline.connect(self._add_media_to_playhead)
         self.media_panel.revealRequested.connect(self._reveal_media)
+        self.media_panel.replaceRequested.connect(self._replace_media_dialog)
         self.media_panel.removeRequested.connect(self.remove_media)
 
         # 属性
@@ -826,7 +886,8 @@ class MainWindow(QMainWindow):
     # ==================================================================
     def new_sheet(self, title=None, res_w=None, res_h=None) -> str:
         """新建码表。`res_w/res_h` = 画布比例（需求 1）；缺省 1920×1080（16:9）。"""
-        self._flush_autosave()                         # ★ T02：关键点强制落盘（新建前）
+        self._autosave_touch(self.current_key)
+        self._leave_context()
         identity_scan.clear_hash_cache()               # ★ C3：缓存只属于"当前这张表"
         self._key_seq += 1
         key = "sheet%d" % self._key_seq
@@ -860,14 +921,72 @@ class MainWindow(QMainWindow):
         title, res_w, res_h = got
         self.new_sheet(title, res_w, res_h)
 
+    def _leave_context(self):
+        self.preview.flush_wheel()
+        if hasattr(self, "_play_timer"):
+            self._view_target = None
+            self.inspector.setChecked(False)
+            self.media_panel.search.clear()
+            self._stop_play()
+            self._audio_poll.stop()
+            self._stop_identity_scan()
+            self._id_status = ""
+            self.timeline.set_selected("", "")
+            self._set_pos(0.0)
+
+    def _remember_view(self):
+        s = self.session
+        if s is None:
+            return
+        s.ti = self._ti
+        s.view = dict(pos=self._pos, start=self.timeline.view0, span=self.timeline.view_span,
+                      row=self.timeline.row_h, offset=self.timeline.v_off,
+                      horizontal=self.hsplit.sizes(), vertical=self.vsplit.sizes(),
+                      window=[self.normalGeometry().width(), self.normalGeometry().height()],
+                      left=list(self.tabs._pref), properties=self.props_stack._secs[0].expanded,
+                      top=self.toprow.sizes(),
+                      sections=[sec.expanded for sec in self.tabs._secs])
+
+    def _restore_view(self, layout=False):
+        v = self.session.view
+        if not v:
+            return
+        try:
+            self.timeline.set_view(float(v["start"]), float(v["span"]))
+            self.timeline.row_h = max(theme.ROW_H_MIN, min(theme.ROW_H_MAX, float(v["row"])))
+            self.timeline._set_voff(float(v["offset"]))
+            self._set_pos(min(float(v["pos"]), self.timeline_total_sec()))
+            if layout:
+                from PySide6.QtCore import QSize
+                old = v.get("window", [])
+                if len(old) == 2 and all(isinstance(n, int) and 300 < n < 20000 for n in old):
+                    preferred = QSize(*old)
+                    if QApplication.platformName() != "offscreen":
+                        preferred = preferred.boundedTo(self.screen().availableGeometry().size() - QSize(24, 54))
+                    self._adapt_controls(preferred)
+                    self.resize(preferred)
+                if len(v.get("left", [])) == self.tabs.count():
+                    self.tabs.set_default_sizes([max(1, float(n)) for n in v["left"]])
+                self.props_stack._secs[0].set_expanded(bool(v.get("properties", True)))
+                for key, widget in (("horizontal", self.hsplit), ("vertical", self.vsplit), ("top", self.toprow)):
+                    sizes = v.get(key, [])
+                    if len(sizes) == widget.count() and all(isinstance(n, int) and n > 0 for n in sizes):
+                        widget.setSizes(sizes)
+                for sec, opened in zip(self.tabs._secs, v.get("sections", [])):
+                    sec.set_expanded(bool(opened))
+                self.tabs._rebalance_soon()
+        except (TypeError, KeyError, ValueError, OverflowError):
+            self._log("视图设置无效，使用默认布局。")
+
     def _switch_to(self, key):
         if key and key in self.sessions and key != self.current_key:
-            self._flush_autosave()                     # ★ T02：切走前先落盘当前码表
-            self._stop_play()                          # 换码表先停播（音频不留线程）
+            self._autosave_touch(self.current_key)
+            self._leave_context()
             identity_scan.clear_hash_cache()           # ★ C3：缓存只属于"当前这张表"
             self.current_key = key
-            self._ti = 0
+            self._ti = min(self.session.ti, max(0, len(self.session.sheet.tracks)-1))
             self._refresh_all()
+            self._restore_view()
             self._preload_audio()                      # 预载这张码表当前曲目的音频
             self._ratio_invalidate()                   # ★ 需求1：切码表 ⇒ 画布比例跟着换
             self._log("已切到码表：%s" % self.session.sheet.title)
@@ -923,7 +1042,7 @@ class MainWindow(QMainWindow):
         #   连着弹两个只会让人烦（T02 的语义没丢，只是合并了）。
         key = self.current_key
         self._flush_autosave()
-        self._stop_play()
+        self._leave_context()
         self.audio.stop()
         identity_scan.clear_hash_cache()               # ★ C3：这张表的指纹缓存一并释放
         self.sessions.pop(key, None)
@@ -939,10 +1058,12 @@ class MainWindow(QMainWindow):
             key = "sheet%d" % self._key_seq
             self.sessions[key] = SheetSession(key, ercue_io.new_sheet("新建码表", ""))
             self.current_key = key
-        self._ti = 0
+        self._ti = min(self.session.ti, max(0, len(self.session.sheet.tracks)-1))
         self.last_import_warnings = []
-        self._flush_autosave()
         self._refresh_all()
+        self._restore_view()
+        self._preload_audio()
+        self._autosave_touch(self.current_key)
 
     # ==================================================================
     # 导入 / 导出
@@ -954,31 +1075,26 @@ class MainWindow(QMainWindow):
         if p:
             self.import_sheet(p)
 
-    @staticmethod
-    def _extract_embedded_media(path):
-        """Refresh the embedded cache before resolving media paths."""
-        import zipfile
-        if not path or not os.path.isfile(path) or not zipfile.is_zipfile(path):
-            return None
-        with zipfile.ZipFile(path) as archive:
-            if not any(n.startswith("media/") and not n.endswith("/") for n in archive.namelist()):
-                return None
-        dest = str(path) + ".media"
-        ercue_io.extract_media(path, dest)
-        return dest
+    _extract_embedded_media = staticmethod(package_assets.extract_cached)
 
     def import_sheet(self, path, media_dir=None) -> str:
         # ★ B2：先把内嵌素材解出来（否则换机打开会"全丢失"）。解压失败明确报错，但不阻断导入。
         embed_dir = None
         try:
-            embed_dir = self._extract_embedded_media(path)
+            embed_dir = self._run_bg_with_progress(
+                lambda cb: package_assets.extract_cached(path, cb), "正在读取内嵌素材", cancel=True)
+        except CancelledError:
+            self._log("已取消导入。")
+            return ""
         except Exception as e:                             # noqa: BLE001
             log.exception("解压内嵌素材失败: %s", path)
             self._log("⚠ 解压内嵌素材失败：%s: %s（素材将显示为丢失，可用「指定素材目录…」重挂）"
                       % (type(e).__name__, e))
         # 非内嵌包仍按旧行为（load 传 None），避免改变原有素材解析路径
         try:
-            sheet, info = ercue_io.load(path, media_dir=(media_dir or embed_dir))
+            sheet, info = self._run_bg_with_progress(
+                lambda cb: ercue_io.load(path, media_dir=(media_dir or embed_dir)), "正在读取码表")
+            packs = self._read_packs(sheet, path)
         except Exception as e:                         # noqa: BLE001
             log.exception("导入码表失败: %s", path)
             self._log("导入失败：%s" % e)
@@ -987,7 +1103,10 @@ class MainWindow(QMainWindow):
         key = "sheet%d" % self._key_seq
         resolved_dir = media_dir or embed_dir or (os.path.dirname(path) or "")
         sess = SheetSession(key, sheet, resolved_dir)
-        sess.backing_path = path
+        self._autosave_touch(self.current_key)
+        self._leave_context()
+        sess.fp_source = sess.backing_path = os.path.abspath(path)
+        sess.fp_packs = packs
         self.sessions[key] = sess
         self.current_key = key
         self._ti = 0
@@ -1031,10 +1150,11 @@ class MainWindow(QMainWindow):
         for m in s.sheet.media:
             p = remap.get(m.name)
             if p and os.path.isfile(p):
-                s.media_paths[m.clip_id] = os.path.abspath(p)
+                self._bind_media(m, p)
                 fixed += 1
+        if fixed:
+            self._mark_dirty()
         self._refresh_all()
-        self._rebuild_runtime()
         self._log("已重挂 %d 个素材。" % fixed)
 
     def _export_dialog(self):
@@ -1144,7 +1264,7 @@ class MainWindow(QMainWindow):
                 pass
         return out
 
-    def _run_bg_with_progress(self, fn, title):
+    def _run_bg_with_progress(self, fn, title, cancel=False):
         """在**后台线程**跑 `fn(progress_cb)`，期间显示进度条；返回 `fn` 的返回值。
 
         · ★ 绝不在 GUI 线程解码缩略图（`thumbs` 的硬契约：单个 20~120ms × N 会卡死窗口）；
@@ -1155,8 +1275,13 @@ class MainWindow(QMainWindow):
             return fn(None)
         from PySide6.QtWidgets import QProgressDialog
         box = QProgressDialog(self)
-        box.setWindowTitle("导出码表")
-        box.setCancelButton(None)                     # 不可取消：中途取消会留下半个包
+        box.setWindowTitle(PRODUCT_NAME + "  ·  " + title)
+        cancelled = threading.Event()
+        if cancel:
+            box.setCancelButtonText("取消")
+            box.canceled.connect(cancelled.set)
+        else:
+            box.setCancelButton(None)
         box.setWindowModality(Qt.ApplicationModal)
         box.setMinimumDuration(0)
         box.setAutoClose(False)
@@ -1170,19 +1295,23 @@ class MainWindow(QMainWindow):
         lock = threading.Lock()
 
         def _cb(done, total, name):
+            if cancelled.is_set():
+                raise CancelledError()
             with lock:
                 state["done"], state["total"], state["name"] = int(done), max(1, int(total)), name
 
         def _worker():
             try:
                 state["result"] = fn(_cb)
-            except Exception as e:                               # noqa: BLE001
+            except CancelledError as e:
+                state["err"] = e
+            except Exception as e:
                 log.exception("后台任务失败：%s", title)
                 state["err"] = e
             finally:
                 state["finished"] = True
 
-        th = threading.Thread(target=_worker, name="ercue-export-thumbs", daemon=True)
+        th = threading.Thread(target=_worker, name="ercue-package", daemon=True)
         th.start()
         while th.is_alive():
             with lock:
@@ -1192,8 +1321,12 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
             time.sleep(0.03)
         th.join()
+        was_cancelled = cancelled.is_set()
         box.setValue(100)
         box.close()
+        box.deleteLater()
+        if was_cancelled:
+            raise CancelledError()
         if state["err"] is not None:
             raise state["err"]
         return state["result"]
@@ -1234,211 +1367,6 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # ★ C4 曲目指纹包（`fp/<fp_id>.bin`）—— 让演出端"歌不在本机也能认出"
     # ==================================================================
-    @staticmethod
-    def _fixup_audio_path(s, idx, idt, path) -> str:
-        """**纠正 `track_audio` 的错绑**（用户 2026-10-18："为什么导出不带指纹"）。
-
-        现场根因：`track_audio` 是**按曲目序号（index）**存的，而序号会随
-        "删曲目 / 调顺序 / 重新导入"变化 ⇒ 序号一挪，映射就整体错位（实测三首曲目
-        分别指向了错的音频文件），导出时"现算签名 ≠ 码表里的 fp_id" ⇒ 指纹被跳过。
-
-        这里做**最保守的自愈**：只有在
-          · 当前路径的 basename ≠ 曲目记录的 `identity.file_name`，且
-          · 在已知目录里**确实找到了同名文件**
-        时才改用那个文件（并把 `track_audio` 一并纠正）。
-        找不到就原样返回 —— 绝不猜、绝不把"另一个版本"当成本曲目。
-        """
-        try:
-            fn = str(getattr(idt, "file_name", "") or "").strip()
-            if not fn:
-                return path
-            if path and os.path.basename(str(path)) == fn:
-                return path
-            dirs = []
-            for v in (getattr(s, "track_audio", None) or {}).values():
-                d = os.path.dirname(str(v or ""))
-                if d and d not in dirs:
-                    dirs.append(d)
-            for v in (getattr(s, "media_paths", None) or {}).values():
-                d = os.path.dirname(str(v or ""))
-                if d and d not in dirs:
-                    dirs.append(d)
-            if getattr(s, "dir", ""):
-                d = str(s.dir)
-                if d and d not in dirs:
-                    dirs.append(d)
-            for d in dirs:
-                cand = os.path.join(d, fn)
-                if os.path.isfile(cand):
-                    try:
-                        s.track_audio[int(idx)] = cand
-                    except Exception:                          # noqa: BLE001
-                        pass
-                    log.info("纠正曲目音频绑定：index=%s ⇒ %s", idx, cand)
-                    return cand
-        except Exception:                                      # noqa: BLE001
-            pass
-        return path
-
-    def _export_fp_targets(self) -> tuple:
-        """本次导出**需要带指纹**的曲目 → `(targets, n_no_id, n_no_audio)`。
-
-        `targets` = `[(曲目 index, fp_id, 音频路径), ...]`：
-          · 只取 `identity.fp_id` **非空**的曲目（`fp_id` 为空 ⇒ 包里没有它的成员名，
-            写不进去，跳过 —— 这不是错误）；
-          · `fp_id` 有、但音频路径为空/文件不在 ⇒ 归入 `n_no_audio`（算不出，不阻断导出）。
-        """
-        s = self.session
-        if s is None or s.sheet is None:
-            return [], 0, 0
-        targets, n_no_id, n_no_audio = [], 0, 0
-        for idx, te in enumerate(s.sheet.tracks or []):
-            idt = getattr(te, "identity", None)
-            fid = str(getattr(idt, "fp_id", "") or "").strip()
-            if not fid:
-                n_no_id += 1
-                continue                                   # 没有指纹 id ⇒ 无从命名成员，跳过
-            path = str(s.track_audio.get(idx) or "")
-            path = self._fixup_audio_path(s, idx, idt, path)
-            if not path or not os.path.isfile(path):
-                n_no_audio += 1
-                self._log("⚠ 曲目「%s」有指纹但找不到音频文件 ⇒ 导出时不带它的指纹"
-                          % (getattr(idt, "title", "") or getattr(idt, "file_name", "")
-                             or ("#%d" % (int(idx) + 1))))
-                continue
-            targets.append((int(idx), fid, path))
-        return targets, n_no_id, n_no_audio
-
-    def _collect_export_fp(self) -> tuple:
-        """导出前汇总指纹包 → `({fp_id: 打包字节}, 说明文字)`。
-
-        ★ 为什么要有这一步（用户原话「理论来讲 era 导入就应该要识别到」）：
-          `.ercue` 里只写 `identity.fp_id`（**16 个字符的摘要**），演出端拿它认不出音频。
-          把**完整哈希序列**（`fp_pack` 格式）带进包，演出端导入后灌进自己的指纹库
-          ⇒ 歌不在那台机器上，放歌也能认出来。
-
-        ★ 优先走**身份扫描时的内存缓存**（`identity_scan.HASH_CACHE`）：
-          命中 ⇒ 导出时直接 `pack_hashes`（几十 ms），**不重新解整曲**
-          （2.7 s/首 × N 会明显拖慢导出）。没扫过的曲目才**后台线程补算 + 进度条**
-          （`_run_bg_with_progress`，无头模式同步跑）。
-
-        ★ 失败**绝不阻断导出**：算不出的曲目只是"包里少一个成员"，提示写在日志/状态行。
-        """
-        targets, n_no_id, n_no_audio = self._export_fp_targets()
-        if not targets:
-            return {}, "", []
-
-        packs = {}
-        todo = []
-        reasons = {}          # fp_id → 为什么没算出来（给用户看，也给日志看）
-        for idx, fid, path in targets:
-            hashes = identity_scan.cached_hashes(path, fid)
-            if hashes:
-                try:
-                    blob = fp_pack.pack_hashes(hashes)
-                except Exception as e:                     # noqa: BLE001
-                    log.exception("打包指纹失败（走补算）：%s", path)
-                    self._log("⚠ 曲目「%s」的指纹打包失败：%s: %s"
-                              % (os.path.basename(path), type(e).__name__, e))
-                    blob = b""
-                if blob:
-                    packs[fid] = blob
-                    continue
-            todo.append((idx, fid, path))
-
-        if todo:
-            self._log("有 %d 首曲目的指纹还没算过 ⇒ 导出前补算（后台进行，不影响操作）…"
-                      % len(todo))
-            try:
-                got, why = self._run_bg_with_progress(
-                    lambda cb: self._compute_fp_packs(todo, cb),
-                    "正在计算 %d 首曲目的音频指纹…" % len(todo))
-            except Exception as e:                         # noqa: BLE001
-                log.exception("补算曲目指纹失败（不影响导出）")
-                self._log("⚠ 补算曲目指纹失败：%s: %s" % (type(e).__name__, e))
-                got, why = {}, {t[1]: "%s: %s" % (type(e).__name__, e) for t in todo}
-            packs.update(got or {})
-            for _idx, _fid, _p in todo:
-                if _fid not in (got or {}):
-                    reasons[_fid] = ((why or {}).get(_fid) or "未算出（原因不明）")
-
-        n_ok = len(packs)
-        n_fail = len(targets) - n_ok
-        notes = []
-        if n_fail:
-            notes.append("%d 首没带指纹" % n_fail)
-        if n_no_id:
-            notes.append("%d 首没有指纹 id（跳过）" % n_no_id)
-        note = ("（%s）" % "，".join(notes)) if notes else ""
-        failures = []
-        for idx, fid, path in targets:
-            if fid in packs:
-                continue
-            failures.append((os.path.basename(str(path or "")) or ("fp_id=%s" % fid),
-                             reasons.get(fid, "未算出（原因不明）")))
-        if n_fail:
-            self._log("⚠ 有 %d 首曲目没带指纹（演出端仍可按 md5/元信息认歌）。" % n_fail)
-        return packs, note, failures
-
-    @staticmethod
-    def _compute_fp_packs(targets, progress_cb=None) -> tuple:
-        """**后台线程**为 `targets` 逐首解码 + 算哈希 + 打包 → `{fp_id: 字节}`。
-
-        `targets` = `[(index, fp_id, 音频路径), ...]`（见 `_export_fp_targets`）。
-        每首：`identity_scan.compute_hashes()`（= 与身份扫描**完全同一条**解码/STFT 路径）
-        → 断言签名 == 码表里的 `fp_id`（音频被换过就不写，否则演出端会认错歌）
-        → `fp_pack.pack_hashes()`。
-
-        ⚠ 逐首算完**立刻丢掉 hashes**，只留打包字节（打包后约 500 KB/首，比哈希序列小得多）。
-        单首失败只记日志，**不抛、不影响其他曲目、不阻断导出**。
-        """
-        out, why = {}, {}
-        total = max(1, len(targets))
-        for i, item in enumerate(targets):
-            try:
-                _idx, fid, path = item
-            except (TypeError, ValueError):
-                continue
-            name = os.path.basename(str(path or ""))
-            if progress_cb is not None:
-                try:
-                    progress_cb(i, total, name)
-                except Exception:                          # noqa: BLE001
-                    pass
-            try:
-                hashes, sig = identity_scan.compute_hashes(path)
-                if not hashes:
-                    # ★ 必须区分"文件读不了/解码失败"与"算法问题"：`compute_hashes`
-                    #   自己不抛（返回空），所以这里要再探一次文件是否存在。
-                    _why = ("音频文件不存在" if not os.path.isfile(path)
-                            else "解码/算哈希失败（详见 ercue.log）")
-                    log.warning("补算指纹为空（跳过）：%s ⇒ %s", path, _why)
-                    why[fid] = _why
-                    continue
-                if sig != fid:
-                    # 音频文件被换过 / 与码表记录的不是同一份 ⇒ 写进去反而让演出端认错歌
-                    log.warning("指纹校验不符（码表 %s ≠ 现算 %s），不写该曲目：%s",
-                                fid, sig, path)
-                    why[fid] = "音频文件与码表记录不一致（现算 %s ≠ 码表 %s）" % (sig, fid)
-                    continue
-                blob = fp_pack.pack_hashes(hashes)
-                if blob:
-                    out[fid] = blob
-                    # ★ 顺手回填内存缓存：用户点"重试"就不用再算一遍（8 秒/首）
-                    try:
-                        identity_scan.HASH_CACHE.put(path, fid, hashes)
-                    except Exception:                      # noqa: BLE001
-                        pass
-            except Exception as e:                         # noqa: BLE001
-                log.exception("补算曲目指纹失败：%s", path)
-                why[fid] = "%s: %s" % (type(e).__name__, e)
-        if progress_cb is not None:
-            try:
-                progress_cb(total, total, "")
-            except Exception:                              # noqa: BLE001
-                pass
-        return out, why
-
     def _warn_missing_bpm(self) -> bool:
         """导出前**提示**「有曲目没填 BPM」。返回 True = 继续导出（**永远**）。
 
@@ -1468,7 +1396,6 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QMessageBox
         QMessageBox.information(self, "有曲目没填 BPM（可选）", text)
         return True
-        return False
 
     def export_sheet(self, path, force=False, embed=None) -> bool:
         """导出 `.ercue`。`force=True` 跳过弹窗（命令行 / 测试用）。
@@ -1479,6 +1406,8 @@ class MainWindow(QMainWindow):
         s = self.session
         if s is None:
             return False
+        self.preview.flush_wheel()
+        path = os.fspath(path)
         if not str(path).lower().endswith(ercue_io.EXT):
             path += ercue_io.EXT
 
@@ -1490,14 +1419,23 @@ class MainWindow(QMainWindow):
         # ② 「曲目没填 BPM」的**提示**（不是错误：不影响演出，只是没法按小节对齐）
         #    ⚠ 它**永不阻止导出**（`_warn_missing_bpm()` 恒返回 True）。
         #    `force=True` 是命令行/测试的"我就是要导"语义 ⇒ 连提示都不弹。
-        if not force:
-            self._warn_missing_bpm()
+        if not force and self._interactive and self._id_scan and self._id_scan.isRunning():
+            from PySide6.QtWidgets import QMessageBox
+            answer = QMessageBox.question(self, "正在分析歌曲", "等待当前歌曲分析完成后导出？选择否将继续检查现有指纹。",
+                                          QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+            if answer == QMessageBox.Cancel:
+                return False
+            if answer == QMessageBox.Yes and self._id_scan is not None:
+                worker = self._id_scan
+                self._run_bg_with_progress(lambda cb: worker.wait(), "正在等待音频分析")
+                QApplication.processEvents()
 
         # ③ 弹窗（只在交互模式；测试 _interactive=False 时绝不阻塞）
         # ★ 2026-11-26（用户要求）：不再提供「是否内嵌素材」的勾选；
         #   UI 导出默认把素材一起打包。`embed` 参数仅保留给测试/命令行显式覆盖。
         do_embed = True if embed is None else bool(embed)
         if self._interactive and not force:
+            self.last_import_warnings, _ = ercue_io.capability_report(s.sheet, app_version=APP_VERSION)
             decision = dialogs.ask_export(self, report, embed_default=True)
             if not decision.proceed:
                 self._log("已取消导出。")
@@ -1544,50 +1482,58 @@ class MainWindow(QMainWindow):
                 break
             _detail = "\n".join("· %s —— %s" % (n[:60], r) for n, r in fp_fail[:8])
             self._log("⚠ %d 首曲目没能带上指纹：\n%s" % (len(fp_fail), _detail))
-            if not self._interactive:
+            if not self._interactive or force:
                 break
             from PySide6.QtWidgets import QMessageBox
             _box = QMessageBox(self)
             _box.setIcon(QMessageBox.Warning)
             _box.setWindowTitle("有 %d 首曲目的指纹没算出来" % len(fp_fail))
-            _box.setText("下面这些曲目没能带上指纹，演出端在没有原音频的机器上"
-                         "就认不出它们：\n\n%s" % _detail)
-            _box.setInformativeText("「重试」只重算失败的（已成功的不会重算）；"
-                                    "「仍然导出」会生成一个不带这几首指纹的包。")
+            _box.setText("下列曲目缺少完整指纹，Easy Reality AutoVJ 可能无法自动认歌。\n\n" + _detail)
+            _box.setInformativeText("请确认后再导出。已成功的指纹会保留。")
             _b_retry = _box.addButton("重试", QMessageBox.AcceptRole)
             _b_skip = _box.addButton("仍然导出（不带指纹）", QMessageBox.DestructiveRole)
             _b_cancel = _box.addButton("取消", QMessageBox.RejectRole)
-            _box.setDefaultButton(_b_retry)
+            _box.setDefaultButton(_b_cancel)
             _box.exec()
-            if _box.clickedButton() is _b_cancel:
-                self._log("已取消导出（指纹没算出来）")
-                return False
             if _box.clickedButton() is _b_skip:
                 break
+            if _box.clickedButton() is not _b_retry:
+                self._log("已取消导出。")
+                return False
 
         # ⑥ 写包
+        stats = {}
+        snapshot = s.snapshot(self._ti)
+        frozen, paths = deepcopy(s.sheet), dict(s.media_paths)
         try:
-            ercue_io.save(s.sheet, path, media_paths=s.media_paths, embed=do_embed,
-                          app_version=APP_VERSION,
-                          generator={"tool": "EasyRealityCue", "version": PRODUCT_VERSION},
-                          thumbs=thumbs_map, fp_packs=fp_map)
+            self._run_bg_with_progress(
+                lambda cb: ercue_io.save(frozen, path, media_paths=paths, embed=do_embed,
+                    app_version=APP_VERSION, generator={"tool": PRODUCT_NAME, "version": PRODUCT_VERSION},
+                    thumbs=thumbs_map, fp_packs=fp_map, progress=cb, stats=stats),
+                "正在写入码表", cancel=True)
+        except CancelledError:
+            self._log("已取消导出，原文件保持不变。")
+            return False
         except Exception as e:                         # noqa: BLE001
             log.exception("导出失败: %s", path)
             self._log("导出失败：%s: %s" % (type(e).__name__, e))
+            if self._interactive and not force:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "导出失败", str(e))
             return False
-        s.backing_path = path
-        s.dirty = False
+        s.backing_path = os.path.abspath(path)
+        s.fp_source = s.backing_path
+        s.dirty = snapshot != s.snapshot(self._ti)
+        self._schedule_autosave()
         self.cfg.add_recent(path)
         self._fill_recent_menu()
         n_thumbs = len(thumbs_map)
         thumb_txt = ("已带 %d 张缩略图%s" % (n_thumbs, thumb_note)) if n_thumbs else "无缩略图"
         # ★ 「已带 N 首曲目的指纹」：让用户（和演出端那台机器）**看得见**认歌能力随包走
-        n_fp = len(fp_map)
-        fp_txt = ("已带 %d 首曲目的指纹%s" % (n_fp, fp_note)) if n_fp else \
-            ("没带指纹%s" % fp_note if fp_note else "没带指纹")
-        self._log("已导出：%s%s（%s；%s）"
-                  % (path, "（素材已内嵌）" if do_embed else "", thumb_txt, fp_txt))
-        # ★ 第八轮（用户反馈："导出成功没有提醒"）：日志在角落看不见 ⇒ **明确弹窗反馈**
+        count = sum(t.identity.fp_id in fp_map for t in frozen.tracks)
+        fp_txt = "完整指纹 %d/%d 首" % (count, len(frozen.tracks))
+        media_txt = "已内嵌素材 %d/%d 个" % (stats.get("embedded", 0), len(frozen.media))
+        self._log("已导出：%s（%s，%s，%s）" % (path, media_txt, thumb_txt, fp_txt))
         if self._interactive and not force:
             from PySide6.QtWidgets import QMessageBox
             _size_txt = ""
@@ -1601,9 +1547,7 @@ class MainWindow(QMainWindow):
                 self, "导出成功",
                 "码表已导出：\n\n%s\n%s\n\n%s\n%s\n%s" % (
                     path, _size_txt,
-                    "素材已内嵌 —— 换台机器也能直接打开。"
-                    if do_embed else
-                    "未内嵌素材 —— 对方机器需要有同一素材库。",
+                    media_txt,
                     thumb_txt, fp_txt))
         self._refresh_all()
         self._flush_autosave()                         # ★ T02：关键点强制落盘（导出后，dirty=False 也存下来）
@@ -1620,41 +1564,87 @@ class MainWindow(QMainWindow):
         if files:
             self.add_media_paths(files)
 
-    def add_media_paths(self, paths) -> list:
-        """把若干素材文件加进当前码表（**只记路径，不拷贝文件**）。
+    def _unique_name(self, name, exclude=None):
+        names = {m.name.casefold() for m in self.session.sheet.media if m is not exclude}
+        stem, ext = os.path.splitext(name)
+        n = 2
+        while name.casefold() in names:
+            name = f"{stem} ({n}){ext}"
+            n += 1
+        return name
 
-        同名素材已在表中则只补路径、不重复加。返回新增/命中的 clip_id 列表。
-        """
+    def _bind_media(self, ref, path):
         s = self.session
-        if s is None:
+        path = os.path.abspath(path)
+        old = s.media_paths.get(ref.clip_id)
+        if old:
+            self.preview.frame_source().release(old)
+            s.clip_waves.pop(ref.clip_id, None)
+        ref.name = self._unique_name(os.path.basename(path), ref)
+        ref.sha256, ref.duration_sec, ref.has_alpha = "", 0.0, False
+        ref._probed = ref.embedded = False
+        s.media_paths[ref.clip_id] = path
+        self._queue_media_probe(ref, path)
+
+    def _replace_media_dialog(self, cid):
+        from PySide6.QtWidgets import QFileDialog, QMessageBox
+        ref = self.session.sheet.media_by_id(cid)
+        if not ref:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "替换素材并保留编排", self.session.dir)
+        if path and QMessageBox.question(self, "替换素材", "替换所有引用「%s」的片段？时间和效果将保留。" % ref.name,
+                                         QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes:
+            self._push_undo()
+            self._bind_media(ref, path)
+            self._mark_dirty()
+            self._refresh_all()
+
+    def add_media_paths(self, paths):
+        from PySide6.QtWidgets import QMessageBox
+        s = self.session
+        if not s or not paths:
             return []
-        if not s.dir and paths:
-            s.dir = os.path.dirname(os.path.abspath(paths[0]))
-        self._push_undo()
-        ids = []
+        ids, changed = [], False
         for p in paths:
             p = os.path.abspath(str(p))
             name = os.path.basename(p)
-            ref = next((m for m in s.sheet.media if m.name == name), None)
-            new_ref = ref is None
-            if new_ref:
+            same = next((cid for cid, value in s.media_paths.items()
+                         if os.path.normcase(value) == os.path.normcase(p)), None)
+            if same:
+                ids.append(same)
+                continue
+            ref = next((m for m in s.sheet.media if m.name.casefold() == name.casefold()), None)
+            if ref and self._interactive:
+                box = QMessageBox(self)
+                box.setWindowTitle("同名素材")
+                box.setText("已有同名素材「%s」。替换会影响所有引用它的片段。" % name)
+                box.setInformativeText("%s\n→ %s" % (s.media_paths.get(ref.clip_id, "缺失"), p))
+                add = box.addButton("作为新素材添加", QMessageBox.AcceptRole)
+                replace = box.addButton("替换已有素材", QMessageBox.DestructiveRole)
+                box.addButton("取消", QMessageBox.RejectRole)
+                box.setDefaultButton(add)
+                box.exec()
+                if box.clickedButton() not in (add, replace):
+                    continue
+                if box.clickedButton() is add:
+                    ref = None
+            elif ref and os.path.isfile(s.media_paths.get(ref.clip_id, "")):
+                ref = None
+            if not changed:
+                self._push_undo()
+                changed = True
+                s.dir = s.dir or os.path.dirname(p)
+            if ref is None:
                 cid = "c%d" % _next_num("c", [m.clip_id for m in s.sheet.media])
                 ref = MediaRef(clip_id=cid, name=name)
                 s.sheet.media.append(ref)
-            s.media_paths[ref.clip_id] = p
-            # ★★ 2026-10-19 审计修复：**没探测过就补探**，不只看 "是否新增"。
-            #   旧写法只在新增时探测 ⇒ 这些情况 `has_alpha` 永远停在 False：
-            #     · 素材加入时文件不在盘上（probe 早退）
-            #     · 从别人的包/旧包导入，包里写的是 false
-            #   演出端把 has_alpha 当"天条"（false ⇒ 用不保留 alpha 的解码器 ⇒
-            #   透明区变不透明黑 ⇒ 盖死下层 + 淡出末尾黑屏）。
-            #   用 `_probed` 标记保证**每个素材只探一次**，不会每次加都重探。
-            if new_ref or not getattr(ref, "_probed", False):
-                self._queue_media_probe(ref, p)        # ★ B4：后台探测时长 / alpha
+            self._bind_media(ref, p)
             ids.append(ref.clip_id)
-            self._log("已加素材：%s" % name)
-        self._mark_dirty()
-        self._refresh_all()
+        if changed:
+            self._mark_dirty()
+            self.media_panel.search.clear()
+            self._refresh_all()
+            self._log("已处理 %d 个素材。" % len(ids))
         return ids
 
     def _queue_media_probe(self, ref, path):
@@ -1707,7 +1697,8 @@ class MainWindow(QMainWindow):
         sess.dirty = True
         if sess is self.session:
             try:
-                self._refresh_media_panel()
+                if not self._probe_refresh.isActive():
+                    self._probe_refresh.start(180)
             except Exception:                                  # noqa: BLE001
                 log.exception("刷新素材面板失败")
             try:
@@ -1722,6 +1713,13 @@ class MainWindow(QMainWindow):
                     self._autosave_timer.start()
             except Exception:                                  # noqa: BLE001
                 log.exception("安排素材探测结果自动保存失败")
+
+    def _finish_probe_batch(self):
+        if self._shutting_down:
+            return
+        self._refresh_media_panel()
+        if self.preview.runtime:
+            self.preview.runtime.refresh_durations()
 
     def _on_media_probe_failed(self, session_key, clip_id, reason):
         if not getattr(self, "_shutting_down", False):
@@ -1789,11 +1787,13 @@ class MainWindow(QMainWindow):
         d = QFileDialog.getExistingDirectory(self, "选择素材目录", s.dir or "")
         if d:
             s.dir = d
-            self._remount_media()
+            self._push_undo()
+            self._remount_media(review=True)
+            self._mark_dirty()
             self._refresh_all()
             self._log("素材目录已设为：%s" % d)
 
-    def _remount_media(self):
+    def _remount_media(self, review=False):
         """按文件名在 session.dir 里重新挂载丢失素材（**递归扫描**，规格书 §1.3 ②）。
 
         旧实现只扫一层；这里递归到 `SCAN_MAX_DEPTH` 层并跳过系统 / 回收站目录。
@@ -1805,12 +1805,29 @@ class MainWindow(QMainWindow):
                 if not os.path.isfile(s.media_paths.get(m.clip_id) or "")]
         if not need:
             return
-        index = _scan_media_index(s.dir, SCAN_MAX_DEPTH)
+        index = self._run_bg_with_progress(lambda cb: _scan_media_index(s.dir, SCAN_MAX_DEPTH),
+                                           "正在查找缺失素材")
+        if review and self._interactive:
+            from PySide6.QtWidgets import QMessageBox
+            candidates = [m for m in need if m.name in index]
+            if candidates:
+                box = QMessageBox(self)
+                box.setWindowTitle("批量重挂素材")
+                box.setText("找到 %d 个候选文件，确认后将替换缺失路径。" % len(candidates))
+                box.setDetailedText("\n".join("%s → %s" % (s.media_paths.get(m.clip_id) or m.name,
+                                                            index[m.name]) for m in candidates))
+                box.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
+                box.setDefaultButton(QMessageBox.Cancel)
+                if box.exec() != QMessageBox.Ok:
+                    return
         found = 0
         for m in need:
             cand = index.get(m.name)
             if cand and os.path.isfile(cand):
-                s.media_paths[m.clip_id] = cand
+                if review:
+                    self._bind_media(m, cand)
+                else:
+                    s.media_paths[m.clip_id] = cand
                 found += 1
         if found:
             self._log("已按文件名重挂 %d 个素材（递归扫描）。" % found)
@@ -1826,6 +1843,7 @@ class MainWindow(QMainWindow):
         if s is None:
             return -1
         self._push_undo()
+        self._leave_context()
         te = ercue_io.new_track(title, artist, duration_sec, bpm)
         # ★ 2026-11-18（用户）：「导入音频」时若文件没有标签，曲名直接用**文件名**，
         #   不要再留「新曲目」这种占位名。这里只做空值兜底；真正读文件名在
@@ -1850,6 +1868,7 @@ class MainWindow(QMainWindow):
             return
         self._push_undo()
         i = max(0, min(int(getattr(self, "_ti", 0) or 0), len(s.sheet.tracks) - 1))
+        self._leave_context()
         s.sheet.tracks.pop(i)
         # ★ 2026-10-19 审计修复：`track_audio` 是按**序号**存的 ⇒ 删一首后后面每首的
         #   试听/时长/BPM 识别/指纹全部错位到相邻曲目（注释里早就承认过这个坑）。
@@ -1863,17 +1882,17 @@ class MainWindow(QMainWindow):
         self._ti = max(0, i - 1)
         self._mark_dirty()
         self._refresh_all()
+        self._preload_audio()
         self._log("已删除曲目。")
 
     def _on_track_picked(self, idx):
         s = self.session
         if s is None:
             return
-        self._stop_play()                              # 换歌先停播（音频不留线程）
-        self._stop_identity_scan()                     # ★ 换歌 ⇒ 丢掉上一首的身份扫描
+        self._leave_context()
         self._ti = int(idx)
         self._refresh_all()
-        self._rebuild_runtime()
+
         self._preload_audio()                          # 预载这首歌的音频
         self._autosave_touch(s.key)                    # ★ T02：切曲目是关键点（快照连同"当前曲目下标"）
 
@@ -1897,11 +1916,55 @@ class MainWindow(QMainWindow):
 
     def _import_track_audio_dialog(self):
         from PySide6.QtWidgets import QFileDialog
-        p, _ = QFileDialog.getOpenFileName(
+        paths, _ = QFileDialog.getOpenFileNames(
             self, "导入音频", self.session.dir if self.session else "",
             "音频 (*.mp3 *.flac *.wav *.m4a *.aac *.ogg *.opus);;所有文件 (*)")
-        if p:
-            self.import_audio_as_new_track(p)
+        if len(paths) == 1:
+            self.import_audio_as_new_track(paths[0])
+        elif paths:
+            self._import_audio_batch(paths)
+
+    def _import_audio_batch(self, paths):
+        # 先逐首分析，再落到曲目列表。避免切歌时打断前一首指纹计算。
+        inputs = []
+        for path in paths:
+            meta = self._validated_audio(path)
+            if meta is not None:
+                inputs.append((path, meta))
+        if not inputs:
+            return
+
+        def analyze(cb):
+            results = []
+            for i, (path, meta) in enumerate(inputs):
+                if cb:
+                    cb(i, len(inputs), os.path.basename(path))
+                worker = IdentityScanWorker(path, i, dur=meta["duration_sec"])
+                results.append(worker.analyze())
+            if cb:
+                cb(len(inputs), len(inputs), "完成")
+            return results
+
+        session = self.session
+        try:
+            results = self._run_bg_with_progress(analyze, "识别歌曲指纹和 BPM", cancel=True)
+        except CancelledError:
+            return
+        if self._shutting_down or self.session is not session:
+            return
+        for i, md5, sig, bpm, error, info in results:
+            path, meta = inputs[i]
+            if self.add_track(title=os.path.splitext(os.path.basename(path))[0]) < 0:
+                return
+            self.import_track_audio(path, _meta=meta, preload=False)
+            identity = self._track().identity
+            identity.file_md5, identity.fp_id = md5, sig
+            if bpm > 0:
+                identity.bpm = round(bpm, 2)
+            if error:
+                self._log("曲目识别失败 %s · %s" % (identity.title, error))
+        self._refresh_all()
+        self._preload_audio()
 
     def import_audio_as_new_track(self, path) -> bool:
         """导入音频 = **新建一条曲目 + 读标签/时长**。
@@ -1911,21 +1974,47 @@ class MainWindow(QMainWindow):
           现在合成一步 —— 选一个音频就是一条曲目。否则按钮去掉之后，空码表根本没法开始。
         ★ 抽成独立方法（不塞在对话框回调里）：无头测试要直接驱动它，不能弹文件框。
         """
-        base = os.path.splitext(os.path.basename(str(path or "")))[0].strip()
+        meta = self._validated_audio(path)
+        if meta is None:
+            return False
+        base = os.path.splitext(os.path.basename(path))[0].strip()
         if self.add_track(title=base) < 0:
             return False
-        return self.import_track_audio(path)
+        return self.import_track_audio(path, _meta=meta)
 
-    def import_track_audio(self, path) -> bool:
+    def _validated_audio(self, path):
+        try:
+            import av
+            with av.open(str(path), metadata_errors="replace") as container:
+                if not container.streams.audio or next(container.decode(audio=0), None) is None:
+                    raise ValueError("没有可解码的音频流")
+                meta = self._read_audio_meta(path)
+                if not meta["duration_sec"] and container.duration:
+                    meta["duration_sec"] = container.duration / 1_000_000
+                return meta
+        except Exception as exc:
+            msg = "无法导入音频 %s：%s" % (os.path.basename(str(path)), exc)
+            self._log(msg)
+            if self._interactive:
+                from PySide6.QtWidgets import QMessageBox
+                QMessageBox.warning(self, "音频无法读取", msg)
+            return None
+
+    def import_track_audio(self, path, _meta=None, *, preload=True) -> bool:
         """用 mutagen 读标签与时长，填进当前曲目的 identity（只读信息，不拷贝文件）。"""
         tr = self._track()
         if tr is None:
             # 正常走不到（入口已保证先建曲目）；留着兜底并如实说明入口在哪。
             self._log("没有曲目：请点「导入音频…」（会自动新建一条曲目）。")
             return False
-        meta = self._read_audio_meta(path)
-        self._push_undo()
+        meta = _meta if _meta is not None else self._validated_audio(path)
+        if meta is None:
+            return False
+        if _meta is None:
+            self._push_undo()
+            self._leave_context()
         idt = tr.identity
+        idt.file_md5 = idt.fp_id = ""
         # ★ 2026-11-18（用户）：demo / 未打标签的文件导入后不要再显示「新曲目」——
         #   没有 title 标签时，曲名 = **音频文件名**（去掉扩展名）。
         #   也覆盖"先建了空曲目、再往里导入音频"的旧工程（标题还是「新曲目」）。
@@ -1949,7 +2038,10 @@ class MainWindow(QMainWindow):
                 s.dir = os.path.dirname(os.path.abspath(path))
         self._mark_dirty()
         self._refresh_all()
-        self._preload_audio()                          # 导入即预载整首（试听无需等）
+        if preload:
+            self._preload_audio()
+        self.tabs.setCurrentWidget(self.track_panel)
+        self._duration_cache.pop(os.path.abspath(path), None)
         self._log("已导入音频信息：%s（%.1f 秒）" % (idt.title, idt.duration_sec))
         return True
 
@@ -2053,6 +2145,9 @@ class MainWindow(QMainWindow):
         iid = "i%d" % _next_num("i", _all_item_ids(s.sheet))
         at = max(0.0, float(at_sec))
         dur = self._clip_duration_sec(clip_id)
+        if self._is_gif_clip(clip_id):
+            # 一轮很短的动图也要有足够长的预览区间，不改素材时长或已有片段。
+            dur = max(dur, float(probe.IMAGE_DEFAULT_SEC))
         end = (at + dur) if dur > 0.0 else None
         it = CueItem(item_id=iid, clip_id=clip_id, at_sec=at, end_sec=end,
                      trans_in="fade", trans_in_sec=2.0,
@@ -2261,6 +2356,7 @@ class MainWindow(QMainWindow):
             return m
         m.addAction("属性").triggered.connect(self._focus_props_tab)
         m.addAction("复制片段").triggered.connect(self._copy_selection)   # ★ 第九轮：多选⇒整组
+        self._sync_menu(m, it)
         m.addAction("重置画面变换").triggered.connect(
             lambda: self._reset_item_xform(lyr_id, item_id))
         m.addAction("定位素材").triggered.connect(lambda: self._reveal_media(it.clip_id))
@@ -2292,6 +2388,8 @@ class MainWindow(QMainWindow):
 
     def _focus_props_tab(self):
         try:
+            if self.inspector.isVisible():
+                self.inspector.setChecked(True)
             self.props_stack.setCurrentWidget(self.props_panel)   # ★ ④ 已挪到右块底部
         except AttributeError:
             self.tabs.setCurrentWidget(self.props_panel)
@@ -2558,13 +2656,22 @@ class MainWindow(QMainWindow):
         n = 0
         for cid in want:
             p = s.media_paths.get(cid) or ""
-            if p and self._wave_worker.request(cid, p):
+            token = repr((s.key, cid, p))
+            if p and self._wave_worker.request(token, p):
+                self._wave_targets[token] = (s.key, cid, p)
                 n += 1
         if n:
             self._log("后台分析 %d 个素材的音轨波形（不影响播放 / 预览）…" % n)
 
     def _on_clip_wave_done(self, clip_id, data):
-        s = self.session
+        target = self._wave_targets.pop(clip_id, None)
+        if target:
+            key, clip_id, path = target
+            s = self.sessions.get(key)
+            if s is None or s.media_paths.get(clip_id) != path:
+                return
+        else:
+            s = self.session
         if s is None or data is None:
             return
         s.clip_waves[clip_id] = data                     # ★ 落地 session 级缓存
@@ -2574,6 +2681,9 @@ class MainWindow(QMainWindow):
                      float(getattr(data, "duration_sec", 0.0))))
 
     def _on_clip_wave_failed(self, clip_id, reason):
+        target = self._wave_targets.pop(clip_id, None)
+        if target:
+            clip_id = target[1]
         """**失败要可见**（绝不静默）：无音轨 / 解码失败都记一条日志。"""
         self._log("素材音轨波形跳过：%s（%s）" % (clip_id, reason))
 
@@ -2615,6 +2725,7 @@ class MainWindow(QMainWindow):
         self._refresh_buttons()
         # ★ 需求 8：选中变化要喂给预览（无选中 = 预览只读，行为不变）
         self._feed_selection_to_preview()
+        self._refresh_sync()
 
     def _on_props_changed(self):
         """★ 需求 A3/#20（【Q7.已裁定】触发面 = **单点**）：属性面板提交后，在**此唯一一处**
@@ -2627,7 +2738,7 @@ class MainWindow(QMainWindow):
           `it.src_out_sec is not None` 守卫 ⇒ **默认路径被跳过**，0.5× 后 `end` 不变
           （实测 `end=7.330`，应 `14.667`）。这里用 `src_dur`（素材**全长**）兜底，
           无出点场景也能收敛（`end = at + (src_dur - src_in) / speed`）。
-        ⚠ **GIF** 传 `keep_src_out_unset=True` ⇒ **绝不写 `src_out_sec`**（循环依赖它保持 `None`）。
+        GIF 的播放区间独立于时间轴时长，变速只改变循环速度。
         ⚠ 平移片段**不得**被误判成"改了时长"：`reconcile` 内部按 `end - at` 比（见 T01），
           这里只需正确抓 `prev`（那是它的判定依据）。
         """
@@ -2662,13 +2773,8 @@ class MainWindow(QMainWindow):
                             and dur_now is not None and dur_prev is not None
                             and abs(dur_now - dur_prev) <= UI_LEN_EPS):
                         it.end_sec = float(it.at_sec) + dur_prev
-                    s = self.session
-                    path = (s.media_paths.get(getattr(it, "clip_id", "") or "") or ""
-                            if s is not None else "")
-                    reconcile_item_timing(
-                        it, prev,
-                        src_dur=self._clip_source_dur(getattr(it, "clip_id", "")),
-                        keep_src_out_unset=False)
+                    if not self._is_gif_clip(it.clip_id):
+                        reconcile_item_timing(it, prev, src_dur=self._clip_source_dur(it.clip_id))
                     it.normalized()
                 except Exception:                      # noqa: BLE001
                     log.exception("变速一致性收敛失败（保持 commit 后的原值）")
@@ -2701,7 +2807,9 @@ class MainWindow(QMainWindow):
                                  max(0, len(s.sheet.tracks) - 1))) if s is not None else 0
                 p = (s.track_audio.get(idx) if s is not None else "") or ""
                 if p and os.path.isfile(p):
-                    dur = self._audio_duration_sec(p)
+                    if p not in self._duration_cache:
+                        self._duration_cache[p] = self._audio_duration_sec(p)
+                    dur = self._duration_cache[p]
         if dur > 1.0:
             return dur
         last = 0.0
@@ -2791,8 +2899,14 @@ class MainWindow(QMainWindow):
         self._sync_span_limit()
         # 上限取控件的实际值（`getattr` 兜底：万一控件没有该属性——例如测试桩——就按硬上限算）
         limit = float(getattr(self.timeline, "max_span", theme.VIEW_SPAN_MAX))
-        self.timeline.set_view(0.0, min(max(8.0, total), limit))
-        self.sld.setRange(0, int(round(total)))
+        target = (self.current_key, self._track_index(), bool(self._track()))
+        if target != self._view_target:
+            self.timeline.set_view(0.0, min(max(8.0, total), limit))
+            self._view_target = target
+        self.sld.blockSignals(True)
+        self.sld.setRange(0, min(2147483647, round(total * 1000)))
+        self.sld.setValue(round(self._pos * 1000))
+        self.sld.blockSignals(False)
         self.lbl_total.setText("总长 " + mmss(total))
 
     def _zoom(self, k):
@@ -2835,7 +2949,60 @@ class MainWindow(QMainWindow):
         #   否则内容变长后仍卡在旧上限、缩不出去（反之内容变短会停在"内容只占一小段"）。
         self._sync_span_limit()
 
+    def _open_tutorial(self):
+        import sys
+        from pathlib import Path
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtWidgets import QMessageBox
+        root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+                else Path(__file__).resolve().parents[3])
+        page = root / "使用说明.html"
+        if not page.is_file() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(page))):
+            QMessageBox.warning(self, "使用教程", "请解压完整安装包，用浏览器打开软件目录里的「使用说明.html」。")
+
+    def _next_step(self):
+        if self._track() is None:
+            self.tabs.setCurrentWidget(self.track_panel)
+            self._import_track_audio_dialog()
+        elif not self._sheet().media:
+            self.tabs.setCurrentWidget(self.media_panel)
+            self._add_media_dialog()
+        elif self._guide_pair:
+            self._batch_pair()
+        else:
+            self.tabs.setCurrentWidget(self.media_panel)
+            self.media_panel.search.clear()
+            self.media_panel.lst.setFocus()
+            if self.media_panel.lst.currentRow() < 0:
+                self.media_panel.lst.setCurrentRow(0)
+
+    def _update_guide(self):
+        if self._preview_active_wanted():
+            self.guide.hide()
+            return
+        self._guide_pair = False
+        if self._track() is None:
+            text = ("第 1 步 · 导入歌曲", "可以一次选多首歌，再添加带原声的视频，自动配对。\n想跟着做？打开「码表 → 使用教程」。", "导入音频…")
+        elif not self._sheet().media:
+            text = ("第 2 步 · 添加素材", "自动配对需要视频里能听到同一首歌。\n也可以添加图片或 GIF，手动放到时间轴。", "添加素材…")
+        else:
+            path = self.session.track_audio.get(self._ti)
+            self._guide_pair = bool(path and os.path.isfile(path) and any(
+                probe.kind_of(p) == "video" and not probe.is_gif(p)
+                for ref in self._sheet().media
+                if (p := self.session.media_paths.get(ref.clip_id))))
+            if self._guide_pair:
+                text = ("第 3 步 · 给歌曲配视频", "按视频原声自动对齐整张码表，只填空时间轴。\n也可以把素材直接拖到下方指定位置。", PAIR_TITLE)
+            else:
+                text = ("把素材放到时间轴", "拖到想让画面出现的位置，或双击素材放在播放头处。\n自动配对需要歌曲音频和带原声的视频。", "定位到素材列表")
+        self.guide_title.setText(text[0])
+        self.guide_tip.setText(text[1])
+        self.guide_action.setText(text[2])
+        self.guide.show()
+
     def _rebuild_runtime(self):
+        self._update_guide()
         s = self.session
         if s is None:
             self.preview.set_runtime(None, 0.0)
@@ -2885,117 +3052,10 @@ class MainWindow(QMainWindow):
                 setter(int(w), int(h))
             except Exception:                          # noqa: BLE001
                 log.exception("设置预览比例失败")
-        if self.session is not None:
-            self._rebuild_runtime()
 
     # ==================================================================
     # 位置：唯一入口
     # ==================================================================
-    def _on_slider(self, val):
-        self._set_pos(float(val), from_slider=True)
-
-    def _set_pos(self, sec, from_slider=False, from_audio=False, defer_audio=False):
-        """★ 位置变化的**唯一入口**：滑杆 / 播放头 / 自动播放 三处都走这里。
-
-        `from_audio=True` 表示这次位置是**音频走带**报上来的（A5b：位置=已交声卡帧号），
-        此时**不要**回头再去 seek 音频（否则自激）。用户主动改位置（滑杆 / ⏮）时
-        `from_audio=False`，若正在音频驱动播放，则把音频也 seek 过去（拖动=重定位）。
-        `defer_audio=True`（★ 第五轮⑥ 标尺拖动）：视觉立即跟随，但**音频走防抖**（不每帧重启）。
-        """
-        sec = max(0.0, float(sec))
-        self._pos = sec
-        if not from_audio:
-            self._reset_pos_anchor()          # ★ 用户跳转（滑杆/⏮/点标尺）⇒ 平滑锚点作废、重锚
-        if not from_slider:
-            self.sld.blockSignals(True)
-            self.sld.setValue(int(round(sec)))
-            self.sld.blockSignals(False)
-        self.lbl_pos.setText("%s（%.1f 秒）" % (mmss(sec), sec))
-        self.timeline.set_playhead(sec)
-        self.preview.set_pos(sec)
-        self._update_status()
-        # 音频驱动播放时，用户改了位置 → 音频也跟过去。★ 滑杆拖动走**防抖**：
-        # 拖动过程中不每帧重启音频（否则 stop/join/重开一连串，拖动会卡、音频会断续）。
-        if self._playing and self._audio_backed and not from_audio:
-            self._audio_seek(sec, immediate=not (from_slider or defer_audio))
-
-    def _audio_seek(self, sec, immediate):
-        """把音频重定位到 `sec`。`immediate=False`（滑杆拖动）走 100ms 防抖。"""
-        if immediate:
-            self._pending_seek_sec = None
-            self._seek_timer.stop()
-            self._do_audio_play(sec)
-        else:
-            self._pending_seek_sec = float(sec)
-            self._seek_timer.start()          # 重置式防抖：每次事件都重置计时
-
-    def _flush_audio_seek(self):
-        """防抖计时到 / 滑杆松手 / 拖动结束：把待处理的 seek 落地（只起播一次）。"""
-        self._seek_timer.stop()
-        sec = self._pending_seek_sec
-        self._pending_seek_sec = None
-        if sec is None:
-            return
-        if self._playing and self._audio_backed:
-            self._do_audio_play(sec)
-
-    def _do_audio_play(self, sec):
-        try:
-            self.audio.play(float(sec))
-        except Exception:                              # noqa: BLE001
-            log.exception("音频重定位失败")
-
-    def _transport_advance(self, dt_sec) -> float:
-        """**挂钟**走带推进（无音频时的退化路径）。
-
-        ★ 有音频时**绝不走这里** —— 位置以音频"已交声卡帧号/采样率"为准（A5b）。
-        """
-        return self._pos + max(0.0, float(dt_sec))
-
-    def _reset_pos_anchor(self):
-        """清掉音频位置的**平滑锚点**（起播 / 停播 / 用户跳转时调，见 `_smooth_audio_pos`）。"""
-        self._pos_anchor = None
-        self._pos_smooth = 0.0
-        self._pos_anchor_moved = False
-
-    def _smooth_audio_pos(self) -> float:
-        """把"音频主时钟"的**块状阶梯位置**平滑成连续位置（**只**用于预览 / 播放头显示）。
-
-        ★ 为什么必须平滑（用户报的"跳帧 / 不连续"的根因）：
-          `AudioPlayer.position_sec()` 的语义是 A5b 的"已交声卡帧号 / 采样率"，而音频是
-          **按 `BLOCK_SEC = 0.25 s` 的块**交给声卡的（`audio/player.py`）⇒ 该位置是 **0.25 s 的
-          阶梯**。UI 以 30 Hz 采样它 ⇒ "同一帧停 7~8 拍 → 跳 0.25 s"。实测（真实声卡）：
-          2.6 s 内位置**只变 10 次 ≈ 3.8 次/秒** —— 画面 30fps 在重绘、内容却只 3.8 次/秒地跳，
-          肉眼就是**跳帧 / 不连续**（不是性能问题）。
-        ⚠ **绝不改 `position_sec()` 本身**：`tests/test_audio.py` 明确要求它"逐帧精确、
-          **绝不用挂钟推算**"，本函数只做**消费侧**平滑，不动音频模块的对外契约。
-        平滑规则（保守、单调、不放飞）：
-          · 锚点 = 本次读到的 `position_sec()`（**数值仍以音频为准**，绝不改写）；
-          · ★ **音频没交过帧就绝不外推**（`_pos_anchor_moved=False` 时直接返回音频原值）——
-            这正是 A5b 的底线："音频未交帧时位置不该动"，否则就是"挂钟驱动"（旧实现的病，
-            `tests/test_ui_smoke.py::test_playback_driven_by_audio` 专门守这条）；
-          · 音频**交过帧之后**，两次音频块之间按**墙钟**外推，但**最多外推一个音频块**
-            （`BLOCK_SEC`）—— 块若迟到就冻住等下个锚点，**绝不让画面跑到音频前面超过一个块**；
-          · 结果**单调不减**（绝不回跳）；位置**回退**（用户 seek / 循环）时立即重锚并放低基准。
-        """
-        raw = float(self.audio.position_sec() or 0.0)
-        now = time.monotonic()
-        a = self._pos_anchor
-        if a is None or raw > a[0] + 1e-9:
-            if a is not None:
-                self._pos_anchor_moved = True      # ★ 音频**真的交过帧**（从此才允许插值）
-            a = (raw, now)                        # 首次 / 音频块前进 ⇒ 换锚点
-            self._pos_anchor = a
-        elif raw < a[0] - 1e-6:
-            a = (raw, now)                        # 位置回退（seek / 循环）⇒ 重锚并放低单调基准
-            self._pos_anchor = a
-            self._pos_smooth = raw
-        if not self._pos_anchor_moved:
-            return raw                             # ★ A5b 底线：未交帧 ⇒ 位置就是音频原值（不动）
-        pos = min(a[0] + max(0.0, now - a[1]), a[0] + AUDIO_BLOCK_SEC)
-        if pos > self._pos_smooth:
-            self._pos_smooth = pos
-        return self._pos_smooth
 
     # ==================================================================
     # 音频（M4）：路径 / 预载 / 起播
@@ -3079,8 +3139,11 @@ class MainWindow(QMainWindow):
         if not force and self._id_scan is not None and self._id_scan_key == key:
             return                                      # 同一目标正在扫
         self._id_gen += 1                               # 代号自增 ⇒ 旧回执作废
+        self._stop_identity_scan()
+        self._bpm_force = bool(force)
+        self.track_panel.set_bpm_detecting(True)
         self._id_scan_key = key
-        self._id_status = "扫描中…（文件 md5 → 音频指纹 → BPM）"
+        self._id_status = "正在分析歌曲身份和 BPM…"
         tr0 = self._track()
         dur0 = float(getattr(tr0.identity, "duration_sec", 0.0) or 0.0) if tr0 is not None else 0.0
         # `dur` 给 VDJ 索引的第三级匹配用（时长几乎唯一，能兜住文件名差异大的情况）
@@ -3120,12 +3183,16 @@ class MainWindow(QMainWindow):
         self._start_identity_scan(idx, path, force=True)
 
     def _on_id_staged(self, text):
+        if self.sender() is not None and self.sender() is not self._id_scan:
+            return
         self._id_status = "扫描中… %s" % text
         self._refresh_track_panel()
 
     def _on_id_finished(self, w):
-        if self._id_scan is w:
-            self._id_scan = None
+        if self._id_scan is not w:
+            return
+        self._id_scan = None
+        self._refresh_track_panel()
         self.track_panel.set_bpm_detecting(False)       # 兜底：线程结束一定恢复按钮
 
     def _on_id_done(self, idx, md5, fp_sig, bpm, err, info=None):
@@ -3140,6 +3207,8 @@ class MainWindow(QMainWindow):
           · `source == "audio"` ⇒ `BPM 145.00（音频分析，建议核对）` —— 实测约 8/12 命中，
             首选分不够高 / 次选很接近时，tooltip 里再列出 `备选：160.00 / 80.75`。
         """
+        if self.sender() is not None and isinstance(self.sender(), IdentityScanWorker) and self.sender() is not self._id_scan:
+            return
         info = dict(info or {})
         s = self.session
         tr = self._track()
@@ -3212,8 +3281,7 @@ class MainWindow(QMainWindow):
         if bpm_val <= 0:
             return ""
         if source == "vdj":
-            return "BPM %.2f（来自 VirtualDJ —— 演出端用的就是这个值，最可信）\n" \
-                   "（想以音频分析的结果覆盖它，点「自动识别」也可以，但通常没必要）" % bpm_val
+            return "BPM %.2f 来自 VirtualDJ。可在 Easy Reality AutoVJ 的音乐曲库中核对。" % bpm_val
         if source != "audio":
             return ""
         line = ("BPM %.2f（音频分析，<b>建议核对</b>：实测约 2/3 命中，可能偏 1~6 BPM；"
@@ -3268,132 +3336,6 @@ class MainWindow(QMainWindow):
             #   即将销毁的窗口下面 ⇒ 摘父对象、保活到 finished。
             orphan_thread(w)
 
-    def _start_audio_poll(self):
-        """解码中就轮询状态，用于恢复 ▶ 按钮 / 记录日志（不阻塞）。"""
-        if not self._audio_poll.isActive():
-            self._audio_poll.start()
-
-    def _poll_audio_ready(self):
-        if self.audio.loading:
-            return
-        self._audio_poll.stop()
-        if self.audio.loaded:
-            self._log("音频已就绪：%s（%.1f 秒）"
-                      % (os.path.basename(self.audio.loaded_path or ""), self.audio.duration_sec))
-        elif self.audio.loaded_path or self.audio.error:
-            self._log("音频解码失败，将用挂钟驱动：%s" % (self.audio.error or "未知原因"))
-        self._refresh_play_button()
-
-    def _refresh_play_button(self):
-        """▶ 按钮状态：播放中=⏸；解码中=准备中(置灰)；否则=▶。"""
-        if self._playing:
-            self.btn_play.setText("⏸")
-            self.btn_play.setEnabled(True)
-        elif self.audio.loading:
-            self.btn_play.setText("准备中…")
-            self.btn_play.setEnabled(False)
-        else:
-            self.btn_play.setText("▶")
-            self.btn_play.setEnabled(True)
-
-    def _start_audio_at(self, sec) -> bool:
-        """从 `sec` 起播音频。**返回是否成功**（失败即退回挂钟，绝不抛到 UI）。"""
-        path = self._audio_path()
-        if not path or not os.path.isfile(path):
-            return False
-        # ★ 2026-11-18：必须同时看 loaded_path。只判断 `.loaded` 时，
-        #   切轨/删轨后会把**上一首**的音频当成当前轨道播放（位置/时长全错）。
-        if (not self.audio.loaded
-                or os.path.abspath(self.audio.loaded_path or "") != os.path.abspath(path)):
-            self.audio.load(path)                      # 异步发起（本次不播，就绪后再按 ▶）
-            if self.audio.loading:
-                self._start_audio_poll()
-                self._refresh_play_button()
-            return False
-        if not self.audio.available:
-            return False
-        try:
-            return bool(self.audio.play(sec))
-        except Exception:                              # noqa: BLE001
-            log.exception("音频起播失败")
-            return False
-
-    def toggle_play(self):
-        if self._playing:
-            self._stop_play()
-        else:
-            self._start_play()
-
-    def _start_play(self):
-        # ★ 音频还没就绪（后台解码中）：置灰 ▶、显示"准备中"，**本次不播、绝不阻塞 GUI**
-        path = self._audio_path()
-        if path and os.path.isfile(path) and not self.audio.loaded:
-            self._start_audio_at(self._pos)            # 发起异步加载
-            if self.audio.loading:
-                self._refresh_play_button()
-                self._log("音频正在后台解码，就绪后再按 ▶")
-                return
-        self._playing = True
-        self._play_last = time.monotonic()
-        self._reset_pos_anchor()                   # ★ 起播 ⇒ 平滑锚点从头开始
-        self.preview.set_playing(True)
-        self.preview.set_active(True)
-        # ★ 优先音频驱动；没有声卡 / 没导入音频 / 打开失败 → 自动退回挂钟（A5b 退化路径）
-        self._audio_backed = self._start_audio_at(self._pos)
-        self._play_timer.start()
-        self._refresh_play_button()
-        if self._audio_backed:
-            self._log("开始播放（音频驱动：位置=已交声卡帧号/采样率）")
-        else:
-            self._log("开始播放（挂钟驱动：该曲目没导入音频或本机无可用音频输出）")
-
-    def _stop_play(self):
-        self._playing = False
-        self._play_timer.stop()
-        self._seek_timer.stop()                        # 丢掉未落地的滑杆 seek
-        self._pending_seek_sec = None
-        self._reset_pos_anchor()                       # ★ 停播 ⇒ 清平滑锚点
-        self.preview.set_playing(False)
-        try:
-            self.audio.pause()                         # 暂停（保留位置），stop() 内部 ≤0.8s 返回
-        except Exception:                              # noqa: BLE001
-            log.exception("暂停音频失败")
-        self._refresh_play_button()
-
-    def _on_loop_toggled(self, on):
-        self._loop = bool(on)
-
-    def _play_tick(self):
-        if not self._playing:
-            return
-        total = self.timeline_total_sec()
-        if self._audio_backed:
-            if self.audio.is_playing():
-                # ★ 位置=已交声卡帧号/采样率（A5b）；但它以 0.25s 音频块为步长 ⇒ 走
-                #   `_smooth_audio_pos()` 做**消费侧**平滑，否则预览会"跳帧"（见该函数注释）。
-                pos = self._smooth_audio_pos()
-            else:
-                # 音频放完 / 被停 → **画面停在音频实际结束处**，绝不用挂钟继续往前跑
-                pos = self.audio.position_sec()
-                if self._loop:
-                    self._set_pos(0.0)                 # 循环：把音频也重起来（规格书 §6.18）
-                    return
-                self._stop_play()
-                self._set_pos(pos, from_audio=True)
-                return
-        else:
-            now = time.monotonic()
-            dt = now - self._play_last
-            self._play_last = now
-            pos = self._transport_advance(dt)
-        if pos >= total:
-            if self._loop:
-                self._set_pos(0.0)                     # 循环：重定位（音频也会重起）
-                return
-            self._stop_play()
-            self._set_pos(total)
-            return
-        self._set_pos(pos, from_audio=self._audio_backed)
 
     # ==================================================================
     # 撤销 / 重做（架构方案 §3.5）
@@ -3402,9 +3344,7 @@ class MainWindow(QMainWindow):
         s = self.session
         if s is None:
             return
-        s.undo.append(s.snapshot(self._ti))     # ★ B3：快照带上当前曲目下标
-        if len(s.undo) > UNDO_CAP:
-            s.undo.pop(0)
+        s.remember(s.undo, self._ti)
         s.redo.clear()
 
     def _push_history_clean(self):
@@ -3414,35 +3354,43 @@ class MainWindow(QMainWindow):
             s.redo.clear()
 
     def undo(self):
+        self.preview.flush_wheel()
         s = self.session
         if s is None or not s.undo:
             self._log("没有可撤销的操作。")
             return
-        s.redo.append(s.snapshot(self._ti))
+        s.remember(s.redo, self._ti)
         snap = s.undo.pop()
         self._restore_snapshot(s, snap)
         self._log("已撤销。")
 
     def redo(self):
+        self.preview.flush_wheel()
         s = self.session
         if s is None or not s.redo:
             self._log("没有可重做的操作。")
             return
-        s.undo.append(s.snapshot(self._ti))
+        s.remember(s.undo, self._ti)
         snap = s.redo.pop()
         self._restore_snapshot(s, snap)
         self._log("已重做。")
 
     def _restore_snapshot(self, sess, snap):
-        sess.load_snapshot(snap)
-        sess.dirty = True
+        old_path = self._audio_path()
+        old_index = self._ti
+        sess.restore_history(snap)
+        sess.clip_waves.clear()
+        self._mark_dirty()
         self.timeline.set_selected("", "")
         self.props_panel.item = None
         self.props_panel.layer = None
         # ★ B3：还原"当前曲目下标"（不再无条件归零），并 clamp 到有效范围（曲目可能被删）
         n = len(sess.sheet.tracks)
         self._ti = max(0, min(int(getattr(sess, "ti", 0) or 0), n - 1)) if n else 0
+        if self._ti != old_index or old_path != self._audio_path():
+            self._leave_context()
         self._refresh_all()
+        self._preload_audio()
 
     # ==================================================================
     # 刷新（B1：所有重填都 blockSignals）
@@ -3503,6 +3451,8 @@ class MainWindow(QMainWindow):
             return
         try:
             lab.setText(self._preview_label())
+            sh = self._sheet()
+            self.format_label.setText("%s × %s" % (sh.res_w, sh.res_h) if sh else "")
         except Exception:                              # noqa: BLE001
             log.exception("更新预览标签失败")
 
@@ -3531,10 +3481,21 @@ class MainWindow(QMainWindow):
                 idt = tr.identity
                 nm = idt.title or idt.file_name or ("曲目 %d" % (i + 1))
                 if idt.artist:
-                    nm = "%s — %s" % (idt.artist, nm)
+                    nm = "%s\n%s" % (nm, idt.artist)
                 if idt.duration_sec:
                     nm += "    %d:%02d" % (int(idt.duration_sec) // 60, int(idt.duration_sec) % 60)
-                labels.append(nm)
+                path = self.session.track_audio.get(i, "")
+                if idt.fp_id in self.session.fp_packs:
+                    status = "指纹已打包"
+                elif i == self._ti and self._id_scan and self._id_scan.isRunning():
+                    status = "分析中"
+                elif not path or not os.path.isfile(path):
+                    status = "缺少音频"
+                elif idt.fp_id:
+                    status = "已识别"
+                else:
+                    status = "分析失败" if i == self._ti and "失败" in self._id_status else "待分析"
+                labels.append(nm + "  ·  " + status)
         self.track_panel.refresh_tracks(labels, int(getattr(self, "_ti", 0) or 0))
         # ★ 身份（md5 / 指纹）与"扫描状态"一并回填（状态由 `_ensure_track_identity` 维护，**绝不静默**）
         tr = self._track()
@@ -3542,6 +3503,8 @@ class MainWindow(QMainWindow):
             tr.identity if tr is not None else None, id_status=self._id_status)
 
     def _refresh_media_panel(self):
+        if self._shutting_down:
+            return
         sh = self._sheet()
         s = self.session
         cache_dir = self._thumb_dir if self.thumbs_enabled else None
@@ -3586,144 +3549,6 @@ class MainWindow(QMainWindow):
             "码表：%s（共 %d 张）   曲目：%s   层数：%d   位置：%s%s"
             % (cur, n_sheets, tr_name, n_layers, mmss(self._pos), suffix))
 
-    def _mark_dirty(self):
-        s = self.session
-        if s is not None:
-            s.dirty = True
-        self._schedule_autosave()                      # ★ T02：唯一挂钩点（所有改动都会走到这）
-
-    # ==================================================================
-    # ★ T02（#5）自动保存 —— 独立目录、防抖 + 安全网 + 关键点强制 flush
-    #   红线：**绝不写用户的 `.ercue`**（只写 `session_store` 的 autosave 目录）
-    # ==================================================================
-    def _schedule_autosave(self):
-        """把一个 session 标记为"待落盘"并**重启 1.5s 防抖**（编辑期间不落盘，停顿才落）。"""
-        if not self._autosave_enabled:
-            return
-        s = self.session
-        if s is None:
-            return
-        self._autosave_pending.add(s.key)
-        try:
-            self._autosave_timer.start()
-        except Exception:                              # noqa: BLE001
-            log.exception("启动自动保存定时器失败")
-
-    def _autosave_touch(self, *keys):
-        """★ T02：把这些 key 标记为"待落盘"并**立刻 flush**（关键点用，不等 1.5s 防抖）。
-
-        用于"新建 / 导入 / 切曲目"等**必须马上进工作区**的时刻 —— `_flush_autosave()` 只写
-        `_autosave_pending` 里的 session，故这里先把 key 塞进 pending 再 flush。
-        **绝不抛**（`_flush_autosave` 自身吞异常）。`_autosave_enabled=False` ⇒ no-op。
-        """
-        if not self._autosave_enabled:
-            return
-        for k in keys:
-            k = str(k or "")
-            if k:
-                self._autosave_pending.add(k)
-        self._flush_autosave()
-
-    def _flush_autosave(self):
-        """把 pending 的 session 快照 + workspace 索引**立刻**落盘（关键点 / 定时器 / 关窗都调）。
-
-        **绝不抛**：任何失败只记一条日志（自动保存失败不该打断用户编辑）。
-        """
-        if not self._autosave_enabled:
-            return
-        try:
-            self._autosave_timer.stop()
-        except Exception:                              # noqa: BLE001
-            pass
-        pending = sorted(self._autosave_pending)
-        self._autosave_pending.clear()
-        ok = True
-        for key in pending:
-            s = self.sessions.get(key)
-            if s is None:
-                continue
-            try:
-                # ★ 当前码表要把"当前曲目下标"一并存进快照（切曲目后重开能回到那一首）
-                ti = self._ti if key == self.current_key else None
-                if not session_store.write_session(key, s.snapshot(ti)):
-                    ok = False
-            except Exception:                          # noqa: BLE001
-                log.exception("自动保存快照失败：%s", key)
-                ok = False
-        try:
-            # ⚠ 只有"确实有码表"时才写索引 —— 否则 `MainWindow(restore_workspace=False,…)` 的
-            #   空工作区会把用户已有的 workspace.json 覆盖成空（测试/异常路径都不该有这种副作用）。
-            if self.sessions:
-                if not session_store.write_workspace(self._autosave_index()):
-                    ok = False
-        except Exception:                              # noqa: BLE001
-            log.exception("自动保存索引失败")
-            ok = False
-        if pending and not ok:
-            self._log("⚠ 自动保存未能落盘（不影响继续编辑；导出仍照常）")
-
-    def _autosave_index(self) -> dict:
-        """workspace 索引（有哪些码表 / 当前哪张 / 顺序 / 标题 / 时间）。"""
-        return {
-            "version": session_store.WORKSPACE_VERSION,
-            "current": str(self.current_key or ""),
-            "order": [str(k) for k in self.sessions.keys()],
-            "titles": {str(k): (s.sheet.title or k) for k, s in self.sessions.items()},
-            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
-
-    def _restore_workspace(self) -> bool:
-        """启动时从 autosave 目录恢复上次工作区（多码表）。
-
-        返回是否真的恢复了内容。**失败/为空一律返回 False**（调用方回落 `new_sheet`），
-        **绝不抛** —— 自动保存坏了也绝不能让人打不开软件。
-        """
-        try:
-            if not session_store.available():
-                return False
-            idx = session_store.read_workspace()
-            if not isinstance(idx, dict):
-                return False
-            order = idx.get("order")
-            if not isinstance(order, list) or not order:
-                order = list((idx.get("titles") or {}).keys())
-            n = 0
-            for key in order:
-                key = str(key or "")
-                if not key:
-                    continue
-                snap = session_store.read_session(key)
-                if not snap:
-                    continue
-                try:
-                    sess = SheetSession(key, CueSheet())
-                    sess.load_snapshot(snap)
-                except Exception:                      # noqa: BLE001
-                    log.exception("恢复码表失败（跳过）：%s", key)
-                    continue
-                self.sessions[key] = sess
-                n += 1
-            if n <= 0:
-                return False
-            cur = str(idx.get("current") or "")
-            self.current_key = cur if cur in self.sessions else list(self.sessions.keys())[0]
-            # 推进 key 序号，避免与恢复出来的 key 相撞
-            used = [int(k[5:]) for k in self.sessions
-                    if k.startswith("sheet") and k[5:].isdigit()]
-            self._key_seq = max([self._key_seq] + used)
-            self._ti = 0
-            self.last_import_warnings = []
-            self._push_history_clean()
-            self._refresh_all()
-            self._set_pos(0.0)
-            self._ratio_invalidate()
-            self._log("已从自动保存恢复 %d 张码表（目录：%s）"
-                      % (n, session_store.base_dir()))
-            return True
-        except Exception:                              # noqa: BLE001
-            log.exception("恢复工作区失败（将新建空码表）")
-            return False
-
     # ==================================================================
     # 日志
     # ==================================================================
@@ -3739,6 +3564,17 @@ class MainWindow(QMainWindow):
         tl.update()
         self._log("轨道行高：%.0f px" % tl.row_h)
 
+    def _show_log(self):
+        from PySide6.QtWidgets import QDialog
+        box = QDialog(self)
+        box.setWindowTitle("运行日志")
+        layout = QVBoxLayout(box)
+        text = QPlainTextEdit(self.txt.toPlainText())
+        text.setReadOnly(True)
+        layout.addWidget(text)
+        box.resize(min(self.width()-40, 720), min(self.height()-50, 440))
+        box.exec()
+
     def _log(self, msg):
         line = "[%s] %s" % (time.strftime("%H:%M:%S"), msg)
         self.txt.appendPlainText(line)
@@ -3747,50 +3583,8 @@ class MainWindow(QMainWindow):
     # ★ T02（Q5 裁定）：**非阻断**的"未导出提醒" —— 取代旧「未保存保护」三选弹窗
     # ==================================================================
 
-    def _warn_unsaved(self, sess_list, action_label="退出", note="") -> bool:
-        """★ T02（Q5 裁定）：**非阻断**的"有改动未导出"提醒。返回 True = 允许继续（跳过）。
-
-        · **先 flush 自动保存**（R7：必须"先 flush 再提醒"，否则崩溃窗口期可能丢最后一次改动）；
-        · 有改动**且未导出** ⇒ 一句提示，**默认按钮 =「跳过并{action_label}」**；「取消」= 不继续；
-        · 无改动 / `prompt_export_on_close=False` / 非交互 ⇒ **静默放行**。
-        ⇒ 因 autosave 兜底（**关窗**场景改动不会丢），不再强制"保存/丢弃/取消"三选。
-        """
-        self._flush_autosave()
-        if not self._interactive or QApplication.instance() is None:
-            return True
-        if not bool(self.cfg.get("prompt_export_on_close", True)):
-            return True
-        dirty = [s for s in (sess_list or []) if s is not None and s.dirty]
-        if not dirty:
-            return True
-        try:
-            from PySide6.QtWidgets import QMessageBox
-        except Exception:                              # noqa: BLE001
-            return True
-        names = "、".join((s.sheet.title or s.key) for s in dirty[:8])
-        if len(dirty) > 8:
-            names += "…"
-        box = QMessageBox(self)
-        box.setWindowTitle("有改动还没导出")
-        box.setIcon(QMessageBox.Information)
-        box.setText("这些码表自上次导出后有改动：\n%s" % names)
-        box.setInformativeText(note or "改动已自动保存，下次打开会自动恢复，不会丢；"
-                                       "若想现在就导出，点「取消」再导出。")
-        b_skip = box.addButton("跳过并%s" % action_label, QMessageBox.AcceptRole)
-        b_cancel = box.addButton("取消", QMessageBox.RejectRole)
-        box.setDefaultButton(b_skip)
-        box.setEscapeButton(b_cancel)
-        box.exec()
-        return box.clickedButton() is not b_cancel
-
-    def _confirm_quit(self) -> bool:
-        """★ T02（Q5 裁定）：关窗 = **非阻断**提醒（取代原"保存/丢弃/取消"三选，见 `_warn_unsaved`）。"""
-        if not self._warn_unsaved(list(self.sessions.values()), "退出"):
-            self._log("已取消退出（可继续导出）。")
-            return False
-        return True
-
     def closeEvent(self, e):
+        self.preview.flush_wheel()
         if not self._confirm_quit():                   # ★ B1：取消时 e.ignore()，窗口不关
             e.ignore()
             return
@@ -3800,6 +3594,11 @@ class MainWindow(QMainWindow):
     def shutdown(self):
         """关闭时释放解码器与后台线程、音频（A4/A6/P2）。"""
         self._shutting_down = True
+        self._sound.stop()
+        self._resize_timer.stop()
+        self._probe_refresh.stop()
+        if self._autosave_enabled and self.session:
+            self._autosave_pending.add(self.current_key)
         try:
             w = getattr(self, "_probe_worker", None)
             self._probe_worker = None

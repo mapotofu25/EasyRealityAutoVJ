@@ -77,11 +77,9 @@ def main():
     w("")
     w("[3] HotkeyManager.apply（启动时真实调用链）")
     cfg = {"hotkeys": {k: dict(v) for k, v in cfgmod.DEFAULT_HOTKEYS.items()}}
-    check("next_scene 默认是「仅窗口」（2026-09-24 用户改回；全局会吞掉 Right 键）",
-          cfg["hotkeys"]["next_scene"]["global"] is False)
-    # 把一条改成全局：**这条链必须继续被覆盖** —— 2026-09-24 的「启动失败」
-    # 就是因为没有任何全局热键时这段代码从没被执行过，藏着 PySide6 6.x 的兼容 bug。
-    cfg["hotkeys"]["next_scene"]["global"] = True
+    check("下一素材默认使用全局 Ctrl+Right，保留普通方向键",
+          cfg["hotkeys"]["next_scene"]["global"] is True
+          and cfg["hotkeys"]["next_scene"]["key"] == "Ctrl+Right")
     win = QWidget()
     actions = {k: (lambda: None) for k in cfgmod.DEFAULT_HOTKEYS}
     try:

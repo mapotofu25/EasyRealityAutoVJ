@@ -1,27 +1,8 @@
-# -*- coding: utf-8 -*-
-r"""曲库扫描核心（**与 ERLIB 曲库分析逐字同口径**）。
+"""Offline grid, section and performance markers shared with ERLIB DJ2106.
 
-为什么单独抽出来
-----------------
-同一个文件在 ER 主程序扫描、ERLIB 扫描、详情页「按 BPM 重新分段」三处都会算
-「网格 → 段落/能量」。此前是**三份复制代码**，任何一处改了阈值/调用顺序，另外
-两处就悄悄漂移 —— 用户实测同一首歌两个软件切出来的段落/能量不一致。
-
-现在唯一实现放在这里：
-  · `decode_audio(path)`     —— 解码（单声道 float32 + 真实时长）
-  · `grid_for_signal(...)`   —— 节拍网格（含 2026-11-18 的八拍相位反推修正）
-  · `analyze_signal(...)`    —— 网格 + 段落（structure/timbre/energy 三种模式）
-
-⚠ 调用顺序（与 `ERLIB_曲库分析/src/erlib/scanner.py::scan_one` 完全一致）：
-     grid_from_signal(use_vdj=False, out_feats=...)
-     → anchor 相位反推（用不吸附网格的 raw 边界）
-     → 分段模式（默认 structure；环境变量/erlib_settings.json 可切 timbre/energy）
-     → take_folded_anchor() 写回 grid.anchor，phrase 同步 −4
-     → raw（structure/timbre 模式直接复用；energy 模式再算一遍 phrase_grid）
-
-改这里之前先看 `ERLIB_曲库分析` 的同名实现；两个软件的段落/能量必须逐值一致。
+File scans use the shipped DJ2106 classifier. Legacy signal-only tools can
+still call segments_for_signal without a file or the audio models.
 """
-
 from __future__ import annotations
 from app_paths import data_root
 from app_paths import storage_join
@@ -31,24 +12,38 @@ import json
 import os
 
 import numpy as np
+from scan_grid import anchor_phase_fix, _grid_and_feats
 
 
 # ==========================================================================
 # 解码
 # ==========================================================================
+MODEL_ID = "DJ2106"
+
+
 def decode_audio(path):
-    """解码整首 → `(sig, sr, dur)`；与 `erlib.scanner.decode()` 逐字一致。
-
-    `dur` 必须取 `sf.info().duration`（不是 `len(sig)/sr`）—— mp3 编码器延迟
-    会让两者差几毫秒，网格 anchor 会跟着偏。
-    """
     import soundfile as sf
-
-    info = sf.info(path)
-    dur = float(info.duration)
-    data, sr = sf.read(path, dtype="float32", always_2d=True)
-    sig = np.mean(data, axis=1).astype(np.float32, copy=False)
-    return sig, int(sr), dur
+    try:
+        with sf.SoundFile(path) as audio:
+            sr = audio.samplerate
+            sig = np.empty(len(audio), dtype=np.float32)
+            offset = 0
+            energy = mixed = 0.
+            for data in audio.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                if not np.isfinite(data).all():
+                    raise ValueError("音频包含无效采样")
+                mono = data.mean(axis=1)
+                sig[offset:offset+len(data)] = mono
+                offset += len(data)
+                energy += float(np.sum(data*data, dtype=np.float64)) / data.shape[1]
+                mixed += float(np.sum(mono*mono, dtype=np.float64))
+    except sf.LibsndfileError as exc:
+        raise ValueError("格式不支持或文件损坏，请转为 WAV / FLAC") from exc
+    if not offset or energy < offset*1e-12:
+        raise ValueError("音频为空或静音")
+    if mixed < energy*1e-5:
+        raise ValueError("声道混合后抵消，请检查相位")
+    return sig[:offset], sr, offset / sr
 
 
 # ==========================================================================
@@ -75,64 +70,6 @@ def seg_mode():
 # ==========================================================================
 # 八拍相位反推修正（2026-11-18）
 # ==========================================================================
-def anchor_phase_fix(grid, feats):
-    """用**不吸附网格**的分段边界反推八拍相位，必要时把 anchor 挪回对齐位置。
-
-    现场问题（用户）：「八拍线整首偏 4 拍」。真实段落边界落在 ±4 拍外时，说明
-    整首网格晚了半句。只在证据一致（边界相位离散度 ≤1 拍、偏移 ≥1.5 拍、
-    边界数 ≥6）时生效 —— 与 ERLIB `scanner.scan_one` 的判据逐字一致。
-    """
-    if not isinstance(grid, dict) or not grid:
-        return
-    try:
-        import sections as _sec
-        f = feats.get("f")
-        dur = float(feats.get("dur") or 0.0)
-        bl = float((grid or {}).get("beat_len") or 0.0)
-        an = float((grid or {}).get("anchor") or 0.0)
-        if f is None or dur <= 0 or bl <= 0:
-            return
-        raw = _sec.auto_segments(f, dur=dur, grid=None) or []
-        ts = [float(x["t0"]) for x in raw[1:]]
-        if len(ts) < 6:
-            return
-        mods = np.array([((t - an) / bl) % 8.0 for t in ts])
-        cand = np.arange(0.0, 8.0, 0.25)
-
-        def _cd(x, c):
-            return (x - c + 4.0) % 8.0 - 4.0
-
-        best = min(cand, key=lambda c: float(np.mean(np.abs(_cd(mods, c)))))
-        dev = float(np.mean(np.abs(_cd(mods, best))))
-        if abs(best) >= 1.5 and dev <= 1.0:
-            sh = -int(round(best))
-            new = (an + sh * bl) % (8.0 * bl)
-            grid["anchor"] = round(float(new), 4)
-            grid["phase_fix"] = int(sh)
-            base = float(grid.get("base_anchor") or 0.0)
-            grid["phrase"] = int(round((new - base) / bl)) % 8
-            for sg in (grid.get("segments") or []):
-                if isinstance(sg, dict) and "anchor" in sg:
-                    sg["anchor"] = round(float(sg["anchor"]) + sh * bl, 4)
-    except Exception:                                            # noqa: BLE001
-        pass
-
-
-# ==========================================================================
-# 网格
-# ==========================================================================
-def _grid_and_feats(sig, sr, dur, path=""):
-    """整曲网格 + 复用给段落分段的 STFT 特征。失败返回 `({}, {})`。"""
-    try:
-        import beatgrid as _bg
-        feats = {}
-        g = _bg.grid_from_signal(sig, sr, None, path=path, dur=dur,
-                                 use_vdj=False, out_feats=feats)
-        if g:
-            anchor_phase_fix(g, feats)
-        return (g or {}), feats
-    except Exception:                                            # noqa: BLE001
-        return {}, {}
 
 
 def grid_for_signal(sig, sr, dur, path=""):
@@ -235,6 +172,16 @@ def segments_for_signal(sig, sr, dur, grid, feats, mode=None, grid_manual=None):
 
 def analyze_signal(sig, sr, dur, path="", grid_manual=None):
     """一次算完网格 + 段落；返回可直接并进 `music_meta[path]` 的 dict。"""
+    if path:
+        from beatgrid import GRID_VER
+        from erlib.dj2106.scan16 import analyze
+        result = analyze(path, sig, sr, dur)
+        grid = result["grid"]
+        grid.update(grid_ver=GRID_VER, build_origin="auto")
+        marks = result["marks"] or []
+        return dict(grid=grid, sections=result["sections"], sections_raw=result["sections_raw"],
+                    sections_auto=True, build_up=marks[0] if len(marks) == 1 else marks,
+                    build_ups=marks)
     grid, feats = _grid_and_feats(sig, sr, dur, path=path)
     out = {}
     if not grid:
@@ -250,3 +197,24 @@ def analyze_signal(sig, sr, dur, path="", grid_manual=None):
     except Exception:                                            # noqa: BLE001
         pass
     return out
+
+
+def merge_scan(previous, analysis):
+    """A model prediction never overwrites an explicit edit (including Clear)."""
+    row = dict(previous or {})
+    row.update(analysis)
+    previous = previous or {}
+    grid = previous.get("grid")
+    origin = grid.get("build_origin") if isinstance(grid, dict) else None
+    legacy = origin is None and (previous.get("build_up") or previous.get("build_ups"))
+    if origin == "manual" or legacy:
+        for key in ("build_up", "build_ups"):
+            if key in previous:
+                row[key] = previous[key]
+            else:
+                row.pop(key, None)
+        row["grid"] = dict(row.get("grid") or {}, build_origin="manual")
+    if previous.get("sections_auto") is False and previous.get("sections"):
+        for key in ("sections", "sections_raw", "sections_auto"):
+            row[key] = previous.get(key)
+    return row

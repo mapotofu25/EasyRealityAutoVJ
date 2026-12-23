@@ -25,6 +25,7 @@ in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform sampler2D u_aux;
 uniform int u_mode;
+uniform bool u_mapping_alpha;
 uniform float u_strength;
 uniform int u_shift;
 uniform vec2 u_axis;
@@ -88,7 +89,28 @@ void main() {
             rgb += texelFetch(u_tex,min(q,size-1),0).rgb*overlap.x*overlap.y;
         }
         rgb /= u_axis.x*u_axis.y;
+    } else if (u_mode == 11) {
+        vec2 dims = vec2(size);
+        for (int i = 1; i <= 4; ++i) {
+            vec2 crop = floor(dims*u_strength*float(i)/40.0+0.5);
+            vec2 uv = clamp(crop+v_uv*(dims-2.0*crop), crop+0.5, dims-crop-0.5)/dims;
+            rgb += texture(u_tex, uv).rgb;
+        }
+        rgb *= 0.2;
+    } else if (u_mode == 12) {
+        vec2 d = v_uv*2.0-1.0;
+        vec2 uv = 0.5 + (v_uv-0.5)*(1.0-0.15*u_strength*dot(d,d));
+        // cv2.remap bilinear weights are quantized to 1/32 pixel.
+        vec2 scale = vec2(size)*32.0;
+        rgb = texture(u_tex, roundEven(uv*scale)/scale).rgb;
+    } else if (u_mode == 13) {
+        rgb = mix(rgb, vec3(dot(rgb, vec3(0.114,0.587,0.299))), u_strength);
+    } else if (u_mode == 14 && p.x >= (size.x+1)/2) {
+        rgb = mix(rgb, texelFetch(u_tex, ivec2(size.x-1-p.x,p.y), 0).rgb, u_strength);
     }
+    // Mapping samples this as a premultiplied texture. Spatial effects must
+    // not leave RGB in uncovered pixels before scaling or preview readback.
+    if (u_mapping_alpha) rgb = min(rgb, vec3(c.a));
     o_color = vec4(rgb,c.a); // CPU reference transforms BGR only, even for offsets.
 }
 """
@@ -137,7 +159,7 @@ class GpuPostprocess:
         old.write(np.ascontiguousarray(array).tobytes(), alignment=1)
         return old
 
-    def draw(self, source, target, mode=0, strength=0.0, aux=None, **uniforms):
+    def draw(self, source, target, mode=0, strength=0.0, aux=None, mapping_alpha=False, **uniforms):
         target.use()
         self.ctx.viewport = (0, 0, *target.size)
         self.ctx.disable(moderngl.BLEND)
@@ -147,6 +169,7 @@ class GpuPostprocess:
         p['u_tex'].value = 0
         p['u_aux'].value = 1
         p['u_mode'].value = mode
+        p['u_mapping_alpha'].value = mapping_alpha
         p['u_strength'].value = strength
         for name, value in uniforms.items():
             p[name].value = value
@@ -173,7 +196,7 @@ class GpuPostprocess:
                   u_radius=radius, u_weights=tuple(packed))
         return vertical.color_attachments[0]
 
-    def apply(self, source, plan):
+    def apply(self, source, plan, *, mapping_alpha=False, final_alpha_only=False):
         size = w, h = source.size
         if plan.get('reset_trails'):
             self.trail_valid = False
@@ -185,7 +208,8 @@ class GpuPostprocess:
             aux = None
             mode = {'chromatic': 1, 'exposure': 2, 'saturation': 3,
                     'glitch': 4, 'deform': 4, 'bloom': 5, 'softfocus': 5,
-                    'trails': 6, 'grain': 7, 'pixelate': 8, 'spectrum': 5}[name]
+                    'trails': 6, 'grain': 7, 'pixelate': 8, 'spectrum': 5,
+                    'zoom_blur': 11, 'lens_distortion': 12, 'monochrome': 13, 'mirror': 14}[name]
             if name == 'chromatic':
                 kw['u_shift'] = min(w-1, max(1, round(strength*14)))
             elif name == 'exposure':
@@ -237,7 +261,8 @@ class GpuPostprocess:
                 overlay = fx_spectrum(np.zeros((h,w,3), np.uint8), strength, spectrum)
                 aux = self.upload('spectrum', overlay)
                 strength = 1.0
-            source = self.draw(source, target, mode, strength, aux, **kw)
+            clamp = mapping_alpha and (not final_alpha_only or index + 1 == len(plan["effects"]))
+            source = self.draw(source, target, mode, strength, aux, mapping_alpha=clamp, **kw)
             if name == 'trails':
                 self.ctx.copy_framebuffer(self.targets['trail'], source)
         return source

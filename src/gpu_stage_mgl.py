@@ -67,6 +67,7 @@ in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform sampler2D u_lut;
 uniform float u_use_lut;
+uniform bool u_mapping_alpha;
 out vec4 o_color;
 void main() {
     vec4 c = texture(u_tex, v_uv);
@@ -77,6 +78,8 @@ void main() {
         c.r = texelFetch(u_lut,ivec2(index.r,0),0).r;
         c.g = texelFetch(u_lut,ivec2(index.g,0),0).g;
         c.b = texelFetch(u_lut,ivec2(index.b,0),0).b;
+        // Lifted blacks must not add light outside the source's alpha coverage.
+        if (u_mapping_alpha) c.rgb = min(c.rgb, vec3(c.a));
     }
     // FBO/readback 是 RGBA；QImage 的 RGB32/ARGB32 在内存里是 BGRA。
     o_color = vec4(c.b, c.g, c.r, c.a);
@@ -125,6 +128,45 @@ def _quad_ndc(W, H, x, y, w, h, rot_deg=0.0):
     return out
 
 
+def _windows_pack_reader(ctx):
+    """Read a named PBO without holding the GIL during the driver's wait."""
+    import os
+    if os.name != "nt" or (ctx.version_code < 450 and
+                           "GL_ARB_direct_state_access" not in ctx.extensions):
+        return None
+    import ctypes as ct
+    gl = ct.WinDLL("opengl32")
+    gl.wglGetCurrentContext.restype = ct.c_void_p
+    if not gl.wglGetCurrentContext():
+        return None
+    get = gl.wglGetProcAddress
+    get.argtypes = (ct.c_char_p,)
+    get.restype = ct.c_void_p
+    address = get(b"glGetNamedBufferSubData")
+    if address in (None, 1, 2, 3, ct.c_void_p(-1).value):
+        return None
+    read = ct.WINFUNCTYPE(None, ct.c_uint, ct.c_ssize_t, ct.c_ssize_t,
+                          ct.c_void_p)(address)
+
+    def copy(buffer, target):
+        # from_buffer pins a writable contiguous region for the full call.
+        region = (ct.c_ubyte * buffer.size).from_buffer(target)
+        read(buffer.glo, 0, buffer.size, region)
+        return gl.glGetError() == 0
+    return copy
+
+
+def _glitch_rows(height, seed):
+    """Keep the original fractional spacing for show layers."""
+    rng = np.random.default_rng(seed & 0x7FFFFFFF)
+    step = max(8.0, height / 24.0)
+    y = 0.0
+    while y < height:
+        off = float(rng.integers(-40, 41)) if rng.random() < 0.35 else 0.0
+        yield y, min(step, height - y), off
+        y += step
+
+
 class SceneStage:
     """moderngl 离屏合成器；一个实例只在一个线程里用（引擎渲染线程）。"""
 
@@ -170,8 +212,13 @@ class SceneStage:
         self._up_bytes = 0
         self._max_tex = (0, 0)
         self._last_img = None
+        self._pack_buffers = []
+        self._pack_key = None
+        self._pack_time = 0.0
+        self._pack_disabled = False
         self._destination_blend = None
         self._postprocess = None
+        self._build_pass = None
         self._preview_fbos = {}
         self._total_ms = 0.0
         self._readback_bytes = 0
@@ -259,6 +306,11 @@ class SceneStage:
                 self._ctx = moderngl.create_context()
             else:
                 self._ctx = moderngl.create_standalone_context()
+            try:
+                self._pack_reader = _windows_pack_reader(self._ctx)
+            except (OSError, AttributeError):
+                # Optional WGL path, e.g. context provided by another backend.
+                self._pack_reader = None
             self._prog = self._ctx.program(
                 vertex_shader=_LAYER_VERT, fragment_shader=_LAYER_FRAG)
             self._final = self._ctx.program(
@@ -281,6 +333,25 @@ class SceneStage:
             self._dummy.write(b'\x00\x00\x00\x00')
             self._tid = threading.get_ident()
             self._ok = True
+            # Compile optional shader variants before a live scene change can
+            # hit them mid-song (first-use driver compile otherwise stalls a frame).
+            try:
+                self._pixel_passes()
+                from gpu_build_up import BuildUpPass
+                self._build_pass = BuildUpPass(self._ctx)
+            except Exception as exc:
+                self._log("Build Up shader unavailable: %s" % exc)
+            try:
+                from gpu_blend import DestinationBlend
+                self._destination_blend = DestinationBlend(
+                    self._ctx, _LAYER_VERT, self._vbo)
+            except Exception:                                  # noqa: BLE001
+                pass
+            try:
+                from gpu_bc_texture import BcTextures
+                self._bc_textures = BcTextures(self._ctx)
+            except Exception:                                  # noqa: BLE001
+                pass
             try:
                 info = self._ctx.info
                 self._log("GPU 场景合成已启用（moderngl）：%s %s，初始化 %.0fms"
@@ -334,7 +405,7 @@ class SceneStage:
             self._fail("输出 FBO 创建失败 %dx%d：%s" % (w, h, e))
             return None
 
-    def _upload(self, slot, img, version=None):
+    def _upload(self, slot, img, version=None, *, mapping_alpha=False):
         """QImage → GPU 纹理；同 slot 同 version/cacheKey 直接复用。"""
         if isinstance(img, BcFrame):
             if self._bc_textures is None:
@@ -348,12 +419,20 @@ class SceneStage:
             ck = int(version) if version is not None else int(img.cacheKey())
         except Exception:                                      # noqa: BLE001
             ck = id(img)
+        fmt = img.format()
+        # Multiplying after LINEAR filtering lets RGB stored under alpha=0
+        # tint adjacent pixels. Cache the converted texture, not a new QImage per draw.
+        premultiply = mapping_alpha and fmt in (QImage.Format_ARGB32, QImage.Format_RGBA8888)
+        if premultiply:
+            ck = (ck, "premultiplied")
         rec = self._tex_slots.get(slot)
         if (rec is not None and rec.get("key") == ck
                 and rec.get("w") == img.width() and rec.get("h") == img.height()
                 and rec.get("tex") is not None):
             return rec["tex"], rec.get("bgra", 0), rec.get("premul", 0)
-        fmt = img.format()
+        if premultiply:
+            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+            fmt = img.format()
         bgra = 0
         premul = 0
         if fmt in (QImage.Format_ARGB32_Premultiplied, QImage.Format_RGB32):
@@ -463,7 +542,7 @@ class SceneStage:
         else:
             ctx.blend_func = (moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA)
 
-    def _layer_quads(self, lay):
+    def _layer_quads(self, lay, *, mapping_alpha=False):
         """把一层展开成若干四边形（普通 1 个；glitch 切片 N 个）。
 
         返回 [(tex, bgra, opacity, blend, 16-float-bytes), ...]。
@@ -474,9 +553,31 @@ class SceneStage:
         if img is None or img.isNull():
             return []
         slot = str(lay.get("slot") or ("L:%d" % id(img)))
-        tex, bgra, premul = self._upload(slot, img, lay.get("version"))
+        effect = lay.get("build_up")
+        version = lay.get("version")
+        if effect and self._build_pass is None:
+            if isinstance(img, QImage):
+                from cpu_build_up import filtered
+                img = filtered(img, effect)
+                version = None  # re-upload animated pixels even for a still image
+            effect = None
+        tex, bgra, premul = self._upload(slot, img, version,
+                                         mapping_alpha=mapping_alpha or bool(effect))
         if tex is None:
             return []
+        if effect:
+            # All quads are queued before the first draw. Each live source needs
+            # a separate texture, reused by ordinal rather than by media ID.
+            key = ("build_up", self._build_index)
+            self._build_index += 1
+            try:
+                target = self._pixel_passes().target(key, (self._w, self._h))
+                self._build_pass.draw(tex, target, effect, bgra)
+                tex, bgra, premul = target.color_attachments[0], 0, 0
+            except Exception as exc:
+                self._log("Build Up GPU fallback: %s" % exc)
+                self._build_pass.close()
+                self._build_pass = None
         W = float(self._w)
         H = float(self._h)
         x0 = float(lay.get("x") or 0.0)
@@ -487,14 +588,16 @@ class SceneStage:
         op = max(0.0, min(1.0, float(lay.get("opacity", 1.0) or 0.0)))
         blend = lay.get("blend")
         out = []
-        if lay.get("glitch") and abs(rot) < 1e-3:
-            seed = int(lay.get("glitch_seed") or int(time.time() * 1000))
-            rng = np.random.default_rng(seed & 0x7FFFFFFF)
-            step = max(8.0, th / 24.0)
-            yy = 0.0
-            while yy < th:
-                sh = min(step, th - yy)
-                off = float(rng.integers(-40, 41)) if rng.random() < 0.35 else 0.0
+        kv_seed = lay.get("kv_glitch_seed")
+        if kv_seed is not None or (lay.get("glitch") and abs(rot) < 1e-3):
+            if kv_seed is not None:
+                from layer_policy import glitch_rows
+                th = max(1, round(th))
+                rows = glitch_rows(th, kv_seed)
+            else:
+                seed = int(lay.get("glitch_seed") or int(time.time() * 1000))
+                rows = _glitch_rows(th, seed)
+            for yy, sh, off in rows:
                 data = []
                 for dx, dy, u, v in (
                         (x0 + off, y0 + yy, 0.0, yy / th),
@@ -507,7 +610,6 @@ class SceneStage:
                     data.extend((nx, ny, u, v))
                 out.append((tex, bgra, premul, op, blend,
                             struct.pack("<16f", *data)))
-                yy += step
         else:
             out.append((tex, bgra, premul, op, blend,
                         struct.pack("<16f", *_quad_ndc(
@@ -660,7 +762,73 @@ class SceneStage:
         except Exception as e:                                 # noqa: BLE001
             self._spout_err = "sendFbo: %s" % e
 
-    def compose(self, scene, readback=True):
+    def _release_pack_buffers(self):
+        self._pack_key = None
+        for buf in self._pack_buffers:
+            try:
+                buf.release()
+            except Exception:
+                pass
+        self._pack_buffers.clear()
+
+    def _readback_image(self, width, height, fmt, pipeline):
+        """Rotate writable 1080p buffers for pipelined output, capped at 32 MiB.
+
+        The sender keeps at most two queued images and one being uploaded.
+        Return a separate QImage handle *after* filling, so bits() detaches
+        on reuse if a slower consumer still owns a snapshot.
+        """
+        key = (width, height, fmt)
+        if not pipeline or width * height * 4 > 8 * 1024 * 1024:
+            self._readback_pool = []
+            return QImage(width, height, fmt)
+        if getattr(self, "_readback_shape", None) != key:
+            self._readback_shape = key
+            self._readback_pool = []
+        pool = self._readback_pool
+        if len(pool) == 4:
+            pool.append(pool.pop(0))
+        else:
+            pool.append(QImage(width, height, fmt))
+        return pool[-1]
+
+    def _read_pixels(self, fbo, target, pipeline_key):
+        """Overlap one GL read with composition. Never publish the priming slot."""
+        now = time.perf_counter()
+        if (pipeline_key is None or self._pack_disabled
+                or len(target) > 32 * 1024 * 1024):
+            self._pack_key = None
+            fbo.read_into(target, components=4, alignment=1)
+            return True
+        try:
+            if not self._pack_buffers or self._pack_buffers[0].size != len(target):
+                self._release_pack_buffers()
+                for _ in range(2):
+                    self._pack_buffers.append(self._ctx.buffer(reserve=len(target), dynamic=True))
+            write, previous = self._pack_buffers
+            ready = self._pack_key == pipeline_key and now - self._pack_time < .25
+            # Map the completed slot before enqueuing this frame's transfer.
+            # Otherwise a blocking buffer read can also wait for the newer DMA.
+            if ready:
+                reader = getattr(self, "_pack_reader", None)
+                if reader is None or not reader(previous, target):
+                    # Keep ModernGL as fallback if DSA was rejected.
+                    self._pack_reader = None
+                    previous.read_into(target)
+            fbo.read_into(write, components=4, alignment=1)
+            self._pack_buffers.reverse()
+            self._pack_key = pipeline_key
+            self._pack_time = now
+            return ready
+        except Exception:
+            # A driver may not support pixel pack buffers. Keep the existing
+            # synchronous path available for the rest of this GL context.
+            self._release_pack_buffers()
+            self._pack_disabled = True
+            fbo.read_into(target, components=4, alignment=1)
+            return True
+
+    def compose(self, scene, readback=True, raw=False, read_target=None):
         if self._failed:
             return None
         try:
@@ -680,7 +848,8 @@ class SceneStage:
             t0 = time.perf_counter()
             self._up_ms = 0.0
             self._readback_ms = 0.0
-            alpha = bool(scene.get("alpha"))
+            mapping_alpha = bool(scene.get("mapping_alpha"))
+            alpha = mapping_alpha or bool(scene.get("alpha"))
             fbo_a.use()
             self._ctx.viewport = (0, 0, w, h)
             self._ctx.disable(moderngl.DEPTH_TEST)
@@ -692,9 +861,10 @@ class SceneStage:
             # 与 CPU 一致：描述列表从上到下，绘制从下往上。
             # 先把所有四边形一次性写进 VBO，再逐层绑定纹理 draw —— 避免
             # 每层 glBufferSubData 等待上一层 draw 完成（真机 50ms 的根因）。
+            self._build_index = 0
             draws = []
             for lay in reversed(layers):
-                draws.extend(self._layer_quads(lay))
+                draws.extend(self._layer_quads(lay, mapping_alpha=mapping_alpha))
             if self._bc_textures is not None:
                 active_slots = {str(lay.get('slot') or ('L:%d' % id(lay.get('img')))) for lay in layers
                                 if isinstance(lay.get('img'), BcFrame)}
@@ -763,6 +933,7 @@ class SceneStage:
             fbo_a.color_attachments[0].use(0)
             self._final['u_tex'].value = 0
             self._final['u_lut'].value = 1
+            self._final['u_mapping_alpha'].value = mapping_alpha
             if lut_tex is not None:
                 lut_tex.use(1)
                 self._final['u_use_lut'].value = 1.0
@@ -771,7 +942,8 @@ class SceneStage:
             self._vao_final.render(moderngl.TRIANGLE_STRIP)
             if intermediate:
                 passes = self._pixel_passes()
-                processed = passes.apply(final_target, fx_plan) if has_effects else final_target
+                processed = (passes.apply(final_target, fx_plan, mapping_alpha=mapping_alpha)
+                             if has_effects else final_target)
                 passes.draw(processed, out_fbo)
             # ★ 2026-11-26：Build Up 闪白在**最终输出 FBO**上叠（LUT 之后），
             #   主屏和独立屏都通过这里出图；不再依赖各屏的 layers 列表。
@@ -810,6 +982,7 @@ class SceneStage:
                 self._send_spout(sid, out_fbo, w, h)
             _t_spout = (time.perf_counter() - _ts) * 1000.0
             if not readback:
+                self._pack_key = None
                 self._frames += 1
                 self._last_ms = (time.perf_counter() - t0) * 1000.0
                 self._total_ms += self._last_ms
@@ -820,13 +993,26 @@ class SceneStage:
                                "total": (time.perf_counter() - t0) * 1000.0}
                 return None
             tr = time.perf_counter()
-            data = out_fbo.read(components=4, alignment=1)
+            # Read into the final owner. Never expose an image backed by a
+            # rotating sink to the asynchronous Spout or GUI queues.
+            fmt = QImage.Format_ARGB32_Premultiplied if alpha else QImage.Format_RGB32
+            img = None if raw else self._readback_image(ow, oh, fmt, scene.get("pipeline"))
+            target = read_target if raw else img.bits()
+            if target is not None and len(target) == ow * oh * 4 and hasattr(out_fbo, "read_into"):
+                key = None
+                if scene.get("pipeline") and not scene.get("blackout") and not scene.get("display"):
+                    key = (sid, ow, oh, alpha, scene["pipeline"])
+                if not self._read_pixels(out_fbo, target, key):
+                    self._last_img = None
+                    return None
+                data = target
+            else:
+                self._pack_key = None
+                data = out_fbo.read(components=4, alignment=1)
+                if not raw:
+                    img = QImage(data, ow, oh, ow * 4, fmt).copy()
             self._readback_bytes += ow * oh * 4
             self._readback_ms = (time.perf_counter() - tr) * 1000.0
-            fmt = (QImage.Format_ARGB32_Premultiplied if alpha
-                   else QImage.Format_RGB32)
-            img = QImage(data, ow, oh, ow * 4, fmt).copy()
-            self._last_img = img
             self._parts = {"make": 0.0, "draw": 0.0, "upload": self._up_ms,
                            "final": 0.0, "read": self._readback_ms,
                            "present": _t_present, "spout": _t_spout,
@@ -834,7 +1020,11 @@ class SceneStage:
             self._frames += 1
             self._last_ms = (time.perf_counter() - t0) * 1000.0
             self._total_ms += self._last_ms
-            return img
+            if raw:
+                self._last_img = None
+                return data, ow, oh
+            self._last_img = QImage(img)
+            return self._last_img
         except Exception as e:                                 # noqa: BLE001
             self._fail("%s: %s" % (type(e).__name__, e))
             return None
@@ -881,6 +1071,8 @@ class SceneStage:
                 "parts": dict(getattr(self, "_parts", {}) or {})}
 
     def close(self):
+        self._readback_pool = []
+        self._last_img = None
         try:
             if self._window is not None:
                 glfw.make_context_current(self._window)
@@ -890,9 +1082,13 @@ class SceneStage:
             if self._destination_blend is not None:
                 self._destination_blend.close()
                 self._destination_blend = None
+            if self._build_pass is not None:
+                self._build_pass.close()
+                self._build_pass = None
             if self._postprocess is not None:
                 self._postprocess.close()
                 self._postprocess = None
+            self._release_pack_buffers()
             for target in self._preview_fbos.values():
                 target.color_attachments[0].release()
                 target.release()

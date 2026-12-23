@@ -9,8 +9,13 @@ from tags_def import DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH
 
 class Frames:
     def __init__(self, frames):
-        self.frames = iter(frames)
+        data = list(frames)
+        self.count = len(data)
+        self.frames = iter(data)
         self.released = False
+
+    def get(self, prop):
+        return self.count if prop == cv2.CAP_PROP_FRAME_COUNT else 0.0
 
     def isOpened(self):
         return True
@@ -42,13 +47,13 @@ def test_frame_difference_and_flicker_boundaries(monkeypatch, amplitude, motion,
 
 
 class FpsFrames(Frames):
-    """Frames with a readable frame rate (Frames itself has no `get`, like the real old one)."""
+    """Frames with a readable frame rate (keep the fixture frame count)."""
     def __init__(self, frames, fps):
         super().__init__(frames)
         self.fps = float(fps)
 
     def get(self, prop):
-        return self.fps if prop == cv2.CAP_PROP_FPS else 0.0
+        return self.fps if prop == cv2.CAP_PROP_FPS else super().get(prop)
 
 
 def _strobe_frames(bright=200, hold_on=8, hold_off=22, cycles=3):
@@ -64,8 +69,8 @@ def _strobe_frames(bright=200, hold_on=8, hold_off=22, cycles=3):
     return frames
 
 
-def test_global_strobe_promotes_low_median_motion_to_high(monkeypatch):
-    """007.mov：帧差中位数被静止保持帧拉低，但整帧亮暗周期性剧变 ⇒ 应是高动态。"""
+def test_global_strobe_keeps_event_flag_and_uses_music_tier(monkeypatch):
+    """007.mov：保留全局突变检测，最终分档与音乐使用同一分界线。"""
     frames = FpsFrames(_strobe_frames(), 30.0)
     monkeypatch.setattr(cv2, "VideoCapture", lambda *args: frames)
     result = Tagger.analyze_dynamic("strobe.mov", "video", with_coverage=True, with_metrics=True)
@@ -75,7 +80,11 @@ def test_global_strobe_promotes_low_median_motion_to_high(monkeypatch):
     assert metrics["strobe"] is True
     assert metrics["jump_n"] == 6
     assert metrics["jump_rate"] == pytest.approx(2.0)
-    assert Tagger.motion_from_metrics(metrics, "bg") == DYNAMIC_HIGH
+    from dynamic_rating import score_from_metrics
+    # The legacy event detector above reports high. The measured score is
+    # between 67 and 72, so the final music-aligned label must be medium.
+    assert .67 <= score_from_metrics(metrics, "bg") < .72
+    assert Tagger.motion_from_metrics(metrics, "bg") == DYNAMIC_MID
 
 
 def test_global_strobe_rate_is_time_normalized(monkeypatch):

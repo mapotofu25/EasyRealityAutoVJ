@@ -48,6 +48,7 @@ log = logging.getLogger("autovj.audio_playback")
 
 # 默认播放采样率（仅在需要重采样时作为目标率）
 SR = 48000
+DEFAULT_PREVIEW_VOLUME = 20
 # 每次交给声卡的时长（秒）。
 # ★ 0.1s 的取舍（实测）：块越大越抗欠载，但 `position_sec()` 是按「已交给声卡的帧号」
 #   算的，块越大 ⇒ 播头越超前（ERCUE 用 0.25s + 0.5s 预喂，起播位置会领先 0.5s）。
@@ -308,6 +309,7 @@ class AudioPlayer:
         #   若期间外部 seek 过就**不覆盖**（否则 seek 会被"正在写的那块"回滚掉）。
         self._seek_seq = 0
         self._lock = threading.Lock()
+        self._volume = DEFAULT_PREVIEW_VOLUME / 100.
         self._stop_ev = None               # 当前播放会话的停止事件（每次 play 新建）
         self._th = None
         # 后台解码
@@ -316,6 +318,11 @@ class AudioPlayer:
         self._load_path = ""
         self._load_th = None
         self._load_token = 0
+
+    def set_volume(self, percent):
+        """Apply linear gain at the preview sink only, never to the decoded track."""
+        with self._lock:
+            self._volume = max(0, min(100, int(percent))) / 100.
 
     # ---------------- 状态 ----------------
     @property
@@ -516,10 +523,12 @@ class AudioPlayer:
             if opened is not None:
                 opened.set()                     # 打开成功 → play() 立刻返回 True
             first = True
+            previous_gain = None
             while not ev.is_set():
                 with self._lock:
                     i = self._i
                     seq = self._seek_seq
+                    gain = self._volume
                 if buf is None or i >= total:
                     break
                 n = preroll if first else block
@@ -527,7 +536,15 @@ class AudioPlayer:
                 chunk = buf[i:i + n]
                 if chunk.shape[0] == 0:
                     break
-                sink.write(np.ascontiguousarray(chunk, dtype=np.float32))
+                # Keep the cached samples intact for replay and seeking.
+                output = np.multiply(chunk, gain, dtype=np.float32)
+                if previous_gain is not None and previous_gain != gain and gain > 0:
+                    # Smooth the first 5 ms of a gain change. Mute is immediate.
+                    count = min(len(chunk), max(1, int(sr * .005)))
+                    ramp = np.linspace(previous_gain, gain, count, dtype=np.float32)
+                    output[:count] = chunk[:count] * ramp[:, None]
+                previous_gain = gain
+                sink.write(output)
                 with self._lock:
                     # ★ 只有真交给声卡之后才推进位置（A5b）；
                     #   若这段时间里外部 seek 过（seq 变了），就不覆盖它的新位置。

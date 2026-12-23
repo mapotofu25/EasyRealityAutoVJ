@@ -34,7 +34,7 @@ _pkgsize/
 wheels/
 
 # ---------- 运行期缓存 ----------
-.agent/workspace/
+.agent/
 thumbs/
 cache/
 Cache/

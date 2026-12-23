@@ -268,6 +268,26 @@ def test_click_blank_clears_selection():
 
 
 # ==========================================================================
+def test_wheel_then_switch():
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtTest import QTest
+
+    v, rt, ly, it = _view(_MP4)
+    events = []
+    v.xform_committed.connect(lambda *args: events.append(args))
+    pt = QPointF(v.rect().center())
+    for _ in range(2):
+        v.wheelEvent(QWheelEvent(pt, pt, QPoint(), QPoint(0, 120), Qt.NoButton,
+                                 Qt.NoModifier, Qt.NoScrollPhase, False))
+    assert not events
+    v.set_selection(ly.lyr_id, "i2")
+    assert len(events) == 1 and events[0][:2] == (ly.lyr_id, it.item_id), events
+    assert abs(events[0][2]["scale"] - 1.12 ** 2) < 1e-8
+    QTest.qWait(320)
+    assert len(events) == 1, events
+
+
 def main() -> int:
     global APP, _TMP, _MP4
     APP = QApplication.instance() or QApplication([])
@@ -276,6 +296,7 @@ def main() -> int:
     _make_mp4(mp4)
     _MP4 = mp4
     tests = [
+        ("#33 滚轮后立即切换片段只提交原片段一次", test_wheel_then_switch),
         ("crop_apply 纯函数", test_crop_apply_pure),
         ("进/出裁切模式", test_enter_exit_crop_mode),
         ("把手拖动 ⇒ crop", test_handle_drag_commits_crop),

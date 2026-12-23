@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import logging
 import os
+import sqlite3
 from queue import Empty, Full, Queue
 import threading
 import time
@@ -98,9 +99,22 @@ class ImportWorker(QThread):
                     verify_source = not self.verification_skipped
 
                     def reuse(verify):
-                        return reuse_video(job.item.path, runtime_root(), companion_from=job.source,
-                            cancelled=lambda: self._stop or halt.is_set() or (verify and self.verification_skipped),
-                            progress=job.progress, verify_source=verify)
+                        def cancelled():
+                            return self._stop or halt.is_set() or (verify and self.verification_skipped)
+
+                        # Parallel imports can contend on first-time SQLite schema creation.
+                        # Retry transient lock failures only; never mask bad metadata.
+                        for attempt in range(3):
+                            if cancelled():
+                                raise InterruptedError("Verification cancelled")
+                            try:
+                                return reuse_video(job.item.path, runtime_root(), companion_from=job.source,
+                                                   cancelled=cancelled, progress=job.progress, verify_source=verify)
+                            except sqlite3.OperationalError as exc:
+                                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                                if attempt == 2 or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                                    raise
+                                halt.wait(.05 * (attempt + 1))
 
                     try:
                         analysis = reuse(verify_source)
@@ -173,6 +187,8 @@ class ImportWorker(QThread):
                             continue
                         seen.add(destination)
                         item = MediaItem(destination)
+                        if self.strategy == "link":
+                            item._reference_only = True
                         if not item.kind:
                             skip_n += 1
                             processed += 1

@@ -227,7 +227,23 @@ def write_session(key, snapshot_json) -> bool:
     text = snapshot_json if isinstance(snapshot_json, str) else str(snapshot_json or "")
     if not text:
         return False
-    return _atomic_write_text(session_path(k), text)
+    path = session_path(k)
+    previous = _read_text(path)
+    if previous == text:
+        return True
+    if previous:
+        try:
+            obj = json.loads(previous)
+            valid = isinstance(obj.get("sheet", obj).get("tracks"), list)
+        except (ValueError, AttributeError):
+            valid = False
+        if not _atomic_write_text(path + (".bak" if valid else ".damaged"), previous):
+            return False
+    return _atomic_write_text(path, text)
+
+
+def read_backup(key):
+    return None if disabled() else _read_text(session_path(key) + ".bak")
 
 
 def read_session(key):
@@ -242,7 +258,11 @@ def remove_session(key) -> bool:
     if disabled():
         return False
     try:
-        os.remove(session_path(key))
+        for suffix in ("", ".bak"):
+            try:
+                os.remove(session_path(key) + suffix)
+            except FileNotFoundError:
+                pass
         return True
     except OSError:
         return True

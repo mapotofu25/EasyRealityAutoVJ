@@ -688,12 +688,24 @@ def test_diag_line_appends_per_layer_breakdown(monkeypatch, tmp_path):
     monkeypatch.setattr(_em, "storage_join", lambda *a: str(out))
 
     eng._cue_diag(1143560817, 12, 252.34, "ok", 252.7, _time.perf_counter())
-    line = out.read_text(encoding="utf-8").strip().splitlines()[-1]
+    # Diagnostic writes are asynchronous. Wait for a complete line, not just creation.
+    deadline = _time.monotonic() + 2
+    while True:
+        try:
+            data = out.read_bytes()
+        except FileNotFoundError:
+            data = b""
+        if data.endswith(b"\n"):
+            break
+        assert _time.monotonic() < deadline, "cue writer did not finish the log record"
+        _time.sleep(.01)
+    line = data.decode("utf-8").strip().splitlines()[-1]
     assert "track=" in line and "why=" in line          # 老字段顺序不变
     assert " | layers=" in line
     seg = line.split(" | layers=", 1)[1]
-    assert "码表图层(测试11)" in seg and "测试11.ercue" in seg
-    assert "码表图层(canwe)" in seg and "canwe.ercue" in seg
+    assert "测试11" not in line and "canwe" not in line and ".ercue" not in line
+    assert seg.count("<layer-") == 2
+    assert len({part.partition("/rt=")[0] for part in seg.split(" ; ")}) == 2
     # ★ 2026-12-01：`cur=` 语义易误读（子层**状态**数 != 活动 item 数）⇒ 改名 `sub=`，
     #   并给 `it=活动/总`：现场 `it=0/2` 才表示"这条曲目此刻没内容"。
     assert "cur=" not in seg

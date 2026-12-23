@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """代理转码队列：无 alpha -> 1080p DXV DXT1；alpha -> 1080p ProRes 4444。
 
-只在后台线程跑；一次一个文件；演出中暂停；原子替换；失败保留原文件。
+后台并发编码，演出中暂停。proxy_policy 决定能否替换库内文件。
 """
 import hashlib
 import os
 import shutil
 import threading
+import tempfile
 import time
 from fractions import Fraction
 
@@ -17,15 +18,7 @@ import numpy as np
 from PySide6.QtCore import QThread, Signal
 
 import media_manager as mm
-
-
-def _inside_lib(path, lib_dir):
-    try:
-        p = os.path.abspath(path)
-        root = os.path.abspath(lib_dir)
-        return p == root or p.startswith(root + os.sep)
-    except Exception:                                          # noqa: BLE001
-        return False
+from proxy_policy import inside_library as _inside_lib, may_replace
 
 
 def _proxy_dst(src, lib_dir):
@@ -43,6 +36,40 @@ def _proxy_dst(src, lib_dir):
     if d:
         os.makedirs(d, exist_ok=True)
     return dst
+
+
+def _uhd_proxy_dst(src, lib_dir):
+    dst = _proxy_dst(src, lib_dir)
+    token = hashlib.sha256(os.path.normcase(os.path.abspath(src)).encode(
+        "utf-8", "surrogatepass")).hexdigest()[:12]
+    base = os.path.splitext(dst)[0] + "." + token
+    dst = base + ".mov"
+    suffix = 1
+    while os.path.lexists(dst):
+        dst = f"{base}.{suffix}.mov"
+        suffix += 1
+    return dst
+
+
+def _publish_proxy(tmp, dst):
+    if os.name == "nt":
+        os.rename(tmp, dst)
+    else:
+        os.link(tmp, dst)
+        os.unlink(tmp)
+
+
+def _source_identity(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _verify_output(path, frames, width, height):
+    with av.open(path) as check:
+        stream = check.streams.video[0]
+        if (stream.frames != frames or (stream.width, stream.height) != (width, height)
+                or next(check.decode(stream), None) is None):
+            raise RuntimeError("转码结果校验失败，已保留原片")
 
 
 def _alpha_plane(frame):
@@ -143,10 +170,10 @@ class ProxyConvertWorker(QThread):
         self.lib_dir = lib_dir
         self._stop = False
         self._last_warn = ""
-        # ★ 2026-11-21：多文件并行。DXV 编码器本身是单线程（实测 1080p 只有
+        #
         #   ~16 fps，threads/thread_type 都不起作用），单文件串行时整机 CPU
         #   只有 10~15% —— 16 核里 14 核在闲着。改成多个文件同时转，
-        #   实测 2 路 1.8×、4 路 2.9×（CPU 允许时）。文件源/目标同盘时受磁盘限制，
+        #
         #   所以上限压到 3 路。
         self._lock = threading.Lock()
         self._done = 0
@@ -210,36 +237,65 @@ class ProxyConvertWorker(QThread):
             return False
         return False
 
+    @staticmethod
+    def _check_space(directory):
+        # Several encoders can be writing concurrently. Leave room for trailers.
+        if shutil.disk_usage(directory).free < 512 * 1024 * 1024:
+            raise OSError("代理盘剩余空间不足 512 MB，已保留原片")
+
+    def _commit(self, job, tmp, dst, overwrite, source_stat):
+        """Recheck ownership after encoding. A busy original stays untouched."""
+        if self._stop:
+            raise RuntimeError("已取消")
+        src = job["path"]
+        if source_stat is not None and _source_identity(src) != source_stat:
+            raise RuntimeError("转码期间源文件已变化，请重新检测")
+        if overwrite and may_replace(job["item"], src, self.lib_dir, self._path_in_use):
+            try:
+                os.replace(tmp, src)
+                return src, True
+            except PermissionError:
+                pass  # A player can open the source between the check and replace.
+        if overwrite:
+            dst = (_uhd_proxy_dst if job.get("uhd") else _proxy_dst)(src, self.lib_dir)
+        if job.get("uhd"):
+            _publish_proxy(tmp, dst)
+        else:
+            os.replace(tmp, dst)
+        return dst, False
+
     def _convert_one(self, job, idx):
         warn = ""
         src = job["path"]
         fps = max(1.0, float(job.get("fps") or 30.0))
         tw, th = int(job["tw"]), int(job["th"])
         alpha = bool(job.get("alpha", False))
-        overwrite = (_inside_lib(src, self.lib_dir)
-                     and not self._path_in_use(src))
-        dst = src if overwrite else _proxy_dst(src, self.lib_dir)
-        tmp = dst + (".tmp.mov" if not dst.lower().endswith(".tmp.mov") else "")
-        if not tmp.lower().endswith(".mov"):
+        uhd = bool(job.get("uhd"))
+        source_stat = _source_identity(src) if uhd else None
+        overwrite = may_replace(job["item"], src, self.lib_dir, self._path_in_use)
+        dst = src if overwrite else (
+            _uhd_proxy_dst(src, self.lib_dir) if uhd else _proxy_dst(src, self.lib_dir))
+        if uhd:
+            directory = os.path.dirname(os.path.abspath(dst))
+            self._check_space(directory)
+            fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp.mov")
+            os.close(fd)
+        else:
             tmp = dst + ".tmp.mov"
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
         codec = "prores_ks" if alpha else "dxv"
         pix_fmt = "yuva444p10le" if alpha else "rgba"
-        rate = Fraction(1, max(1, int(round(fps))))
-        out = av.open(tmp, "w", format="mov")
-        st = out.add_stream(codec, rate=Fraction(max(1, int(round(fps)))))
-        st.width, st.height, st.pix_fmt = tw, th, pix_fmt
-        if alpha:
-            st.options = {"profile": "4444"}
-        total = max(1, int(round(float(job.get("dur") or 0.0) * fps)))
-        t0 = time.perf_counter()
+        out = None
         n = 0
         truncated = False
         try:
+            fps_q = Fraction(fps).limit_denominator(100000) if uhd else Fraction(round(fps))
+            rate = 1 / fps_q
+            out = av.open(tmp, "w", format="mov")
+            st = out.add_stream(codec, rate=fps_q)
+            st.width, st.height, st.pix_fmt = tw, th, pix_fmt
+            if alpha:
+                st.options = {"profile": "4444"}
+            t0 = time.perf_counter()
             frames = _iter_bgra(job)
             while True:
                 try:
@@ -247,10 +303,10 @@ class ProxyConvertWorker(QThread):
                 except StopIteration:
                     break
                 except Exception as exc:                       # noqa: BLE001
-                    # 源文件尾部损坏（实测 1 (22).mov 第 2324/2375 帧起
+                    #
                     # `avcodec_send_packet() Invalid data`）：已经转好的
                     # 部分仍然可用，别把整个代理丢掉。
-                    if n <= 0:
+                    if uhd or n <= 0:
                         raise
                     truncated = True
                     warn = "%s: 第 %d 帧后无法解码（%s）" % (
@@ -261,6 +317,8 @@ class ProxyConvertWorker(QThread):
                 # 演出开始就暂停（每 30 帧检查一次，单文件也能及时让出 CPU）
                 if n and n % 30 == 0 and not self._wait_if_running():
                     raise RuntimeError("已取消")
+                if uhd and n % 12 == 0:
+                    self._check_space(directory)
                 if bgra.shape[1] != tw or bgra.shape[0] != th:
                     bgra = cv2.resize(bgra, (tw, th), interpolation=cv2.INTER_AREA)
                 vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(bgra), format="bgra")
@@ -279,21 +337,14 @@ class ProxyConvertWorker(QThread):
                     avg = el / max(1, done)
                     eta = avg * max(0, len(self.jobs) - done)
                     self.progress.emit(done, len(self.jobs), os.path.basename(src), eta)
+            if uhd and (not n or (job.get("source_frames") and n != job["source_frames"])):
+                raise RuntimeError("代理帧数不完整，已保留原片")
             for pkt in st.encode(None):
                 out.mux(pkt)
             out.close()
-            try:
-                os.replace(tmp, dst)
-            except PermissionError:
-                # 转换期间素材被自动池选中/播放器打开：源文件不能覆盖。
-                # 把已经转好的临时文件放进 `素材库\已转码`，改走代理引用。
-                if not overwrite:
-                    raise
-                alt = _proxy_dst(src, self.lib_dir)
-                if os.path.abspath(alt) == os.path.abspath(dst):
-                    raise
-                os.replace(tmp, alt)
-                dst, overwrite = alt, False
+            if uhd:
+                _verify_output(tmp, n, tw, th)
+            dst, overwrite = self._commit(job, tmp, dst, overwrite, source_stat)
         except Exception:
             try:
                 out.close()
@@ -332,6 +383,8 @@ class ProxyConvertWorker(QThread):
         it = job["item"]
         try:
             it.proxy_path = None if meta["overwrite"] else dst
+            if meta["overwrite"]:
+                it._proxy_meta = None
             it._codec = meta["codec"]
             it._is_dxv = bool(meta["is_dxv"])
             it._has_alpha = bool(meta["has_alpha"])

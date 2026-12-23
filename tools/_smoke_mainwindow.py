@@ -103,11 +103,11 @@ def check_ui_copy(window):
         ck("文案：音乐曲库 " + code, window.lbl_p2_desc.text() == T(
             "导入音乐并扫描 BPM、节拍网格和能量段落。"))
         ck("文案：码表 " + code, panel.lbl_desc.text() == T(
-            "管理已导入的 Cue 包。编辑请使用 EasyRealityCue。"))
-        section = window.settings._sections["逐拍交替（仅前景 · 仅 Drop）"]
+            "管理已导入的 Cue 包。编辑请使用 Easy Reality Cue。"))
+        section = window.settings._sections["段落演出"]
         section.retranslate()
         ck("文案：Drop 标题与配置兼容 " + code,
-           section.btn.text() == T("Drop 段交替"))
+           section.btn.text() == T("段落演出") and window.settings._section_tabs.tabText(1) == "Drop")
         ck("文案：Drop 规则 " + code, window.settings.chk_beat_alt.toolTip() == T(
             "仅前景层，仅 Drop 段；无能量段落数据时不触发。每个新 Drop 段更换素材对，段内按 A/B 交替。背景层沿用原切换方式。"))
         seen = []
@@ -148,7 +148,7 @@ def check_live_section_status(window):
     try:
         for language in ("zh", "en"):
             set_lang(language)
-            for name, shown in (("build", "Build-up"), ("drop", "Drop")):
+            for name, shown in (("build", "Build Up"), ("drop", "Drop")):
                 snapshot = window.audio.state.snapshot()
                 snapshot.update(running=True, display_section={"label": name,
                     "updated_at": time.perf_counter()})
@@ -157,7 +157,7 @@ def check_live_section_status(window):
                     window.resize(1280, 720)
                     pump()
                     ck("实时段落中英文刷新 %s %s" % (language, name),
-                       label.text() == Tf("段落：{}", shown))
+                       label.text() == Tf("估计：{}", shown))
                     ck("实时段落完整可见 %s %s" % (language, name), label.isVisible()
                        and label.width() >= label.sizeHint().width()
                        and window.statusBar().rect().contains(label.geometry()))
@@ -173,7 +173,7 @@ def check_live_section_status(window):
 
 
 def check_bpm_and_switch_status(window):
-    from i18n import lang, set_lang
+    from i18n import Tf, lang, set_lang
 
     previous_lang = lang()
     original_engine = window.engine
@@ -193,23 +193,33 @@ def check_bpm_and_switch_status(window):
             set_lang(language)
             window._bpm_lib_hold, window._bpm_last_display = (0., 0., -1), ""
             audio.update(bpm_display=220., bpm=220.)
+            ui["section_cd"] = 8
+            section = Tf("  |  距下一段 {} 拍", 8)
+            section_label = "距下一段" if language == "zh" else "beats to next section"
+            clip_label = "拍切换" if language == "zh" else "beats to next switch"
             for running, paused, expected in (
                 (False, False, "未开始" if language == "zh" else "not started"),
                 (True, True, "自动切换已暂停" if language == "zh" else "Automatic switching paused"),
-                (True, False, "还有 0 拍切换" if language == "zh" else "0 beats to next switch"),
+                (True, False, section),
             ):
                 window.engine.running, window.engine.pause_auto = running, paused
                 window._update_status()
                 hud = window.preview_panel.hud.text()
                 ck("预览实际切换状态 %s %s/%s" % (language, running, paused), expected in hud, hud)
+                ck("预览不显示素材切换倒计时 %s" % language, clip_label not in hud, hud)
                 if not running or paused:
                     ck("侧栏实际切换状态 %s %s/%s" % (language, running, paused),
                        expected in window.settings.lbl_cur_mode.text())
                     ck("停止/暂停不显示虚假倒计时", "0 拍切换" not in hud and "beats to switch" not in hud)
+            ui["section_cd"] = None
+            window._update_status()
+            hud = window.preview_panel.hud.text()
+            ck("无歌曲段落时不回退到素材切换倒计时 %s" % language,
+               section_label not in hud and clip_label not in hud, hud)
             audio.update(bpm_display=0., bpm=0., analysis_epoch=1)
             window._update_status()
-            ck("状态栏和预览在重新分析期间保持 BPM %s" % language,
-               "BPM ≈220" in window.lbl_bpm.text() and "BPM ≈220" in window.preview_panel.hud.text())
+            ck("重新分析期间状态栏保持 BPM，预览不重复显示 %s" % language,
+               "BPM ≈220" in window.lbl_bpm.text() and "BPM" not in window.preview_panel.hud.text())
     finally:
         window.audio.state.snapshot, window.engine = audio_snapshot, original_engine
         window._bpm_lib_hold, window._bpm_last_display = previous
@@ -244,9 +254,8 @@ def check_live_hover(window):
     window.grid.addItem(item)
     pump()
     viewport = window.grid.viewport()
-    position = window.grid.visualItemRect(item).center()
-
     def move():
+        position = window.grid.visualItemRect(item).center()
         app.sendEvent(viewport, QMouseEvent(QEvent.Type.MouseMove, QPointF(position),
             QPointF(viewport.mapToGlobal(position)), Qt.NoButton, Qt.NoButton, Qt.NoModifier))
 
@@ -278,7 +287,16 @@ def check_live_hover(window):
     ck("关闭悬停：后台已停止当前素材", wait(lambda: card._decoder.idle))
 
 
-def check_library_filters(window):
+def prepare_filter_fixtures():
+    # File creation belongs to test setup, before the GUI heartbeat is running.
+    paths = [os.path.join(_DATA, "filter-%03d.mov" % i) for i in range(625)]
+    for path in paths:
+        with open(path, "wb") as stream:
+            stream.write(b"isolated library fixture")
+    return paths
+
+
+def check_library_filters(window, paths):
     """Exercise actual combo popups with 625 icon-bearing MediaItems in both grids."""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QIcon, QPixmap
@@ -294,10 +312,7 @@ def check_library_filters(window):
     pixmap.fill(QColor("#4090c0"))
     icon = QIcon(pixmap)
     items = []
-    for index in range(625):
-        path = os.path.join(_DATA, "filter-%03d.mov" % index)
-        with open(path, "wb") as stream:
-            stream.write(b"isolated library fixture")
+    for index, path in enumerate(paths):
         item = MediaItem(path)
         item.kind = "image" if index % 5 == 0 else "video"
         item.roles = {"fg": index % 2 == 0, "bg": index % 2 != 0}
@@ -499,10 +514,16 @@ def check_emergency_import_button(w):
 
 
 def check_octave(window):
-    """倍频修正控件：开关、状态标签（中英）、范围对话框校验、工具条截图。"""
+    """音源页倍频开关、状态标签（中英）、范围对话框校验和截图。"""
     from i18n import lang, set_lang
 
+    dialog = window._make_audio_dialog()
+    dialog.show()
+    pump()
     controls = window.octave_controls
+    ck("倍频修正仅显示在音频源卡片", dialog.audio_card.isAncestorOf(controls)
+       and dialog.isAncestorOf(controls)
+       and not window._top_bar_frame.isAncestorOf(controls))
     previous_lang = lang()
     engine = window.engine
     original_snapshot = engine.ui_snapshot
@@ -532,8 +553,8 @@ def check_octave(window):
                 ck("倍频状态显示「%s」(%s)" % (expect, language),
                    controls.label.isVisible() and expect in controls.label.text(),
                    controls.label.text())
-            ck("保存倍频修正工具条 (%s)" % language,
-               window._top_bar_frame.grab().save(
+            ck("保存倍频修正面板 (%s)" % language,
+               dialog.grab().save(
                    os.path.join(_workspace, "octave-topbar-%s.png" % language)))
             controls.show_range()
             QApplication.processEvents()
@@ -555,8 +576,48 @@ def check_octave(window):
         controls.settings["octave_low"] = previous_low
         controls.settings["octave_high"] = previous_high
         controls.button.setChecked(previous_enabled)
+        dialog.reject()
+        pump()
+        ck("关闭音源窗口后收回倍频控件", controls.isHidden() and controls.parent() is window)
         set_lang(previous_lang)
         window.retranslate_ui()
+
+
+def check_stage_toolbar(w):
+    from PySide6.QtCore import QRect
+    from i18n import T
+    def capture(name):
+        pump()
+        w.grab(QRect(0, 0, w.width(), 145)).save(os.path.join(_workspace, name + ".png"))
+        menu = w.btn_stage_view.menu()
+        menu.aboutToShow.emit()
+        actions = {act.text(): act for act in menu.actions()}
+        ck(name + " 视图菜单", (T("屏幕自动吸附") in actions) == (name != "stage"))
+        hud = actions[T("显示演出信息 HUD")]
+        old = w.preview_panel.chk_hud.isChecked()
+        hud.trigger()
+        ck(name + " HUD 可切换", w.preview_panel.chk_hud.isChecked() != old)
+        hud.trigger()
+        ck(name + " 视图按钮可见", w.btn_stage_view.isVisible())
+    capture("stage")
+    ck("单屏工具条", w.single_mode_combo.isVisible() and not w.btn_gpu.isVisible()
+       and not w.single_cfg_combo.isVisible() and not w.btn_multi_out.isVisible())
+    for mode in ("multi", "single"):
+        w.single_mode_combo.activated.emit(w.single_mode_combo.findData(mode))
+        pump()
+        st = w.output_studio
+        w._sync_multi_right()
+        ck("屏幕标题显示当前对象", "·" in w.lbl_multi_scope.text(), w.lbl_multi_scope.text())
+        capture(mode)
+        ck(mode + " 输出模式", st.mode_combo.currentData() == mode
+           and st.btn_canvas.isVisible() == (mode == "single")
+           and st.btn_add_screen.isVisible() and st.btn_open_lib.isVisible())
+        st.btn_cfg_menu.menu().aboutToShow.emit()
+        ck(mode + " 合并配置", not st.cfg_combo.isVisible()
+           and any(a.isChecked() for a in st.btn_cfg_menu.menu().actions()))
+        st.mode_combo.setCurrentIndex(st.mode_combo.findData("stage"))
+        pump()
+        ck("切回单屏", w.single_mode_combo.isVisible() and not st.mode_combo.isVisible())
 
 
 def main():
@@ -572,6 +633,7 @@ def main():
 
     # ---- 1) MainWindow 能构造（BUG-2：NameError 会在这里炸） ----
     try:
+        filter_paths = prepare_filter_fixtures()
         w = ui_main.MainWindow()
         ck("MainWindow() 构造成功", True)
     except Exception as e:                                        # noqa: BLE001
@@ -607,6 +669,7 @@ def main():
     check_live_section_status(w)
     check_bpm_and_switch_status(w)
     check_octave(w)
+    check_stage_toolbar(w)
 
     items = [w.settings.mode_combo.itemText(i) for i in range(w.settings.mode_combo.count())]
     ck("切换节奏下拉含 32/64 拍（6 档）",
@@ -693,7 +756,7 @@ def main():
         traceback.print_exc()
 
     try:
-        check_library_filters(w)
+        check_library_filters(w, filter_paths)
     except Exception as e:                                        # noqa: BLE001
         ck("625 素材筛选接入无异常", False, "%s: %s" % (type(e).__name__, e))
         import traceback

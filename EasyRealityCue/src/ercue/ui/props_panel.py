@@ -121,7 +121,21 @@ class PropsPanel(QWidget):
         lv.addWidget(self.lbl_sel)
 
         g = QGridLayout()
-        g.setVerticalSpacing(4)
+        g.setVerticalSpacing(9)
+        from PySide6.QtWidgets import QTabBar
+        self.categories = QTabBar()
+        self.categories.setObjectName("fields")
+        for caption in ("常用", "转场", "画面", "详情"):
+            self.categories.addTab(caption)
+        lv.addWidget(self.categories)
+        from PySide6.QtWidgets import QPushButton
+        from .av_sync import TITLE
+        self.sync_button = QPushButton(TITLE)
+        self.sync_button.setObjectName("audioImport")
+        self.sync_button.setToolTip("对比视频原声与当前歌曲，找到对应位置。试听满意后再应用。")
+        self.sync_button.hide()
+        lv.addWidget(self.sync_button)
+        lv.addSpacing(6)
         r = 0
 
         # ★★ 2026-11-03：属性表改成**横排多列**（每列 ROWS_PER_COL 行，自动铺列）。
@@ -133,7 +147,7 @@ class PropsPanel(QWidget):
         #   这里只登记字段，真正的行列由 `_reflow()` 按当前宽度算（`resizeEvent` 里重排）。
         self._grid = g
         # [(QLabel, widget, group)]，按加进来的顺序；
-        # group 只用于 **2 列**布局时的语义分列（0=时间/过渡，1=变换/合成/信息）。
+        # group 对应常用、转场、画面、详情四个标签。
         self._fields = []
         self._grp = 0
         self._info_fields = []           # 只读信息行（不 enable/disable、不 commit）
@@ -179,7 +193,7 @@ class PropsPanel(QWidget):
 
         # ★★ 入点 / 出点（旧实现从未做出的功能）
         self.sp_src_in = _dspin(0, 100000, 2, 0.1, " 秒")
-        self.sp_src_in.setToolTip("素材从第几秒开始用")
+        self.sp_src_in.setToolTip("素材从第几秒开始用（旧实现从未做出的功能）")
         self.sp_src_in.valueChanged.connect(self._on_edit)
         add("入点", self.sp_src_in)
 
@@ -188,6 +202,7 @@ class PropsPanel(QWidget):
         self.sp_src_out.valueChanged.connect(self._on_edit)
         add("出点", self.sp_src_out)
 
+        self._grp = 1
         self.cb_tin = QComboBox()
         for k, lbl in TRANS_LABELS:
             self.cb_tin.addItem(lbl, k)
@@ -208,7 +223,7 @@ class PropsPanel(QWidget):
         self.sp_tout.valueChanged.connect(self._on_edit)
         add("出场时长", self.sp_tout)
 
-        self._grp = 1        # ↓↓↓ 以下都属"变换/合成/信息"那一列
+        self._grp = 0
         # ★ 需求 7：变速 = 滑条 + 输入框并排、双向同步（范围严格对照 sp_speed 的 min/max）。
         self.sp_speed = _dspin(SPEED_MIN, SPEED_MAX, 2, 0.05, prefix="×")
         self.sp_speed.setValue(1.0)                  # 初值 ×1.00（连接信号**之前**设，避免伪信号）
@@ -236,6 +251,7 @@ class PropsPanel(QWidget):
         self.sp_speed.valueChanged.connect(self._on_edit)
         add("变速", speedw)
 
+        self._grp = 2
         self.chk_crop = QCheckBox("裁切")
         self.chk_crop.toggled.connect(self._on_edit)
         add("画面裁切", self.chk_crop)
@@ -329,6 +345,7 @@ class PropsPanel(QWidget):
         g.addWidget(self.sp_op, r, 1)
         r += 1
 
+        self._grp = 3
         self.le_note = QLineEdit()
         self.le_note.editingFinished.connect(self._on_edit)
         add("备注", self.le_note)
@@ -341,11 +358,12 @@ class PropsPanel(QWidget):
         self.le_run = ro("段落")
         self.le_item_id = ro("片段 ID")
         self.le_run.setToolTip(
-            "相邻且渲染设置完全相同的片段会自动连成一段：\n"
+            "相邻且**渲染设置完全相同**的片段会自动连成一段：\n"
             "段内不淡入不淡出（硬接），只有段首淡入、段尾淡出。\n"
             "想让两段之间真的切一次，改其中一个属性（混合/大小/变速…）即可断开。")
 
         lv.addLayout(g)
+        self.categories.currentChanged.connect(lambda _: self._reflow(force=True))
         self._reflow(force=True)         # 初排（窗口还没显示，宽度是默认值；resize 后会再排）
         lv.addStretch(1)
 
@@ -410,16 +428,14 @@ class PropsPanel(QWidget):
             g.addWidget(wdg, r, c * 2 + 1)
             g.setColumnStretch(c * 2 + 1, 1)
 
-        grp0 = [f for f in fields if f[2] == 0]
-        grp1 = [f for f in fields if f[2] == 1]
-        if ncol == 2 and grp0 and grp1:
-            # ★ 语义分列：左列"这段是什么时候、怎么进出"，右列"画面怎么画、文件在哪"。
-            #   比"按行数硬切两半"好读（原写法会把"变速"和"大小"拆到两列的两端）。
-            for i, (lb, wdg, _gg) in enumerate(grp0):
-                place(0, i, lb, wdg)
-            for i, (lb, wdg, _gg) in enumerate(grp1):
-                place(1, i, lb, wdg)
-            return
+        visible = []
+        for lb, wdg, group in fields:
+            show = group == self.categories.currentIndex() and self.item is not None
+            lb.setVisible(show)
+            wdg.setVisible(show)
+            if show:
+                visible.append((lb, wdg, group))
+        fields = visible
         rows = (len(fields) + ncol - 1) // ncol
         for i, (lb, wdg, _gg) in enumerate(fields):
             c, r = divmod(i, rows)
@@ -518,6 +534,10 @@ class PropsPanel(QWidget):
             self._loading = False                            # 复位之一
         self._loading = False                                # 复位之二（防御）
         self._update_info()
+        self.categories.setVisible(on)
+        if not on:
+            self.lbl_sel.setText("在时间轴上选择片段，查看或调整属性")
+        self._reflow(force=True)
 
     # ==================================================================
     # 起点 / 时长 / 结束 三者联动（每一处都在 `_loading` 守卫内改控件）

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import uuid
 
-from atomic_io import atomic_write_json, exclusive_lock
+from atomic_io import atomic_write_bytes, exclusive_lock
 from data_schema import StateParts, join_state, split_state
 
 FORMAT = "easyreality.stage-project"
@@ -18,13 +18,14 @@ class ProjectConflict(ValueError):
     pass
 
 
-def read_project(path: Path) -> dict:
+def read_project(path: Path, *, allow_legacy=False) -> dict:
     path = Path(path)
     if path.stat().st_size > MAX_DOCUMENT_BYTES:
         raise ValueError("Project document exceeds size limit")
     document = json.loads(path.read_text(encoding="utf-8-sig"))
     if (not isinstance(document, dict) or document.get("format") != FORMAT
-            or document.get("schema_version") != VERSION
+            or type(document.get("schema_version", 0)) is not int
+            or document.get("schema_version", 0) not in ((0, VERSION) if allow_legacy else (VERSION,))
             or not isinstance(document.get("project"), dict)
             or not isinstance(document.get("id"), str)
             or not isinstance(document.get("revision"), str)):
@@ -36,12 +37,43 @@ def read_project(path: Path) -> dict:
     return document
 
 
+def _write_document(path, document):
+    # Count the exact UTF-8 payload, including indentation and envelope.
+    payload = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2).encode("utf-8")
+    if len(payload) > MAX_DOCUMENT_BYTES:
+        raise ValueError("Project document exceeds size limit")
+    atomic_write_bytes(path, payload)
+
+
+def open_compatible(root, path, expected_id=None):
+    """Upgrade only recognizable envelopes. Never edit a portable original in place."""
+    import hashlib
+    path = Path(path)
+    document = read_project(path, allow_legacy=True)
+    if expected_id and expected_id != document["id"]:
+        raise ProjectConflict("The active path now points to another project")
+    if document.get("schema_version") == VERSION:
+        return path, document
+    signature = hashlib.sha256(json.dumps([str(path.resolve()), document],
+                                          sort_keys=True).encode()).hexdigest()
+    target = Path(root) / "projects" / "upgraded" / signature / "show.eravjproject"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with exclusive_lock(Path(str(target) + ".lock")):
+        if not target.exists():
+            _write_document(target, dict(document, schema_version=VERSION))
+        upgraded = read_project(target)
+        if upgraded["id"] != document["id"]:
+            raise ProjectConflict("Upgraded copy belongs to another project")
+        return target, upgraded
+
+
 def write_project(path: Path, project: dict, *, name=None, previous=None, source_id=None) -> dict:
     path = Path(path)
     with exclusive_lock(Path(str(path) + ".lock")):
         current = read_project(path) if path.exists() else None
-        if (current and (previous is None or current["revision"] != previous.get("revision"))
-                or not current and previous is not None):
+        if (current is None) != (previous is None) or (
+                current is not None and (current["id"] != previous.get("id")
+                                         or current["revision"] != previous.get("revision"))):
             raise ProjectConflict("Project changed in another writer; current file was preserved")
         document = deepcopy(current) if current else {
             "format": FORMAT, "schema_version": VERSION, "id": uuid.uuid4().hex,
@@ -55,7 +87,7 @@ def write_project(path: Path, project: dict, *, name=None, previous=None, source
         parts = split_state(project)
         if parts.settings or parts.shared or parts.devices:
             raise ValueError("Project data must not contain device settings or shared analysis")
-        atomic_write_json(path, document)
+        _write_document(path, document)
         return document
 
 
@@ -68,8 +100,11 @@ class ProjectSession:
         self.path = Path(active["path"]) if isinstance(active, dict) else self.default_path
         if isinstance(active, dict) and not self.path.is_file():
             raise FileNotFoundError(f"Active project is unavailable; locate or restore it: {self.path}")
-        self.document = (read_project(self.path) if self.path.exists() else
-                         write_project(self.path, split_state(state).project, name="Default"))
+        if self.path.exists():
+            self.path, self.document = open_compatible(
+                self.root, self.path, active.get("id") if isinstance(active, dict) else None)
+        else:
+            self.document = write_project(self.path, split_state(state).project, name="Default")
         # A project may have been edited in another process since the last runtime snapshot.
         parts = split_state(state)
         parts.project = deepcopy(self.document["project"])
@@ -109,7 +144,7 @@ class ProjectSession:
 
     def activate(self, state: dict, path: Path) -> dict:
         """Prepare a fresh runtime view; caller commits it only after all show writers stop."""
-        document = read_project(path)
+        path, document = open_compatible(self.root, path)
         parts = split_state(state)
         local_devices = parts.settings.setdefault("_project_devices", {})
         local_devices[self.document["id"]] = deepcopy(parts.devices)

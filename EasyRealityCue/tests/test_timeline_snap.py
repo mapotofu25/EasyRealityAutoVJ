@@ -602,6 +602,32 @@ def test_widget_duplicate_legacy_and_cancel():
 
 
 # ==========================================================================
+def test_escape_during_drag():
+    for mode in ("move", "edit", "trim", "group"):
+        tl, ly, it, other = _build_two()
+        events = []
+        for signal in (tl.moved, tl.group_moved, tl.layer_moved, tl.trimmed):
+            signal.connect(lambda *args: events.append(args))
+        pt = QPoint(int(tl._x(9)), _row_y(tl))
+        if mode == "group":
+            _box_two(tl)
+        elif mode in ("edit", "trim"):
+            QTest.mouseDClick(tl, Qt.LeftButton, Qt.NoModifier, pt)
+            if mode == "trim":
+                pt.setX(int(tl._x(it.at_sec)) + 2)
+        QTest.mousePress(tl, Qt.LeftButton, Qt.NoModifier, pt)
+        dest = pt + QPoint(64, 0)
+        QTest.mouseMove(tl, dest)
+        gesture = tl._trim if mode == "trim" else tl._drag
+        assert gesture and gesture["moved"], mode
+        QTest.keyClick(tl, Qt.Key_Escape)
+        QTest.mouseRelease(tl, Qt.LeftButton, Qt.NoModifier, dest)
+        assert not events, (mode, events)
+        assert tl._snap_guide is None and tl._preview_dx == 0
+        assert tl.edit_mode_item() is None
+        tl.close()
+
+
 def main() -> int:
     global APP
     APP = QApplication.instance() or QApplication([])
@@ -609,6 +635,7 @@ def main() -> int:
     print("T03 · 时间轴新交互测试（#6/#9/#10/#13/#14/#18）")
     print("=" * 70)
     tests = [
+        ("#33 Esc 取消移动、剪辑和整组拖动", test_escape_during_drag),
         ("#14 snap_at 纯函数", test_snap_at_pure),
         ("#14 拖动吸附", test_widget_snap_drag),
         ("#6 标尺 seek", test_widget_seek_requested),

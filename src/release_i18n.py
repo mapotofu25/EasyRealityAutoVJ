@@ -1,0 +1,37 @@
+"""Labels for the release and feedback dialogs."""
+
+TRANSLATIONS = {
+    "检查更新": "Check for updates",
+    "启动时检查更新": "Check for updates on startup",
+    "正在检查更新…": "Checking for updates…",
+    "问题与建议反馈": "Feedback",
+    "Bug 反馈": "Bug report",
+    "功能建议": "Feature request",
+    "其他": "Other",
+    "请填写反馈内容": "Enter your feedback",
+    "附上运行环境": "Include environment",
+    "附上近期脱敏日志摘要": "Include recent redacted log summaries",
+    "未找到可用的日志摘要。": "No log summaries available.",
+    "复制完整反馈": "Copy full feedback",
+    "已复制，请在 GitHub 正文中粘贴并检查后发布。": "Copied. Paste into the GitHub issue and review before publishing.",
+    "诊断信息仅在本机预览。请复制完整反馈，在 GitHub 粘贴并确认。":
+        "Diagnostics stay local. Copy the full text, paste it into GitHub and review before posting.",
+    "请复制完整反馈并粘贴到 GitHub 正文。": "Copy the full text and paste it into the GitHub issue body.",
+    "确认并打开 GitHub": "Confirm and open GitHub",
+    "将在浏览器打开 {} 的公开 Issue 草稿。请勿填写隐私信息，最终由你在 GitHub 发布。":
+        "Opens a public issue draft for {} in your browser. Omit private information. You publish it on GitHub.",
+    "内容过长，打开 GitHub 后请自行复制正文。": "Long message. Copy it manually after opening GitHub.",
+    "已请求打开浏览器，尚未提交。": "Browser requested. No issue submitted.",
+    "无法打开浏览器，请检查默认浏览器设置。": "Could not open the browser. Check your default browser.",
+    "未找到带下载文件的稳定版。": "No stable releases with downloads found.",
+    "检查失败，请检查网络后重试。": "Check failed. Check your connection and try again.",
+    "更新服务返回的数据无效。": "Invalid response from the update service.",
+    "离屏测试不访问更新服务。": "Update requests are disabled in offscreen tests.",
+    "发现新版本": "Updates available",
+    "版本信息": "Release information",
+    "未知": "Unknown",
+    "本机 {} · 已发布 {}": "Installed {} · Published {}",
+    "查看更新": "View release",
+    "跳过此版本": "Skip this version",
+    "稍后提醒": "Remind me later",
+}

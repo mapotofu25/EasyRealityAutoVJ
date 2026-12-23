@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """能量段落表：曲库里每首歌的「段落边界 + 目标能量 / 档位」。
 
 为什么需要它（用户 2026-10-28 明确要求）
@@ -54,7 +54,7 @@ MIN_SEC = 1.0          # 短于 1 秒的段没有意义（也防除零/负长度
 MAX_TRANS_MS = 2000
 
 #: 自动推档位时的阈值 —— 与 `engine._energy_tier_switch` 的**进档**阈值保持一致，
-#: 这样「填 0.75 自动判 high」和「实测 0.75 进 high」不会打架。
+#
 TIER_HI = 0.72
 TIER_LO = 0.35
 #   ★ 2026-10-30（用户）：「除了高动态低动态 再把中动态也加进来 0.4到0.8」「高动态提到 0.8」
@@ -228,6 +228,8 @@ def normalize(raw, dur=0.0, grid=None, beats=None):
         typ = str(it.get("type") or "").strip().lower()
         if typ in PHRASE_TYPES:
             rec["type"] = typ
+            if typ == "drop" and it.get("dip_beats") == 8:
+                rec["dip_beats"] = 8
         tms = it.get("trans_ms", None)
         if tms is not None:
             try:
@@ -339,11 +341,8 @@ def section_is_drop(row):
     return "drop" in str(row.get("name") or "").lower()
 
 
-#: 频闪策略（2026-12-06 用户确认）：
-#:   intro/outro/build —— 严格禁用频闪；
-#:   drop              —— 频闪优先；
-#:   其余/无 type      —— 按能量随机，不额外管频闪（频闪仍按高动态参与）。
-FLASH_DENY_TYPES = frozenset(("intro", "outro", "build"))
+# Build 禁闪。Intro / Outro 和其他普通段落共用能量门槛。
+FLASH_DENY_TYPES = frozenset(("build",))
 
 
 def section_flash_policy(row):
@@ -508,7 +507,7 @@ AUTO_PCT_LO, AUTO_PCT_HI = 5.0, 95.0   # 归一化用的分位数
 #: 取值来历（2026-11-05）：
 #:   · 80 / 45 是 2026-10-29 按 `_pct_norm`（0~1 拉伸）尺度定的；
 #:   · 换成**相对尺度**（`_dual_dif` 两路取较大）之后，"中边界"那一档会把
-#:     1.5~3.5 dB 的段内起伏全放进来 —— 实测 9 首里 6 首被切成 10~15 段
+#
 #:     （`Pont Point` 16 / `Shape of Sense` 17 / `Feel the Devotion` 20）。
 #:   · ⇒ 中边界抬到与强边界同高（85/85）：**只有"这首歌自己 top 15% 的落差"才算
 #:     段落起点**。剩下的"能不能多切一刀"交给 `AUTO_SEG_SEC` 那道时长预算，
@@ -919,7 +918,7 @@ def _phrase_line(t, ga, gbl, cur=None, dt=0.0, sign=1.0, beats=AUTO_PHRASE_BEATS
         return l16
     # ★ 16 拍线离得够近（≤3 拍）⇒ 老实吸 16 拍线。这一步把触发面收窄到**真正的
     #   半句偏移**（原始边界贴着"奇数八拍"线、离 16 拍线 6 拍以上），否则每条
-    #   边界都能找到"更近的 8 拍线"，全库会大面积改写（实测 71/90 首分段变化，
+    #
     #   而用户要的只是"别把 drop 边界往里拉一个八拍"）。
     #   ⚠ 提到 `near` 门槛之前只是省两次打分：两条路都返回 `l16`，行为不变。
     #   注意 |t-l16|<=3 拍时 |t-l8| >= 5 拍 ⇒ 下面那条 0.5 拍短路不可能命中，
@@ -2373,7 +2372,7 @@ def _align_transition_and_climax(segs, cur, dt, ga, gbl, ok):
 def _shift_odd_chain(segs, cur, dt, ga, gbl, ok):
     """把「连锁错位的连续响段链」整体吸回 **32 拍乐句格**（链首不动）。
 
-    ★★★ 2026-11-07 用户连报 5 首（Bipolar / 9 Oblivious / Black Warrior /
+    ★★★ 2026-11-07 用户连报 5 首（Bipolar / 9 示例曲目 / Black Warrior /
       Dragonborn / System Overloaded）：「drop 少了八拍，后面全部错位八拍」
       「中段 1 少了八拍」「开场 128 拍 Drop，标准 64+64 或 4 个 32 拍」。
       数据结论：BPM 与 anchor 都正确（tempo_fit_score、onset 相位都指向原值），
@@ -2678,7 +2677,7 @@ def _seg_impl(f, dur=0.0, grid=None, win_sec=None, jump_thr=None,
     #   ⚠ 线通道用自己的分位 `AUTO_Q_LINE`（不是 `q_mid`）：`_step_mag` 量的是
     #     **整个台阶**、`dif` 量的是**半个**，共用分位数等于让线通道灵敏度翻倍。
     #   ⚠ 门槛不能用 `dif`（±4 秒窗）：窗口比一个乐句还长，会把「半个乐句的平台」
-    #     放大成边界（实测 218.44 处 dif=0.120 刚过线，但它两侧半句是 0.586/0.616，
+    #
     #     根本没有落差 ⇒ 切出 6.17 秒碎段，又被"最小段长"并给后面，drop 起点反而错）。
     #     改用「这条线两侧**各一个八拍**的均值差」——窗口 3.1 秒，正好一个乐句的一半，
     #     量的是"这里真的换段落了吗"。
@@ -2907,7 +2906,7 @@ def _seg_impl(f, dur=0.0, grid=None, win_sec=None, jump_thr=None,
             # ★★★ 2026-11-06（用户：「Shape of Sense 中段 5 前 16 拍看看能不能切出来」）：
             #   **`dif` 明显够强的边界也不许被合并**。
             #   为什么：合并判据 `_wm` 是**整段均值差**，段一长就被拉平；而 `dif` 是 4 秒
-            #   窗的局部突变，量的是"这里有没有换段落"。实测 148.45s：
+            #
             #     dif = +0.443（强），但两侧段均值差只有 **0.1489**，
             #     而 `_mt` 恰好 = 0.149 ⇒ 差 0.0001 被吃掉 ⇒ 中段 5 前 16 拍消失。
             #   规则：`|dif| >= q_mid * 0.8` 的边界不许合并（0.8 是留一点余量，
@@ -2950,7 +2949,7 @@ def _seg_impl(f, dur=0.0, grid=None, win_sec=None, jump_thr=None,
             # ★★ 2026-10-30（`Outburst Oxygen`「drop1 前面多了 16 拍」）：
             #   短段**明显比自己两侧都安静**（不到较安静一侧的一半）⇒ 并给**前一段**，
             #   绝不并给后面。为什么：这种短段就是 drop 前面的 break/抽低音过门
-            #   （实测 55.44~59.19 只剩 0.03，而两侧是 0.70 / 0.90）。并给后面会让 drop
+            #
             #   从"开始下沉"那一刻算起 —— 红条比真正的 drop 早 4~16 拍（用户看到的
             #   就是"前面多了 16 拍"）。并给前面之后，drop 边界落在"静音→炸"那一步，
             #   再由乐句量化吸到线上。
@@ -3137,7 +3136,7 @@ def _seg_impl(f, dur=0.0, grid=None, win_sec=None, jump_thr=None,
     #   帧索引），边界被吸到乐句线之后两边就对不上了（能量会算到相邻段里去）。
     # ★ 2026-11-05：按「4 个八拍一段」的音乐结构补齐能量抓不到的段尾。
     #   用**短窗**（2 秒）单独算一条落差 —— 主判据那个 4 秒窗会把渐强过渡稀释掉
-    #   （实测 68.63s：4 秒窗 +0.049、2 秒窗 +0.088，而门槛是 0.169）。
+    #
     #   ⚠ 必须放在 `_quantize_phrases` / `_drop_short_seg` **之后**：那两步会把边界
     #     吸到网格线上、还会合并短段，插早了会被它们改掉。
     _short_dif = _dif_win((rms_rel[:n] if rms_rel is not None else None), dt, 2.0)
@@ -4354,7 +4353,7 @@ BRK_STEP = 32.0         # 后链重新落位的步长（拍）
 def _insert_break_transition(segs, cur, dt, ga, gbl, ok):
     """把「被并进大段的独立 8/16 拍过渡」切出来，并把后面的响段链按 32 拍重铺。
 
-    ★★★ 2026-11-07 用户（9 Oblivious，BPM200）：
+    ★★★ 2026-11-07 用户（9 示例曲目，BPM200）：
       「drop 9 前面的 8 拍是一个过渡，之后才是 32 拍 32 拍的段落」。
       取证（`tools/_probe_p8.py`）：k=40（96.758s）这一格 rel=0.299，
       两侧 0.820 / 0.886 —— 一个 **−0.52 的独立低谷**，后面跟着 8 个严格的
@@ -5453,7 +5452,7 @@ def segments_from_edges(f, edges_sec, dur=0.0, grid=None, snap_beats=None,
         pass
     return norm
 
-# ★ 2026-11-16（用户 m05473）：三条「语义形状」规则。
+#
 #   背景：能量口径判不出两类段落 ——
 #     1) 滤波/稀疏型 drop（低频还在、拍点还在，但谱能量低）→ 用「拍级低频起音自相关」认；
 #     2) build 末尾的「假 drop」（短促抬升后立刻回落）→ 单独切 16 拍；
@@ -5947,13 +5946,13 @@ def _fix_inverted_tier(segs, cur, dt, bl=0.0):
 
 
 
-# ★ 2026-11-17（用户 m07502，昏樹海）：三条「响度优先 / 结构重切」加法规则。
+# ★ 2026-11-17（样例，示例曲目）：三条「响度优先 / 结构重切」加法规则。
 #   背景：
 #     1) 104 拍 = 64 拍过渡（2×32）+ 32 拍 build + 8 拍过渡：能量曲线上只看到
 #        一个大平台，DP 会并成 56+48 两段，用户要求按 32/32/32/8 重切；
-#     2) 密度折扣会把「很响但频谱宽」的段落压到 mid（昏樹海 中段8 RMS 1.54，
+#     2) 密度折扣会把「很响但频谱宽」的段落压到 mid（示例曲目 中段8 RMS 1.54，
 #        比 drop 还响，e 只有 0.69）⇒ 响度证据够强时直接判 high；
-#     3) 段尾混进 16 拍近静音（昏樹海 过渡5 末尾 16 拍是空白）⇒ 切掉并进后面的
+#     3) 段尾混进 16 拍近静音（示例曲目 过渡5 末尾 16 拍是空白）⇒ 切掉并进后面的
 #        低能量段，避免整段能量被拉低。
 f_glob = None
 RULE_BUILD_104 = os.environ.get("ERLIB_RULE_BUILD_104", "1") != "0"
@@ -6102,7 +6101,7 @@ def _promote_loud_high(segs, f, cur, dt, ga, bl):
 def _promote_loud_mid(segs, f, cur, dt, ga, bl):
     """响但被打成 low 的段：RMS 接近 high 中位数、但频谱密度不够 high ⇒ 至少升到 mid。
 
-    2026-11-17 用户：昏樹海「过渡5 能量太低了，光看波形都没这么低」——该段 RMS 1.39
+    过渡段能量校正示例：该段 RMS 1.39
     与 drop 中位 1.40 几乎相同，只因 cur 均值 0.80 < 0.85 过不了 loud_high 的门槛。
     """
     try:

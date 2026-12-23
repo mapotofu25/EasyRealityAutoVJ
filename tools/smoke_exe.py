@@ -210,7 +210,8 @@ def main():
                        capture_output=True, encoding="utf-8", errors="replace")
     time.sleep(1)
     # ★ 兜底：按「可执行文件路径」清掉 dist 里的残留（只动 dist 那份，不碰用户的实例）
-    _reap_dist_instances()
+    if not isolated:
+        _reap_dist_instances()
 
     ok = alive and not err
     print("")

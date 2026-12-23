@@ -1,51 +1,18 @@
 # -*- coding: utf-8 -*-
-r"""erlib **扫描核心** —— 复用 ERAVJ 主程序的模块，产出**只有演出要用的四样**。
+"""ERLIB scanner using AVJ shared audio decode, DJ2106 analysis and fingerprints."""
 
-| 产出 | 复用谁 | 耗时 |
-|---|---|---|
-| 音频指纹 | `fp.fingerprint_audio` | ~2.4 s/首（大头） |
-| 节拍网格 | `beatgrid.grid_from_signal` | 复用同一次解码，很便宜 |
-| 波形包络 | `waveform.waveform_from_signal` | 复用同一次解码，极便宜 |
-| 封面 | `erlib.cover.cover_bytes`（**自带的轻量版**，只用 mutagen + PIL） | ~5~15 ms |
-
-另读 ID3 的**艺人/曲名**（`erlib.tags.read_tags`，只给界面看的，不影响识别）。
-
-## ⚠ 曲风已经整块砍掉（2026-10-30「大砍刀」）
-`music_meta` / `audio_genre` / `genre_lookup` / `genre_visual_default` 四个模块
-**已被删除**。本文件原来在 `scan_one` 里 `from music_meta import resolve_music_genre`
-⇒ 点「开始扫描」直接 ImportError（2026-10-31 用户「erlib 只管扫描导出啊」才发现）。
-现在扫描链路**完全不碰曲风**：需要艺人/曲名就自己读标签，不再依赖那两个模块。
-导出包里的 `genres/styles/source/level/ai_zh` 列仍保留（老库/老包兼容），新扫的一律空。
-
-## 为什么每首只解码一次
-主程序 `MusicScanThread._one` 就是这么做的：指纹要整曲解码（2.4s 是大头），
-网格复用同一份 `sig`，不再读第二遍盘。erlib 沿用同一条路径，
-**保证两边的指纹/网格算法逐字节一致**（否则导出的包在演出机上认不出来）。
-
-## 并发
-主程序实测：1/4/8 线程 = 2.94/2.53/2.45 秒·首，**加速只有 1.16~1.20×**
-（瓶颈是磁盘 IO + 内存带宽）。erlib 默认 `min(4, 核数//4)` —— 够用且不抢机器资源。
-"""
-from app_paths import data_root
-from app_paths import storage_join
-
-import io
+from scan_core import decode_audio as decode
 import os
 import sqlite3
 import threading
 import time
 
-import numpy as np
 
 # ★ 2026-11-06：自然排序键统一由 `format.win_sort_key` 提供（三处必须同一口径）
 from erlib.format import win_sort_key  # noqa: E402
 
 AUDIO_EXT = (".flac", ".wav", ".mp3", ".m4a", ".aac", ".aiff", ".aif",
              ".ogg", ".opus", ".wv", ".ape")
-
-# 与主程序一致的解码上限：网格只取前 180s 分析（`beatgrid.grid_from_signal` 默认）
-_GRID_MAXSEC = 180.0
-
 
 def _write_retry(fn, tries=6, delay=0.8):
     """写库遇到 `database is locked` 时退避重试（另一个实例/连接在写）。"""
@@ -82,13 +49,6 @@ def find_audio(root, follow=True):
     return out
 
 
-def decode(path):
-    """解码成「单声道 float32 + 采样率 + 时长」。失败抛异常（由调用方吞）。"""
-    # ★ 2026-11-22：soundfile 对个别 FLAC 会报 "decoder lost sync"；
-    #   统一走 audio_decode（PyAV 兜底），波形/网格才不会整首消失。
-    from audio_decode import decode_mono
-    sig, sr, dur = decode_mono(path, maxsec=None)
-    return sig, int(sr), float(dur)
 
 
 def read_tags(path):
@@ -184,11 +144,26 @@ class Scanner:
         from analysis_library import AnalysisLibrary
         from audio_companions import read_result, publish_result
         library = AnalysisLibrary(runtime_root())
-        if not getattr(self, "_force_companion", False) and companion_path(Path(path)).is_file():
+        from analysis_records import audio_record
+        from beatgrid import GRID_VER
+        from scan_core import MODEL_ID, merge_scan
+        edits = {}
+        if companion_path(Path(path)).is_file():
             try:
                 metadata, automatic, manual, hashes = read_result(path, library, lambda: self._stop)
-                if hashes:
-                    restored = dict(automatic, **manual)
+                restored = dict(automatic, **manual)
+                grid = restored.get("grid") or {}
+                # A force scan skips the prediction, never the user's edits.
+                # Do not merge stale IDs, signatures or model outputs into a rescan.
+                _, edits = audio_record({"music_meta": {path: restored}}, path)
+                if grid.get("build_origin") == "manual":
+                    edits["grid"] = {"build_origin": "manual"}
+                if restored.get("sections_auto") is False:
+                    edits["sections_auto"] = False
+                if (hashes and not getattr(self, "_force_companion", False)
+                        and grid.get("section_model") == MODEL_ID
+                        and grid.get("grid_ver") == GRID_VER and grid.get("beat_len")
+                        and restored.get("sections")):
                     if "grid_manual" in restored:
                         restored["manual"] = restored["grid_manual"]
                     restored.update(src_path=os.path.abspath(path), file_name=os.path.basename(path),
@@ -215,181 +190,12 @@ class Scanner:
         artist, title = read_tags(path)
         t3 = time.perf_counter()
 
-        grid = {}
-        secs = secs_raw = None
-        try:
-            import beatgrid as _bg
-            # ★★ 2026-10-31（用户「erlib 的扫描要和 eravj 一样」）：
-            #   `grid_from_signal` 的 `use_vdj` 默认是 **True**，而主程序
-            #   `MusicScanThread._one` 显式传 `use_vdj=False`（2026-10-30 用户要求
-            #   「去掉 vdj 源，完全依赖本地扫描确定 bpm」）。
-            #   不传 ⇒ erlib 拿 VDJ 的 BPM 当先验 ⇒ 同一个文件两边结果不同：
-            #     实测 `System Overloaded.flac`：erlib bpm=175.0001 / src=vdj /
-            #     anchor=0.0278 / conf=1.0，主程序 bpm=175.0 / src=bt /
-            #     anchor=0.0313 / conf=0.95 —— 锚点差 3.5ms，长曲累积成半拍。
-            #   ⇒ 必须**逐参数照抄主程序**，并把 `out_feats` 拿回来给能量分段复用。
-            _feats = {}
-            g = _bg.grid_from_signal(sig, sr, None, path=path, dur=dur,
-                                     use_vdj=False, out_feats=_feats)
-            if g:
-                # ★ 2026-11-18（用户：八拍线整首偏 4 拍）：
-                #   用「不吸附网格」的分段边界反推八拍相位 —— 真实段落边界落在
-                #   ±4 拍外时，说明整首网格晚了半句，这里把 anchor 挪回对齐位置。
-                #   只在证据一致（边界相位离散度 ≤1 拍、偏移 ≥1.5 拍、边界数 ≥6）时生效。
-                try:
-                    import sections as _sec0
-                    _fr = _feats.get("f")
-                    _dr = float(_feats.get("dur") or 0.0)
-                    _bl = float((g or {}).get("beat_len") or 0.0)
-                    _an = float((g or {}).get("anchor") or 0.0)
-                    if _fr is not None and _dr > 0 and _bl > 0:
-                        _raw = _sec0.auto_segments(_fr, dur=_dr, grid=None) or []
-                        _ts = [float(x["t0"]) for x in _raw[1:]]
-                        if len(_ts) >= 6:
-                            _mods = np.array([((t - _an) / _bl) % 8.0 for t in _ts])
-                            _cand = np.arange(0.0, 8.0, 0.25)
-
-                            def _cd(x, c):
-                                return (x - c + 4.0) % 8.0 - 4.0
-
-                            _best = min(_cand, key=lambda c: float(np.mean(np.abs(_cd(_mods, c)))))
-                            _dev = float(np.mean(np.abs(_cd(_mods, _best))))
-                            if abs(_best) >= 1.5 and _dev <= 1.0:
-                                _sh = -int(round(_best))
-                                _new = (_an + _sh * _bl) % (8.0 * _bl)
-                                g["anchor"] = round(float(_new), 4)
-                                g["phase_fix"] = int(_sh)
-                                _b = float(g.get("base_anchor") or 0.0)
-                                g["phrase"] = int(round((_new - _b) / _bl)) % 8
-                                for _sg in (g.get("segments") or []):
-                                    if isinstance(_sg, dict) and "anchor" in _sg:
-                                        _sg["anchor"] = round(float(_sg["anchor"]) + _sh * _bl, 4)
-                except Exception:                        # noqa: BLE001
-                    pass
-                grid = g
-            # ★ 能量分段（drop 段落）也照抄主程序：同一份 STFT 复用，不重新解码。
-            try:
-                import sections as _sec
-                _f2 = _feats.get("f")
-                _d2 = float(_feats.get("dur") or 0.0)
-                if _f2 is not None and _d2 > 0 and grid:
-                    # ★ 2026-11-16（用户：「用音色分段 能量还是我们之前的算法」）：
-                    #   `ERLIB_SEG_MODE=timbre` 时边界来自音色变化（`timbre_seg`），
-                    #   能量/档位仍由 `sections.segments_from_edges()` 用老口径算；
-                    #   默认（energy）完全走原来的能量分段，互不影响。
-                    # 优先级：环境变量 > %LOCALAPPDATA%\AutoVJ\erlib_settings.json 的 seg_mode > 默认 timbre
-                    _seg_mode = (os.environ.get("ERLIB_SEG_MODE") or "").strip().lower()
-                    if not _seg_mode:
-                        try:
-                            import json as _json
-                            _sp = storage_join(str(data_root()), "erlib_settings.json")
-                            with io.open(_sp, "r", encoding="utf-8") as _sf:
-                                _seg_mode = str((_json.load(_sf) or {}).get("seg_mode")
-                                                or "").strip().lower()
-                        except Exception:                    # noqa: BLE001
-                            _seg_mode = ""
-                    if not _seg_mode:
-                        _seg_mode = "structure"
-                    _sg = None
-                    _sg_from_timbre = False
-                    if _seg_mode == "structure":
-                        # ★ 2026-11-16（The Gravelord）：8 拍块级 DP 结构分段。
-                        #   第一段 drop 之前沿用旧能量分段边界，drop 之后按
-                        #   8/16/32/48/56/64 拍句长重切，不再跑 16 倍数硬修。
-                        try:
-                            import structure_seg as _sseg
-                            _gm = _sec.grid_from_meta(
-                                {"grid": grid, "grid_manual": {}}) or None
-                            _base = _sec.auto_segments(_f2, dur=_d2, grid=_gm)
-                            _af0 = _sec.take_folded_anchor()
-                            if _af0 is not None and isinstance(grid, dict):
-                                grid["anchor"] = _af0
-                                try:
-                                    grid["phrase"] = int((int(grid.get("phrase") or 0) - 4) % 8)
-                                except (TypeError, ValueError):
-                                    grid["phrase"] = 0
-                                _gm = _sec.grid_from_meta(
-                                    {"grid": grid, "grid_manual": {}}) or _gm
-                            _se = _sseg.structure_edges_hybrid(_f2, _d2, _gm, _base)
-                            if _se and len(_se) >= 3:
-                                _sg2 = _sec.segments_from_edges(
-                                    _f2, _se, dur=_d2, grid=_gm, post=False)
-                                # 防碎：结构分段明显比旧能量分段更碎时回退旧结果
-                                _lim = max(len(_base or []) + 3,
-                                           int(len(_base or []) * 1.4))
-                                if _sg2 and len(_sg2) <= _lim:
-                                    _sg = _sg2
-                                    _sg_from_timbre = True
-                        except Exception:                    # noqa: BLE001
-                            _sg = None
-                    elif _seg_mode == "timbre":
-                        try:
-                            import timbre_seg as _tseg
-                            _te = _tseg.edges(sig, sr, grid, dur=dur)
-                            if _te and len(_te) >= 3:
-                                _sg = _sec.segments_from_edges(
-                                    _f2, _te, dur=_d2,
-                                    grid=_sec.grid_from_meta(
-                                        {"grid": grid, "grid_manual": {}}) or None)
-                                _sg_from_timbre = True
-                        except Exception:                    # noqa: BLE001
-                            _sg = None
-                    if _sg is None:
-                        _sg = _sec.auto_segments(
-                            _f2, dur=_d2,
-                            grid=_sec.grid_from_meta(
-                                {"grid": grid, "grid_manual": {}}) or None)
-                    # ★ 折过锚点 ⇒ 写回网格，否则 8 拍线还是旧相位（用户 2026-11-07）
-                    _af = _sec.take_folded_anchor()
-                    if _af is not None and isinstance(grid, dict):
-                        grid["anchor"] = _af
-                        # ★ 2026-11-12：折锚点 = 把八拍头提前 4 拍（等价于翻转
-                        #   半句相位）。只改 anchor 不改 phrase 会让 (anchor, phrase)
-                        #   这一对自相矛盾 —— 主程序 `effective_grid`/详情页按
-                        #   `anchor + phrase*beat_len` 反推基准拍时会整体偏 4 拍。
-                        #   phrase 的定义是「八拍头相对基准拍的拍偏移」，因此同步 -4。
-                        try:
-                            _ph = int(grid.get("phrase") or 0)
-                            grid["phrase"] = int((_ph - 4) % 8)
-                        except (TypeError, ValueError):
-                            grid["phrase"] = 0
-                    # `raw` 同样过乐句判据（只是不吸附位置），与主程序一致；
-                    # 音色模式没有「未吸附」的独立结果，raw 直接复用分段结果。
-                    if _sg_from_timbre:
-                        _sgr = _sg
-                    else:
-                        _sgr = _sec.auto_segments(
-                            _f2, dur=_d2, grid=None,
-                            phrase_grid=_sec.grid_from_meta(
-                                {"grid": grid, "grid_manual": {}}) or None)
-                    if _sg:
-                        secs, secs_raw = _sg, _sgr
-                        # ★ 2026-12-06：与 ERLIB 对齐 —— 类型模型训练用的是
-                        #   scan_core 的规范分段 + raw 八拍段；先统一分段，
-                        #   再只对 raw 做类型标注，显示/播放也用 raw。
-                        try:
-                            import scan_core as _scan_core
-                            _sgc, _sgrc = _scan_core.segments_for_signal(
-                                sig, sr, _d2, grid, _feats)
-                            if _sgc:
-                                secs, secs_raw = _sgc, (_sgrc or _sgc)
-                        except Exception:                    # noqa: BLE001
-                            pass
-                        try:
-                            import phrase_struct as _ps
-                            _gm2 = _sec.grid_from_meta(
-                                {"grid": grid, "grid_manual": {}}) or grid
-                            secs = [dict(s) for s in (secs_raw or secs)]
-                            secs_raw = _ps.annotate_sections_model(
-                                secs_raw, _f2, _gm2, defrag=False)
-                            secs = [dict(s) for s in (secs_raw or secs)]
-                        except Exception:                    # noqa: BLE001
-                            pass
-                del _f2
-            except Exception:                                    # noqa: BLE001
-                pass
-        except Exception:                                        # noqa: BLE001
-            pass
+        from scan_core import analyze_signal
+        analysis = analyze_signal(sig, sr, dur, path=path)
+        if edits:
+            analysis = merge_scan(edits, analysis)
+            if "grid_manual" in edits:
+                analysis["manual"] = edits["grid_manual"]
         t4 = time.perf_counter()
 
         # ★ 波形峰值包络：复用同一次已解码的 `sig`（每首只解码一次），现算现存。
@@ -428,7 +234,9 @@ class Scanner:
         except Exception:                                        # noqa: BLE001
             fsize = 0
 
+        from scan_versions import MUSIC_SCAN_VERSION
         meta = {
+            "scan_version": MUSIC_SCAN_VERSION,
             "rel_path": rel,
             "file_name": os.path.basename(path),
             # ★ 2026-10-31（用户「详情页还得能播放，只是导出的文件不要带位置」）：
@@ -440,10 +248,7 @@ class Scanner:
             "artist": artist,
             "title": title,
             # 曲风四列保留为空（表结构没变，老库/老包还能读；新扫的一律空）
-            "grid": grid,
-            # ★ 2026-10-31：能量段落（与主程序扫描产出完全一致）
-            "sections": secs or [],
-            "sections_raw": secs_raw or [],
+            **analysis,
         }
         sid = song_id_of(path)
         try:
@@ -451,7 +256,10 @@ class Scanner:
             portable.pop("src_path", None)
             portable.pop("rel_path", None)
             portable["song_id"] = sid
-            status = publish_result(path, library, portable, fingerprints=fps, cover=cover_bytes,
+            portable.pop("manual", None)  # scanner-only alias of grid_manual
+            portable, manual = audio_record({"music_meta": {path: portable}}, path)
+            status = publish_result(path, library, portable, manual=manual,
+                                    fingerprints=fps, cover=cover_bytes,
                                     waveform=wf, cancelled=lambda: self._stop)
             if status != "synced":
                 self.stats.setdefault("companion_errors", []).append((os.path.basename(path), status))

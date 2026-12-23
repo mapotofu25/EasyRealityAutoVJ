@@ -16,8 +16,9 @@ class Config(dict):
 
 
 @pytest.mark.parametrize("busy,cpus,count,expected", [
-    (False, 12, 8, 4), (True, 12, 8, 2), (False, 1, 3, 1),
-    (False, 2, 3, 1), (False, None, 5, 3), (False, 12, 1, 1), (False, 12, 0, 0),
+    # Initial GPU window before any clip has returned throughput feedback.
+    (False, 12, 8, 3), (False, 16, 8, 5), (True, 16, 8, 2), (True, 12, 8, 2), (False, 1, 3, 1),
+    (False, 2, 3, 1), (False, None, 5, 2), (False, 12, 1, 1), (False, 12, 0, 0),
 ])
 def test_scan_bounds_active_workers_and_reuses_completed_items(qtbot, monkeypatch, busy, cpus, count, expected):
     import ui_workers

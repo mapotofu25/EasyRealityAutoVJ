@@ -1,34 +1,78 @@
 """Responsive first-run migration before modules cache configuration/cache paths."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import sys
 import threading
 
-from app_paths import DATA_ROOT_ENV, data_root
+from app_paths import data_root
+from legacy_source import choose_source
+from startup_upgrade import PENDING, finish, inspect_startup
 from data_migration import migrate_data
 
 
+def accept_data():
+    finish(data_root())
+
+
+def rollback_data():
+    finish(data_root(), rollback=True)
+
+
+def _show_report(report):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QMessageBox
+    from i18n import T
+    box = QMessageBox()
+    box.setWindowTitle(T("数据迁移"))
+    box.setText(T("数据已升级，原始文件已保留。"))
+    box.addButton(T("进入工程"), QMessageBox.AcceptRole)
+    view = box.addButton(T("查看报告"), QMessageBox.ActionRole)
+    box.exec()
+    if box.clickedButton() == view:
+        path = data_root() / "backups" / ("migration-" + report["active"].split("/")[-1])
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path / "report.json")))
+
+
 def prepare_data(app, *, legacy_lock_held=False):
+    from i18n import T
     root = data_root()
-    if (root / "layout.json").exists():
-        return
-    if getattr(sys, "frozen", False) and not legacy_lock_held:
+    # LIB may share a running AVJ installation only on the ordinary read path.
+    locks = []
+    if not legacy_lock_held and (not (root / "layout.json").exists() or (root / PENDING).exists()):
         import tempfile
         from PySide6.QtCore import QLockFile
-        lock = QLockFile(str(Path(tempfile.gettempdir()) / "EasyRealityAutoVJ.lock"))
-        if not lock.tryLock(0):
-            raise ValueError("Close the running AutoVJ version before upgrading its data")
-    source = root
-    if not getattr(sys, "frozen", False) and not os.environ.get(DATA_ROOT_ENV):
-        legacy = Path(__file__).resolve().parents[1]
-        if (legacy / "config.json").exists():
-            if (root / "config.json").exists():
-                raise ValueError(f"Two legacy configurations found: {root} and {legacy}; "
-                                 "choose a source with tools/migrate_data.py")
-            source = legacy
+        paths = [root / "application.lock"]
+        if getattr(sys, "frozen", False):
+            paths.append(Path(tempfile.gettempdir()) / "EasyRealityAutoVJ.lock")
+        for path in paths:
+            lock = QLockFile(str(path))
+            if not lock.tryLock(0):
+                raise ValueError(T("关闭正在运行的 AutoVJ 后再试。"))
+            locks.append(lock)
+    versions = {}
+    ready, report = inspect_startup(root, versions=versions)
+    if not ready:
+        source, use_backup = choose_source(root)
+        _run_migration(app, root, source, use_backup)
+        ready, report = inspect_startup(root, versions=versions)
+        if not ready:
+            raise ValueError("Migration did not activate a validated generation")
+    if versions.get("rebuild_fingerprints"):
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.warning(None, T("数据迁移"),
+                            T("旧指纹与当前识别器不兼容。旧记录已保留，请重新扫描曲库以恢复识别。"))
+    # UI imports can create the thumbnail cache before first startup.
+    # Cache alone carries no user configuration and needs no upgrade prompt.
+    if report and set(report["files"]) - {"thumbs"}:
+        _show_report(report)
+        return True
+    return False
+
+
+def _run_migration(app, root, source, use_backup):
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QProgressDialog
     from i18n import T, Tf
@@ -51,7 +95,8 @@ def prepare_data(app, *, legacy_lock_held=False):
             pass
     def run():
         try:
-            migrate_data(root, source=source, progress=update, cancelled=cancelled.is_set)
+            migrate_data(root, source=source, progress=update, cancelled=cancelled.is_set,
+                         use_backup=use_backup, defer_accept=True)
         except Exception as exc:
             errors.append(exc)
     worker = threading.Thread(target=run, name="data-migration", daemon=True)

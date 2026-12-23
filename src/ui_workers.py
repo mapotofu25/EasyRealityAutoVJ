@@ -4,6 +4,7 @@
 从 `ui_main.py` 拆出以降低主窗口文件体积；所有对外符号均在 `ui_main.py`
 保留重导出，保证既有测试与调用方兼容。
 """
+from diagnostic_privacy import open_log
 import ctypes
 import os
 import threading
@@ -14,10 +15,8 @@ from app_paths import data_root, storage_join
 from config import app_base_dir
 import dups as D            # 曲库查重（纯函数，见 dups.py）
 from song_identity import local_song_id
-from tags_def import (
-    DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH, DYNAMIC_FLICKER, DYNAMIC_TAGS,
-    COVERAGE_FULL, COVERAGE_PART, COVERAGE_TAGS, COVERAGE_FULL_THRESHOLD,
-)
+from media_scan_service import apply_scan, is_scanned, scan_scope, merge_scan_tags
+from tags_def import DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH, DYNAMIC_FLICKER
 
 
 MEDIA_FILTER = "媒体素材 (*.mp4 *.mov *.webm *.avi *.mkv *.gif *.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"
@@ -70,107 +69,8 @@ def scan_music_folder(folder):
     return out
 
 
-def merge_scan_tags(existing_tags, manual_tags, disabled_tags, *,
-                    motion, flicker, coverage):
-    """**纯函数**：把「快速重扫」检测出的动态/频闪/铺满度结果合并进自动标签。
-
-    从 `DynTagScanThread.run()` 里抽出来，便于单元测试（原实现与 cfg/线程/self 耦合，
-    只能靠起整个 GUI 才能验证）。**无任何副作用**：
-
-    - 绝不读取/写入 `cfg`、文件或 `self`；只按入参计算并返回**新的**列表。
-    - 绝不返回、绝不修改 `manual_tags` / `disabled_tags`（这两个是"用户意志"，重扫碰不得）。
-    - `existing_tags` 不被就地修改（内部先 `list(existing_tags)` 复制）。
-
-    Args:
-        existing_tags: 当前自动标签列表（`MediaItem.tags` 的快照）。
-        manual_tags:   用户手动标签（仅用于"不复活"语义的说明，本函数**不读也不用**它，
-                       保留参数是为了让调用点语义自明、并便于将来断言）。
-        disabled_tags: 被用户取消的自动标签 —— 命中者**不复活**。
-        motion:        三档动态词之一；`""`（打不开）⇒ **原样返回**，整个列表不动。
-        flicker:       是否频闪（True 时补 `DYNAMIC_FLICKER`）。
-        coverage:      铺满度 0~1；None ⇒ 保留原铺满度词不动。
-
-    Returns:
-        合并后的新标签列表。
-
-    语义（与旧内联实现逐条等价）：
-      1. `motion` 为空 → `return list(existing_tags)`（完全不变，含动态/铺满度/亮度词）。
-      2. 先剔除旧动态词，按新 `motion`/`flicker` 补词（命中 `disabled_tags` 的跳过）。
-      3. `coverage is not None` → 剔除旧铺满度词，`>= COVERAGE_FULL_THRESHOLD` 补「铺满」
-         否则补「局部」（命中 `disabled_tags` 的跳过）；`coverage is None` → 原样保留。
-      ⚠ 2026-10-30 用户「大砍刀」：亮度分档（暗基调/中亮度/亮基调）整条删除，
-         `brightness` 参数与对应分支一并移除。
-    """
-    # (1) 打不开：motion=""，保持原标签完全不动（含已有的铺满度/亮度词）。
-    if not motion:
-        return list(existing_tags)
-
-    dis = set(disabled_tags or [])
-    tags = [t for t in existing_tags if t not in DYNAMIC_TAGS]
-
-    # (2) 动态三档 + 频闪（被用户取消的不复活）
-    if motion not in dis:
-        tags.append(motion)
-    if flicker and DYNAMIC_FLICKER not in dis:
-        tags.append(DYNAMIC_FLICKER)
-
-    # (3) 铺满度：只有真算出 coverage 才动标签；算不出则保留原铺满度词不动。
-    if coverage is not None:
-        tags = [t for t in tags if t not in COVERAGE_TAGS]
-        word = COVERAGE_FULL if coverage >= COVERAGE_FULL_THRESHOLD else COVERAGE_PART
-        if word not in dis:
-            tags.append(word)
-
-    return tags
-
-
-def is_scanned(m):
-    """该素材是否已完成扫描分析（不是"有没有标签"）。
-
-    ★ 2026-11-25（用户：勾了排除的 logo 也要进代理检测/扫描，但不要打标）：
-      excluded 只影响打标/匹配，不再影响"是否扫过"。excluded 视频扫完后
-      `scanned=True` 但 `tags` 仍为空，必须靠这个字段区分，否则会被反复补扫。
-    老配置没有 `scanned` 字段：有标签或有动态分即视为已扫过。
-    """
-    try:
-        if str(getattr(m, "kind", "")) in ("image", "gif"):
-            return True
-        if bool(getattr(m, "scanned", False)):
-            return True
-        if getattr(m, "tags", None):
-            return True
-        if getattr(m, "score", None) is not None:
-            return True
-    except Exception:                                          # noqa: BLE001
-        return False
-    return False
-
-
 def pick_unscanned(library):
-    """挑出**从未扫描分析过**的视频路径（图片/GIF 永远不扫）。
-
-    ★★ 2026-10-31（用户「素材库怎么不显示图片」「导入图片也没反应」）：
-      `_populate_grid` 里 `scanned = bool(it.all_tags())`，未扫描的素材在**任何工作档**
-      都不显示（用户 2026-10-30 要求「选择时就排除这些」）。而导入流程过去从不触发
-      扫描 ⇒ 新素材永远看不见。这个函数就是"该补扫谁"的唯一判据（纯函数，便于测试）。
-
-    条件（与 `DynTagScanThread.run()` 的增量挑选保持一致）：
-      · kind == **video**（图片 / GIF 都不打标 —— 用户 2026-11-12：
-        “gif 也是图片，不要打标”）
-      · `scanned` 尚未完成（老配置回退看 tags/score）
-      · **不再排除 excluded**：勾了排除的视频也要扫描/代理检测，只是不写标签
-    """
-    out = []
-    for m in (library or {}).values():
-        try:
-            if m.kind != "video":
-                continue
-            if is_scanned(m):
-                continue
-            out.append(m.path)
-        except Exception:                                          # noqa: BLE001
-            continue
-    return out
+    return [item.path for item in scan_scope(library) if getattr(item, "path", None)]
 
 
 # ★★ 2026-12-01（用户「全量扫描打标，扫到后面越扫越慢，现在我五百九」）：素材扫描
@@ -224,7 +124,12 @@ def scan_worker_plan(busy, cpu_count=None, total=None):
 def passes_lib_filter(it, dyn_idx):
     """素材库「动态」下拉的筛选判据（**纯函数**，便于测试）。
 
-    `dyn_idx`：0 全部 / 1 低 / 2 中 / 3 高 / 4 频闪 / 5 已排除 / 6 未扫描
+    `dyn_idx`：0 全部 / 1 低 / 2 中 / 3 高 / 4 频闪。
+
+    **兼容旧调用**：5=已排除 / 6=未扫描是旧版动态下拉里的两个选项；现在 UI 已把
+    它们移到独立的「分类」下拉（见 `passes_lib_category`），这里仍保留 5/6 的旧
+    语义，避免旧脚本/旧测试直接调用 passes_lib_filter 或 set_dyn_filter 时失效。
+    新 UI 的 `dyn_filter` 只会保存 0~4。
 
     语义（三次用户反馈后定稿）：
       · 0「全部」 = **库里所有素材**（含已排除、含未扫描）—— 用户 2026-10-31 连续问
@@ -234,7 +139,6 @@ def passes_lib_filter(it, dyn_idx):
           整体变暗 + tooltip 注明"已排除自动匹配"，一眼能分辨。
         ⚠ 换池（`match_engine`）仍然排除它们 —— "选择时排除"落在那里，不是这里。
       · 1~4      = 只显示匹配该动态档的（没扫过的没有标签，自然不会出现在这里）
-      · 5「已排除」/ 6「未扫描」= 专门用来批量处理的两类
       · **图片（image）永远算"已就绪"**：静态图不打标（用户 2026-10-31「图片不要打标」），
         若仍按标签判，它会被当成"未扫描"。
     """
@@ -251,6 +155,74 @@ def passes_lib_filter(it, dyn_idx):
     want = {1: DYNAMIC_LOW, 2: DYNAMIC_MID,
             3: DYNAMIC_HIGH, 4: DYNAMIC_FLICKER}.get(int(dyn_idx))
     return (want in it.all_tags()) if want else True
+
+
+# ==================== 素材库「分类」筛选（全部 / 已扫描 / 排除扫描 / 未扫描 / 文件丢失）====================
+# 分类下拉的固定顺序与索引（两页同步，不靠显示文字判断业务）
+LIB_CAT_ALL = 0
+LIB_CAT_SCANNED = 1
+LIB_CAT_EXCLUDED = 2
+LIB_CAT_UNSCANNED = 3
+LIB_CAT_MISSING = 4
+LIB_CATEGORY_COUNT = 5
+LIB_CATEGORY_LABELS = ("全部", "已扫描", "排除扫描", "未扫描", "文件丢失")
+
+
+def lib_status_bucket(it, exists=True):
+    """状态分类的互斥归属（纯函数）：文件丢失 > 排除扫描 > 已扫描 / 未扫描。
+
+    优先级与网格呈现一致：`_item_text` / `_tint_role` 先判文件丢失（红框 + 文字），
+    再判 excluded（⊘ / 变暗）。已扫描/未扫描沿用 `is_scanned`：图片/GIF 永远算就绪
+    （归「已扫描」）；excluded 视频即使 scanned=False 也归「排除扫描」，不再重复计入
+    「未扫描」。
+    """
+    if not exists:
+        return LIB_CAT_MISSING
+    if bool(getattr(it, "excluded", False)):
+        return LIB_CAT_EXCLUDED
+    if is_scanned(it):
+        return LIB_CAT_SCANNED
+    return LIB_CAT_UNSCANNED
+
+
+def passes_lib_category(it, cat_idx, *, exists=True, common_paths=None):
+    """素材库「分类」下拉的筛选判据（**纯函数**，便于测试）。
+
+    `cat_idx`：0 全部 / 1 已扫描 / 2 排除扫描 / 3 未扫描 / 4 文件丢失。
+    · 全部：不过滤。
+    · 其余：按 `lib_status_bucket` 互斥归类（`common_paths` 仅为旧调用兼容保留，忽略）。
+    `exists` 由调用方按缓存注入（GUI 走 `_exists_cached`），不在纯函数里直接访问磁盘。
+    """
+    try:
+        idx = int(cat_idx or 0)
+    except Exception:                                          # noqa: BLE001
+        idx = 0
+    if idx == LIB_CAT_ALL:
+        return True
+    if idx in (LIB_CAT_SCANNED, LIB_CAT_EXCLUDED, LIB_CAT_UNSCANNED, LIB_CAT_MISSING):
+        return lib_status_bucket(it, exists) == idx
+    return True
+
+
+def count_lib_categories(library, exists_fn, common_paths=None):
+    """统计五类当前数量（纯函数）：返回与 `LIB_CATEGORY_LABELS` 等长的 tuple。
+
+    `library` 可为 dict 或列表；`exists_fn(path)` 可调用（GUI 传 `_exists_cached`，避免
+    每次刷新都 stat）。文件丢失 > 排除扫描 > 已扫描/未扫描互斥归类，五类合计 = 全部。
+    """
+    items = library.values() if hasattr(library, "values") else (library or ())
+    counts = [0] * LIB_CATEGORY_COUNT
+    for it in items or ():
+        counts[LIB_CAT_ALL] += 1
+        path = getattr(it, "path", None)
+        try:
+            exists = bool(exists_fn(path)) if exists_fn is not None else True
+        except Exception:                                      # noqa: BLE001
+            exists = False
+        bucket = lib_status_bucket(it, exists)
+        if bucket is not None:
+            counts[bucket] += 1
+    return tuple(counts)
 
 
 class DynTagScanThread(QThread):
@@ -277,7 +249,10 @@ class DynTagScanThread(QThread):
         self.force = force
         # 每路解码线程数：run() 里按并发预算算好再提交任务（_scan_one 只读它）。
         self._decode_threads = 1
+        self._live_slots = threading.BoundedSemaphore(SCAN_BUSY_WORKERS)
         # 上一轮进度刷新之后写完的素材路径（GUI 只刷这些行，别整表 600+ 行重画）。
+        self.scan_issues = {}
+        self.scan_completed = set()
         self._recent_paths = []
         self._recent_lock = threading.Lock()
 
@@ -314,9 +289,40 @@ class DynTagScanThread(QThread):
             _play = m.playback_path() if hasattr(m, "playback_path") else m.path
             if kind == "video":
                 # 动态和铺满度在同一次顺序解码里算，避免 70% 单帧刚好黑屏
-                _motion, flicker, _diff, cov, metrics = Tagger.analyze_dynamic(
-                    _play, kind, with_coverage=True, with_metrics=True,
-                    decode_threads=self._decode_threads)
+                # Recheck on transitions: the show may start while GPU jobs are queued.
+                acquired = False
+                slots = self._live_slots
+                stopped = getattr(self, "_scan_stopped", None)
+
+                def cancelled():
+                    # Qt clears the interruption flag once run() returns, while
+                    # an already running decoder may still be finishing a read.
+                    return (stopped is not None and stopped.is_set()) or self.isInterruptionRequested()
+
+                def idle():
+                    return not getattr(getattr(self.main, "engine", None), "running", False)
+
+                def interrupted():
+                    nonlocal acquired
+                    while not acquired and not idle():
+                        if cancelled():
+                            return True
+                        acquired = slots.acquire(timeout=.1)
+                    return cancelled()
+
+                try:
+                    prefetch = getattr(self, "_prefetch", None)
+                    if prefetch is not None:
+                        prefetch.prepare(_play, cancelled, idle)
+                    if cancelled():
+                        return None
+                    _motion, flicker, _diff, cov, metrics = Tagger.analyze_dynamic(
+                        _play, kind, with_coverage=True, with_metrics=True,
+                        decode_threads=self._decode_threads,
+                        cancelled=interrupted, acceleration=idle)
+                finally:
+                    if acquired:
+                        slots.release()
             else:
                 motion, flicker, _diff = Tagger.analyze_dynamic(_play, kind)
                 _sc = Tagger.dynamic_score(_diff, flicker)
@@ -331,132 +337,70 @@ class DynTagScanThread(QThread):
         return (kind, metrics, cov, has_alpha)
 
     def _apply_scan(self, m, res):
-        """把工作线程的结果写回素材/配置；只在扫描线程调用。"""
-        from tagger import auto_roles, Tagger
-        try:
-            kind, metrics, cov, has_alpha = res
-        except Exception:                                      # noqa: BLE001
-            kind, metrics, cov, has_alpha = ("video", {}, None, False)
-        metrics = metrics or {}
-        # ★ 2026-11-25（用户：勾了排除的 logo 也要扫描/转码，但不要打标）：
-        #   excluded 只影响匹配/打标，不影响扫描完成状态。
-        #   这里只记录 scanned + alpha，绝不写 tags/score/roles。
-        if bool(getattr(m, "excluded", False)):
-            try:
-                m.scanned = True
-                m._has_alpha = bool(has_alpha)
-                m.tags = []
-                m.score = None
-                m.roles = {"fg": False, "bg": False}
-                for _k in ("clip_tags", "clip_score", "clip_roles"):
-                    try:
-                        self.main.cfg[_k].pop(m.path, None)
-                    except Exception:                      # noqa: BLE001
-                        pass
-                self.main.cfg["clip_scanned"][m.path] = True
-                self.main.cfg.data.get("clip_unverified", {}).pop(m.path, None)
-            except Exception:                              # noqa: BLE001
-                pass
-            return
-        # 先定角色，再按角色选动态算法（前景 p95 / 背景整帧）
-        role = auto_roles(kind, has_alpha, coverage=cov)
-        _rk = "fg" if role.get("fg") else "bg"
-        _diff = metrics.get("diff", -1.0)
-        _flick = bool(metrics.get("flicker", False))
-        motion = Tagger.motion_from_metrics(metrics, _rk)
-        _sc = Tagger.score_for_role(_diff, _flick, _rk)
-        # 档位与动态分保持一致：黑底闪光/光束素材的整帧帧差低，但档位已按局部指标升高
-        try:
-            if motion == DYNAMIC_HIGH:
-                _sc = max(float(_sc or 0.0), 0.72)
-            elif motion == DYNAMIC_MID:
-                _sc = max(float(_sc or 0.0), 0.40)
-        except Exception:                                      # noqa: BLE001
-            pass
-        # 全量替换：先清掉旧标签/旧分/旧角色，不做 merge
-        m.tags = []
-        m.manual_tags = []
-        m.disabled_tags = []
-        m.score = None
-        for _k in ("clip_tags", "clip_score", "clip_tags_disabled"):
-            try:
-                self.main.cfg[_k].pop(m.path, None)
-            except Exception:                                  # noqa: BLE001
-                pass
-        try:
-            self.main.cfg.data.get("clip_tags_manual", {}).pop(m.path, None)
-        except Exception:                                      # noqa: BLE001
-            pass
-        tags = []
-        if kind == "video":
-            if motion:
-                tags.append(motion)
-            if _flick:
-                tags.append(DYNAMIC_FLICKER)
-            if cov is not None and not has_alpha:
-                tags.append(COVERAGE_FULL if cov >= COVERAGE_FULL_THRESHOLD
-                            else COVERAGE_PART)
-        m.tags = tags
-        if tags:
-            self.main.cfg["clip_tags"][m.path] = tags
-        if _sc is not None:
-            m.score = float(_sc)
-            self.main.cfg["clip_score"][m.path] = float(_sc)
-        m.roles = role
-        self.main.cfg["clip_roles"][m.path] = dict(m.roles)
-        # ★ 2026-11-25：扫描完成状态独立于标签（excluded 走上面的早返回分支）
-        m.scanned = True
-        self.main.cfg["clip_scanned"][m.path] = True
-        self.main.cfg.data.get("clip_unverified", {}).pop(m.path, None)
+        return apply_scan(self.main.cfg.data, m, res)
 
     def run(self):
-        """扫描线程：按 `scan_worker_plan()` 算出的并发跑检测（演出中限 2 路），结果统一回写。"""
-        from concurrent.futures import ThreadPoolExecutor, as_completed
+        """Submit a bounded window; this thread alone commits completed scans."""
+        from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+        from time import monotonic
+        from scan_scheduler import ScanScheduler
 
-        # ★ 2026-11-25：excluded 视频也参与扫描（但不打标）；图片/GIF 仍然不扫。
-        all_items = [m for m in self.main.library.values() if m.kind == "video"]
-        if self.paths:
-            want = set(self.paths)
-            items = [m for m in all_items if m.path in want]
-        elif self.force:
-            # 全量扫描：所有视频（含已排除，但不打标）
-            items = list(all_items)
-        else:
-            # 扫描打标：补未扫描的视频；excluded 扫描但不打标
-            items = [m for m in all_items if not is_scanned(m)]
+        items = scan_scope(self.main.library, self.paths, self.force)
         total = len(items)
         try:
             _cpu = max(1, int(os.cpu_count() or 4))
         except Exception:                                      # noqa: BLE001
             _cpu = 4
-        _busy = bool(getattr(getattr(self.main, "engine", None), "running", False))
-        # ★ 2026-12-01：并发与每路解码线程数按核数算（旧实现固定 4 路 / 每路 1 线程，
-        #   16 核机器全程只吃 4~5 个核，后段 4K 长片排队 ⇒ 用户看到"越扫越慢"）。
-        workers, self._decode_threads = scan_worker_plan(_busy, _cpu, total)
+        idle, self._decode_threads = scan_worker_plan(False, _cpu, total)
+        live, _ = scan_worker_plan(True, _cpu, total)
+        from scan_prefetch import ScanPrefetch
+        self._prefetch = ScanPrefetch() if total >= 4 else None
+        scheduler = ScanScheduler(_cpu, total, idle, live)
+        self._live_slots = threading.BoundedSemaphore(live)
+        self._scan_stopped = threading.Event()
+
+        def running():
+            return bool(getattr(getattr(self.main, "engine", None), "running", False))
+
         # 扫描线程（及其 ThreadPoolExecutor 创建的工作线程）降到「低于正常」优先级：
         # 演出/渲染是正常优先级，扫描只吃剩下的空闲（与曲库扫描同一套保护）。
         try:
             MusicScanThread._lower_this_thread()
         except Exception:                                      # noqa: BLE001
             pass
-        ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tagscan")
-        futs = {ex.submit(self._scan_one, m): m for m in items}
-        done = 0
+        ex = ThreadPoolExecutor(max_workers=scheduler.maximum, thread_name_prefix="tagscan")
+        futs = {}
+        next_item = done = 0
         try:
-            for fut in as_completed(futs):
-                if self.isInterruptionRequested():
-                    for f in futs:
-                        f.cancel()
-                    break
-                m = futs.get(fut)
+            while (next_item < total or futs) and not self.isInterruptionRequested():
+                # Poll transitions even on long clips. During a show the per-frame
+                # limiter also throttles jobs already dispatched before it started.
+                limit = scheduler.window(running())
+                while len(futs) < limit and next_item < total and not self.isInterruptionRequested():
+                    item = items[next_item]
+                    next_item += 1
+                    futs[ex.submit(self._scan_one, item)] = item, monotonic()
+                ready, _ = wait(futs, timeout=.15, return_when=FIRST_COMPLETED)
+                if not ready or self.isInterruptionRequested():
+                    continue
+                fut = next(iter(ready))
+                m, started = futs.pop(fut)
                 try:
                     res = fut.result()
-                except Exception:                              # noqa: BLE001
-                    res = ("video", "", False, None, None, False)
-                if m is not None:
-                    self._apply_scan(m, res)
-                    with self._recent_lock:
-                        self._recent_paths.append(m.path)
+                except Exception:
+                    res = None
+                if self.isInterruptionRequested():
+                    break
+                scheduler.window(running())
+                scheduler.complete(res, monotonic() - started)
+                if m is not None and self.main.library.get(m.path) is m:
+                    issue = self._apply_scan(m, res)
+                    self.scan_completed.add(m.path)
+                    if issue:
+                        self.scan_issues[m.path] = issue
+                    if not issue or issue[0] == "partial":
+                        with self._recent_lock:
+                            self._recent_paths.append(m.path)
                 done += 1
                 self.progress.emit(done, total)
                 if scan_save_due(done):
@@ -469,6 +413,7 @@ class DynTagScanThread(QThread):
                     except Exception:                          # noqa: BLE001
                         pass
         finally:
+            self._scan_stopped.set()
             ex.shutdown(wait=False, cancel_futures=True)
         self.main.cfg["dyn_tag_ver"] = 9
         try:
@@ -521,6 +466,7 @@ class MusicScanThread(QThread):
         self.main = main
         self.paths = paths
         self.force = force
+        self.scan_summary = None
 
     @staticmethod
     # ---------------------------------------------------------------- 并行扫描
@@ -575,9 +521,8 @@ class MusicScanThread(QThread):
         import threading as _th
         import time as _tm
         from concurrent.futures import ThreadPoolExecutor
-        import numpy as np
-        import soundfile as sf
         from fp import FingerprintDB
+        from scan_versions import MUSIC_SCAN_VERSION
         import fp as fpvj          # 指纹算法本体（签名/文件 md5 也在里面）
         from config import app_base_dir
 
@@ -586,6 +531,9 @@ class MusicScanThread(QThread):
             db.begin_scan()       # 批量写入模式（synchronous=OFF + 攒批 commit，收尾 end_scan 恢复）
         except Exception:
             pass
+        # One song may complete both grid and fingerprint repairs. Track only
+        # successful writes in this run, never cached songs or cover-only work.
+        completed_paths = set()
         meta = self.main.cfg["music_meta"]
         items = list(self.paths) if self.paths else list(self.main.cfg["music_library"])
 
@@ -597,28 +545,16 @@ class MusicScanThread(QThread):
             try:
                 lp = storage_join(str(data_root()), "scan_time.log")
                 _os.makedirs(_os.path.dirname(lp), exist_ok=True)
-                with open(lp, "a", encoding="utf-8") as fh:
+                with open_log(lp, "a", encoding="utf-8") as fh:
                     fh.write("[%s] %s\n" % (_tm.strftime("%Y-%m-%d %H:%M:%S"), msg))
             except Exception:
                 pass
 
-        # ★ 节拍网格：**建库时离线算一次**（BPM / 锚点 / 八拍乐句相位），演出中只查表。
-        #   数据源优先 VirtualDJ 库（用户装过就白捡 BPM+锚点，且能省掉单首最贵的 BPM 扫描）。
-        try:
-            import beatgrid as _bg
-            vdj_idx = _bg.load_vdj()
-            _log("节拍网格：VDJ 库 %d 首（已分析 %d 首）"
-                 % (len(vdj_idx), getattr(vdj_idx, "analyzed", 0)))
-        except Exception as _e:                                         # noqa: BLE001
-            _bg, vdj_idx = None, None
-            _log("节拍网格：VDJ 库不可用（%s），将全部自算" % _e)
+        import beatgrid as _bg
+        import scan_core as _scan
 
-        # ★ 增量扫描也要能补网格（阻塞项 F-a，旧实现 `todo=[p for p in items if force or
-        #   p not in meta]` 让**存量歌永远不重算** ⇒ 老曲库永远拿不到网格）。现在把待办拆成两类：
-        #     · todo（= todo_full）：需要**完整分析**（解码 + 指纹 + 曲风）
-        #     · todo_grid：已有元数据、只缺网格 / grid_ver 过期 ⇒ **只算网格**，
-        #       跳过指纹 / 联网 / 本地 AI（用户点一次「扫描分析」即可把全库缺失网格补齐，
-        #       ~0.5s/首量级，不重跑指纹/联网）。
+        # Full scan for new tracks. Existing tracks reuse fingerprints when only
+        # the grid, segment model or sections need refreshing.
         _GRID_VER = getattr(_bg, "GRID_VER", 1) if _bg is not None else 1
 
         def _need_grid(p):
@@ -627,7 +563,8 @@ class MusicScanThread(QThread):
                 return False
             g = m.get("grid")
             return not (isinstance(g, dict) and g.get("beat_len")
-                        and g.get("grid_ver") == _GRID_VER)
+                        and g.get("grid_ver") == _GRID_VER
+                        and g.get("section_model") == _scan.MODEL_ID and m.get("sections"))
 
         todo = [p for p in items if self.force or p not in meta]
         todo_grid = [p for p in items
@@ -669,27 +606,6 @@ class MusicScanThread(QThread):
                     old_fp[_p] = _fp_v
                 if _md5_v:
                     old_md5[_p] = _md5_v
-        # ★ 手工标注（grid_manual）、八拍相位翻转（grid_flip）**和手动保存的段落**
-        #   都是用户产物：重扫只重建网格/自动分段，绝不能丢。force 重扫也保留。
-        #   ⚠ 手动段落（`sections_auto is False`）**不一定伴随 grid_manual**
-        #     （用户可能只改了段落、没碰 BPM）⇒ 判定必须单独包含它。
-        old_user = {}
-        for _p in items:
-            _m = meta.get(_p)
-            if not isinstance(_m, dict):
-                continue
-            if (_m.get("grid_manual") or _m.get("grid_flip") or _m.get("build_up") or _m.get("build_ups")
-                    or _m.get("sections_auto") is False):
-                old_user[_p] = {
-                    "grid_manual": _m.get("grid_manual"),
-                    "grid_flip": _m.get("grid_flip"),
-                    "build_up": _m.get("build_up"),
-                    "build_ups": _m.get("build_ups"),
-                    "sections_auto": _m.get("sections_auto"),
-                    "sections": _m.get("sections"),
-                    "sections_raw": _m.get("sections_raw"),
-                }
-
         def _grid_one(p):
             """只算网格（已有元数据、缺网格）：解码一次 → 网格（含相位反推）。
 
@@ -697,33 +613,24 @@ class MusicScanThread(QThread):
               八拍相位反推），不再读 200s 截断信号 —— 截断会让长曲 anchor 与
               ERLIB 不一致。"""
             try:
-                import scan_core as _scan
                 sig, sr, dur = _scan.decode_audio(p)
-                if _bg is None:
-                    return p, None
-                _oldm = meta.get(p) or {}
-                return p, _scan.analyze_signal(
-                    sig, sr, dur, path=p,
-                    grid_manual=(_oldm.get("grid_manual")
-                                 if isinstance(_oldm.get("grid_manual"), dict)
-                                 else None))
-            except Exception:
+                return p, _scan.analyze_signal(sig, sr, dur, path=p)
+            except Exception as exc:
+                _log("分段补算失败 %s: %s" % (_os.path.basename(p), exc))
                 return p, None
 
         def _one(p):
-            """单首：解码 → 指纹入库（+ 指纹签名） → 曲风（本地）。返回 (path, r, 三段耗时)。
+            """单首：解码 → 网格、段落和演出标记 → 指纹入库。返回 (path, r, 三段耗时)。
 
             本函数在 worker 线程里跑，**任何异常都自己吞掉**（返回 r=None），
             免得一个坏文件把整轮扫描打断。
             """
             try:
                 t0 = _tm.perf_counter()
-                data, sr = sf.read(p, dtype="float32", always_2d=True)
-                # ★ 2026-11-06：与 ERLIB 扫描统一 —— 网格算法必须拿到**真实时长**
-                # ⚠ 与 `erlib.scanner.decode()` 逐字一致：dur 取自 sf.info().duration，
-                #   不用 len(data)/sr（mp3 的编码器延迟会让两者差几毫秒 → anchor 偏移）
-                dur_full = float(sf.info(p).duration)
-                sig = np.mean(data, axis=1).astype(np.float32, copy=False)
+                sig, sr, dur_full = _scan.decode_audio(p)
+                decoded = _tm.perf_counter()
+                # Finish model inference before replacing any existing fingerprint rows.
+                analysis = _scan.analyze_signal(sig, sr, dur_full, path=p)
                 t1 = _tm.perf_counter()
                 song_id = local_song_id(p, meta.get(p))
                 # ★ 指纹签名 `fp2-<16hex>`（= 码表 `identity.fp_id`，认歌 **① 级**用它）。
@@ -750,6 +657,16 @@ class MusicScanThread(QThread):
                     db.add_song(song_id, sig, sr, commit=False, hashes=hashes)
                     if db.pending() >= 6:
                         db.commit_batch()
+                # Reuse decoded audio for BPM verification outside the fingerprint lock.
+                import sqlite3
+                try:
+                    import bandfeat
+                    result = bandfeat.build_db(app_base_dir(), [(song_id, p)],
+                                               decode=lambda _: (sig, sr))
+                    if result["failed"]:
+                        _log("Band analysis skipped: %s" % result["failed"][0][1])
+                except (OSError, ValueError, RuntimeError, ImportError, sqlite3.Error) as exc:
+                    _log("Band analysis failed: %s" % exc)
                 t2 = _tm.perf_counter()
                 # ★ 2026-10-30 用户「大砍刀」：曲风识别（本地 AI + discogs 在线查询）整块删除。
                 #   扫描现在只做：指纹入库 / 文件 md5 / 节拍网格 / 能量分段。
@@ -757,14 +674,14 @@ class MusicScanThread(QThread):
                 # ★ 2026-11-18：以旧记录为底再覆盖本轮算出的字段 —— 重扫失败
                 #   （解码/段落/封面任一步异常）时不会把旧 grid/sections/cover
                 #   整条抹掉；成功时 `r.update(...)` 会逐键覆盖。
-                r = dict(_old) if isinstance(_old, dict) else {}
+                r = _scan.merge_scan(_old, analysis)
                 r["song_id"] = song_id
                 # ★ 指纹签名（码表认歌 ① 级）。空串 = 这次没算出来（下次扫描会重试），
                 #   **绝不**退化成写 `song_id`（那是「路径」哈希，与文件内容无关 ⇒ 静默永不命中）。
                 r["fp_id"] = fp_sig
                 # ★ 文件字节 md5（码表认歌 ⓪ 级）：「同一个文件是确定判据」，与 ① 级**互补**
                 #   —— ① 抗改名/换容器（同一段音频重编码仍命中），⓪ 抗"指纹算不出来 /
-                #   指纹算法版本变了"。成本实测 0.079s/首（534 MB/s，38~51MB 的 flac）。
+                #
                 #   ⚠ 老歌已有就直接搬（`old_md5` 快照），重复扫描不重复读盘。
                 fmd5 = str(old_md5.get(p) or "")
                 if not fmd5:
@@ -773,24 +690,6 @@ class MusicScanThread(QThread):
                     except Exception:                                # noqa: BLE001
                         fmd5 = ""
                 r["file_md5"] = fmd5
-                # ★ 节拍网格 + 段落：**统一走 `scan_core`**（与 ERLIB 曲库分析逐字同口径）。
-                #   2026-11-18（用户「两个软件的段落和能量必须完全一致」）：
-                #   网格（use_vdj=False + 八拍相位反推）、三种分段模式
-                #   （structure / timbre / energy）、折锚点 phrase −4、raw 复用规则，
-                #   全部收敛到 `scan_core.analyze_signal()` —— 这里不再复制算法。
-                if _bg is not None:
-                    try:
-                        import scan_core as _scan
-                        _oldm = meta.get(p) or {}
-                        _an = _scan.analyze_signal(
-                            sig, sr, dur_full, path=p,
-                            grid_manual=(_oldm.get("grid_manual")
-                                         if isinstance(_oldm.get("grid_manual"), dict)
-                                         else None))
-                        if _an:
-                            r.update(_an)
-                    except Exception:
-                        pass
                 # ★ 2026-10-30（用户「时长后面再加个波形图」）：扫描时顺手把**波形包络**
                 #   写进 `.wj` 缓存 —— 这时 `sig` 已经在内存里，只多花 ~30ms/首；
                 #   不然曲库一打开要 90 首挨个解码（~45 秒）才画得出波形。
@@ -803,7 +702,7 @@ class MusicScanThread(QThread):
                 except Exception:
                     pass
                 # ★ 歌曲封面（列表左侧那张图）：**在建库时离线取一次**入库。
-                #   演出中列表只读缓存路径，绝不为了封面去开容器/解码（实测 12~18ms/首）。
+                #
                 #   ⚠ 单独 try：取不到封面（无内嵌也无同目录图）不能影响曲风/网格入库。
                 try:
                     import music_cover as _mcover
@@ -812,24 +711,10 @@ class MusicScanThread(QThread):
                         r["cover"] = _cv
                 except Exception:
                     pass
-                # ★ 保留用户手工产物（重扫只重建 grid，不动 grid_manual / grid_flip）。
-                _ou = old_user.get(p)
-                if _ou:
-                    if _ou.get("grid_manual"):
-                        r["grid_manual"] = _ou["grid_manual"]
-                    if _ou.get("grid_flip"):
-                        r["grid_flip"] = _ou["grid_flip"]
-                    for field in ("build_up", "build_ups"):
-                        if _ou.get(field) is not None:
-                            r[field] = _ou[field]
-                    # ★ 手改过的段落一律保留（`sections_auto is False` 就是手动保存过的）
-                    if _ou.get("sections_auto") is False and _ou.get("sections"):
-                        r["sections"] = _ou["sections"]
-                        r["sections_raw"] = _ou.get("sections_raw")
-                        r["sections_auto"] = False
                 # ★ 2026-10-30：t3（曲风解析）删除后，第三段改成「元数据（md5/网格/分段）」
-                return p, r, (t1 - t0), (t2 - t1), (_tm.perf_counter() - t2)
-            except Exception:
+                return p, r, (decoded - t0), (t2 - t1), (t1 - decoded + _tm.perf_counter() - t2)
+            except Exception as exc:
+                _log("扫描失败 %s: %s" % (_os.path.basename(p), exc))
                 return p, None, 0.0, 0.0, 0.0
 
         # ---- 阶段 1：**并行**做本地部分（解码 + 指纹 + 节拍网格 + 能量段落）----
@@ -845,7 +730,9 @@ class MusicScanThread(QThread):
                     if r is not None:
                         ok_n += 1
                         try:
+                            r["scan_version"] = MUSIC_SCAN_VERSION
                             self.main.cfg["music_meta"][p] = r
+                            completed_paths.add(p)
                         except Exception:
                             pass
                     done += 1
@@ -885,16 +772,10 @@ class MusicScanThread(QThread):
                 with ThreadPoolExecutor(max_workers=n_workers) as ex:
                     for p, g in ex.map(_grid_one, todo_grid):
                         if g:
-                            rec = dict(meta.get(p) or {})
-                            rec.update(g)
-                            # 手动段落优先：只补网格/自动段落时不覆盖用户表
-                            _ou = old_user.get(p) or {}
-                            if (_ou.get("sections_auto") is False
-                                    and _ou.get("sections")):
-                                rec["sections"] = _ou["sections"]
-                                rec["sections_raw"] = _ou.get("sections_raw")
-                                rec["sections_auto"] = False
+                            rec = _scan.merge_scan(meta.get(p), g)
+                            rec["scan_version"] = MUSIC_SCAN_VERSION
                             meta[p] = rec
+                            completed_paths.add(p)
                             okg += 1
                         done += 1
                         self.progress.emit(done, total, p)
@@ -964,7 +845,7 @@ class MusicScanThread(QThread):
                 只算**缺的那个**（老快照里有的直接搬）：
                   · 缺 `file_md5` ⇒ `fpvj.file_md5(p)`（只读字节，不解码，~0.08s/首）；
                   · 缺 `fp_id`   ⇒ 解码 → 指纹 → 签名（~1.6s/首）并确保指纹行在库里。
-                ⚠ 解码/声道混合必须与本文件 `_one()` **逐字一致**（整曲读、`np.mean(axis=1)`）：
+                ⚠ 解码/声道混合必须与本文件 `_one()` **逐字一致**（共用 scan_core.decode_audio）：
                   签名是「指纹哈希序列」的 sha1，而哈希来自 PCM ⇒ 截断/重采样/单声道取法
                   只要差一点，算出来就是**另一串**，跨端比对会**静默永不命中**。
                 ⚠ 任何异常自己吞掉，**已成功的那个字段照常返回**（坏文件不能打断整轮扫描，
@@ -978,8 +859,7 @@ class MusicScanThread(QThread):
                     if not fmd5:
                         fmd5 = fpvj.file_md5(p)
                     if not fp_sig:
-                        data, sr = sf.read(p, dtype="float32", always_2d=True)
-                        sig = np.mean(data, axis=1)
+                        sig, sr, _ = _scan.decode_audio(p)
                         hs = fpvj.fingerprint_audio(sig, sr)
                         fp_sig = fpvj.signature_from_hashes(hs)
                         if fp_sig:
@@ -1017,6 +897,7 @@ class MusicScanThread(QThread):
                                 got = True
                             if got:
                                 meta[p] = rec
+                                completed_paths.add(p)
                                 okf += 1
                         done += 1
                         self.progress.emit(done, total, p)
@@ -1062,6 +943,11 @@ class MusicScanThread(QThread):
         except Exception as _e:                                     # noqa: BLE001
             _log("码表指纹对账失败（不影响扫描结果）：%s" % _e)
         db.close()
+        from imported_lib import lookup_build_ups, performance_marker_count
+        imported = lookup_build_ups(app_base_dir()) if completed_paths else ({}, {})
+        marked = sum(performance_marker_count(path, meta.get(path), *imported) > 0
+                     for path in completed_paths)
+        self.scan_summary = (len(completed_paths), marked)
 
 
 class DupCheckThread(QThread):

@@ -9,6 +9,7 @@ import re
 import shutil
 import uuid
 
+from app_paths import UnsupportedVersion, require_version
 from atomic_io import atomic_write_json, exclusive_lock
 from data_schema import StateParts, join_state, split_state
 
@@ -30,19 +31,31 @@ class StateStore:
 
     @property
     def exists(self):
-        return self.head_path.exists()
+        return self.head_path.exists() or self.head_path.with_suffix(".json.bak").exists()
 
-    def _read_head(self):
+    def inspect_head(self):
+        def read(path):
+            head = json.loads(path.read_text(encoding="utf-8"))
+            require_version(head, FORMAT, VERSION)
+            snapshot = head.get("current")
+            if (not isinstance(snapshot, dict)
+                    or not re.fullmatch(r"[0-9a-f]{32}", str(snapshot.get("revision")))
+                    or not isinstance(snapshot.get("sha256"), dict)):
+                raise ValueError("Damaged runtime state header")
+            return head
         try:
-            head = json.loads(self.head_path.read_text(encoding="utf-8"))
-            if head.get("format") != FORMAT or head.get("schema_version") != VERSION:
-                raise ValueError("Unsupported runtime state format/version")
-        except (ValueError, OSError, AttributeError):
-            head = json.loads(self.head_path.with_suffix(".json.bak").read_text(encoding="utf-8"))
+            return read(self.head_path)
+        except UnsupportedVersion:
+            raise
+        except (FileNotFoundError, ValueError):
+            backup = self.head_path.with_suffix(".json.bak")
+            if not backup.exists():
+                raise
+            head = read(backup)
             logging.getLogger(__name__).warning("Recovered backup state pointer: %s", self.head_path)
-        if head.get("format") != FORMAT or head.get("schema_version") != VERSION:
-            raise ValueError("Unsupported runtime state format/version")
-        return head
+            return head
+
+    _read_head = inspect_head
 
     def _read_snapshot(self, snapshot):
         revision = snapshot["revision"]
@@ -102,15 +115,24 @@ class StateStore:
             self.revision = revision
             previous = self._loaded_snapshot
             self._loaded_snapshot = snapshot
-            keep = {revision, previous["revision"] if previous else None}
-            if head:
-                keep.update(s["revision"] for s in (head.get("current"), head.get("previous")) if s)
-            states_root = (self.root / "states").resolve()
-            for candidate in states_root.iterdir():
-                if (candidate.name not in keep and re.fullmatch(r"[0-9a-f]{32}", candidate.name)
-                        and candidate.is_dir() and not candidate.is_symlink()
-                        and candidate.resolve().parent == states_root):
-                    try:
-                        shutil.rmtree(candidate)
-                    except OSError as exc:
-                        logging.getLogger(__name__).warning("Old state retained at %s: %s", candidate, exc)
+            # The pointer is committed. A cleanup failure must not cause the
+            # caller to retain a different session than the one now on disk.
+            try:
+                self._prune_states(revision, previous, head)
+            except OSError as exc:
+                logging.getLogger(__name__).warning("Old state cleanup deferred: %s", exc)
+
+    def _prune_states(self, revision, previous, head):
+        keep = {revision, previous["revision"] if previous else None}
+        if head:
+            keep.update(s["revision"] for s in (head.get("current"), head.get("previous"))
+                        if isinstance(s, dict) and isinstance(s.get("revision"), str))
+        states_root = (self.root / "states").resolve()
+        for candidate in states_root.iterdir():
+            if (candidate.name not in keep and re.fullmatch(r"[0-9a-f]{32}", candidate.name)
+                    and candidate.is_dir() and not candidate.is_symlink()
+                    and candidate.resolve().parent == states_root):
+                try:
+                    shutil.rmtree(candidate)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning("Old state retained at %s: %s", candidate, exc)

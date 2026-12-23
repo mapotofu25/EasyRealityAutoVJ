@@ -99,7 +99,7 @@ class SettingsOutputController:
         """★ U7：多屏模式下选中某块屏 ⇒ 返回它（参数按屏存）；否则 None（改全局）。
 
         ★ 2026-11-26：**主屏幕的设置就是单屏设置**。
-          · 单路输出（cfg.mode == "single"）→ 主屏幕；
+          · 单路仅合并最终输出，独立屏仍可设自己的演出参数。
           · 多路输出但还没点选屏幕 → 主屏幕；
           · 多路输出且选中了独立屏/复制屏/切分屏 → 那块屏。
           这样单屏/多屏切换时，主屏幕的 Kv / 演出行为 / 画面效果 / 逐拍交替
@@ -113,8 +113,6 @@ class SettingsOutputController:
             cfg = _om.active_config(_mw.cfg.data)
             if not cfg:
                 return None
-            if str(cfg.get("mode") or "multi") == "single":
-                return _om.main_screen(cfg)
             st = getattr(_mw, "output_studio", None)
             sid = str(getattr(st, "selected_id", "") or "") if st is not None else ""
             sc = _om.screen_by_id(cfg, sid) if sid else None
@@ -130,9 +128,18 @@ class SettingsOutputController:
           其它新建屏/独立屏仍按屏存。
         """
         _mw = self._mw
-        sc = _mw._params_target_screen()
+        dj_filter = sec == "postfx" and key.startswith("dj_filter_")
+        if dj_filter:
+            from dj_filter_widget import filter_target
+            sc = filter_target(_mw)
+            if (sc or {}).get("type") in ("copy", "split"):
+                return True  # The source screen owns the binding. Never write global.
+        else:
+            sc = _mw._params_target_screen()
         if sc is None:
             return False
+        if sec == "beat" and sc.get("type") in ("copy", "split"):
+            return True  # Drop is rendered on the source. Do not fall back to global.
         if str(sc.get("type") or "") == "main":
             return False
         try:
@@ -148,7 +155,7 @@ class SettingsOutputController:
             return True
         except Exception as e:                                     # noqa: BLE001
             _mw._log_ui_error("store_screen_param", e)
-            return False
+            return dj_filter or sec == "beat"  # Local edits never fall back to global.
 
     def _reload_screen_params_ui(self):
         """★ U7 第二步（发版前置）：单路下把**面板回填**成"当前选中屏的生效值"。
@@ -223,6 +230,12 @@ class SettingsOutputController:
                      lambda w: w.setChecked(bool(col.get("bypass", False))))
             # 逐拍交替（按屏覆盖值；默认关闭）
             bt = eff.get("beat") or {}
+            if (sc or {}).get("type") in ("copy", "split"):
+                from layer_policy import layer_source
+                source = layer_source(_om.active_config(_mw.cfg.data), sc)
+                bt = (_om.effective_params(_mw.cfg.data, source).get("beat", {})
+                      if source and source.get("type") != "main" else
+                      _mw.cfg["beat"] if source else {})
             _blocked(getattr(st, "chk_beat_alt", None),
                      lambda w: w.setChecked(bool(bt.get("enabled", False))))
             _blocked(getattr(st, "beat_pick", None),
@@ -260,15 +273,11 @@ class SettingsOutputController:
                     str(md_.get("manual") or "normal"), 1)
             _blocked(getattr(st, "mode_combo", None),
                      lambda w: w.setCurrentIndex(max(0, min(5, _mi))))
-            _blocked(getattr(st, "sens", None),
-                     lambda w: w.setCurrentIndex(
-                         {"low": 0, "mid": 1, "high": 2}.get(
-                             str(md_.get("sensitivity") or "mid"), 1) & 3))
         # 画面效果（扁平键）
         _blocked(getattr(_mw, "postfx_auto", None),
                  lambda w: w.setChecked(bool(post.get("auto", True))))
         try:
-            gl = int(post.get("global_level", 60) or 60)
+            gl = int(post.get("global_level", 60))
         except (TypeError, ValueError):
             gl = 60
         _blocked(getattr(_mw, "postfx_global", None), lambda w: w.setValue(gl))
@@ -307,7 +316,11 @@ class SettingsOutputController:
         _blocked(getattr(st, "postfx_auto", None),
                  lambda w: w.setChecked(bool(post.get("auto", True))))
         _blocked(getattr(st, "postfx_global", None),
-                 lambda w: w.setValue(int(post.get("global_level", 60) or 60)))
+                 lambda w: w.setValue(gl))
+        if getattr(st, "dj_filter", None) is not None:
+            st.dj_filter.reload_target()
+            st.postfx_auto_page.setVisible(md != "manual")
+            st.postfx_manual_page.setVisible(md == "manual")
         try:
             _hb2 = int(post.get("auto_hold_beats", 16) or 16)
         except (TypeError, ValueError):
@@ -315,12 +328,15 @@ class SettingsOutputController:
         _blocked(getattr(st, "postfx_hold", None),
                  lambda w: w.setCurrentIndex([0, 8, 16, 32, 64].index(_hb2)
                                              if _hb2 in (0, 8, 16, 32, 64) else 2))
+        self._reload_spectrum()
         #   · 每个效果：遍历**配置里的 effects 键**（不写死列表），回填 on + level
         try:
             _effs = post.get("effects") or {}
             _checks = getattr(st, "postfx_checks", None) or {}
             _sliders = getattr(st, "postfx_sliders", None) or {}
             for _k, _e in _effs.items():
+                if _k == "spectrum":
+                    continue
                 _on = bool((_e or {}).get("on", False))
                 _lv = (_e or {}).get("level", 50)
                 _w1 = _checks.get(_k)
@@ -498,6 +514,34 @@ class SettingsOutputController:
         _mw.cfg.save()
         _mw.settings.btn_color_bypass.setChecked(v)
 
+    def _reload_spectrum(self):
+        from PySide6.QtCore import QSignalBlocker
+        from dj_filter_widget import filter_target
+        import output_model as om
+        mw = self._mw
+        panel = getattr(mw, "settings", None)
+        if getattr(panel, "spectrum_group", None) is None:
+            return
+        screen = filter_target(mw)
+        mirrored = (screen or {}).get("type") in ("copy", "split")
+        if mirrored:
+            screen = om.source_screen(om.active_config(mw.cfg), screen)
+        post = (om.effective_params(mw.cfg, screen)["postfx"]
+                if (screen or {}).get("type") == "independent" else mw.cfg["postfx"])
+        values = (post.get("effects") or {}).get("spectrum") or {}
+        enabled = bool(values.get("on", False))
+        try:
+            level = int(values.get("level", 50))
+        except (ValueError, TypeError):
+            level = 50
+        panel.spectrum_group.setEnabled(not mirrored)
+        panel.spectrum_group.setTitle(T("音频可视化 · 跟随源屏" if mirrored else "音频可视化"))
+        panel.spectrum_group.setToolTip(T("请在源屏调整音频可视化。") if mirrored else "")
+        with QSignalBlocker(panel.spectrum_on), QSignalBlocker(panel.spectrum_level):
+            panel.spectrum_on.setChecked(enabled)
+            panel.spectrum_level.setValue(level)
+            panel.spectrum_level.setVisible(enabled)
+
     def set_postfx(self, key, field, val):
         """后处理特效：更新开关/强度/触发模式/参数并保存。
 
@@ -508,8 +552,14 @@ class SettingsOutputController:
           postfx.effects[key][field]` 二级键，与全局同值会自动删键）。
         """
         _mw = self._mw
-        sc = _mw._params_target_screen()
-        if sc is not None:
+        if key == "spectrum":
+            from dj_filter_widget import filter_target
+            sc = filter_target(_mw)
+            if (sc or {}).get("type") in ("copy", "split"):
+                return
+        else:
+            sc = _mw._params_target_screen()
+        if sc is not None and sc.get("type") != "main":
             try:
                 import output_model as _om
                 _om.set_screen_effect_param(sc, key, field, val, _mw.cfg.data)
@@ -522,6 +572,7 @@ class SettingsOutputController:
                 return
             except Exception as e:                             # noqa: BLE001
                 _mw._log_ui_error("set_postfx.screen", e)
+                return  # A failed local edit must never change the global value.
         try:
             _mw.cfg["postfx"]["effects"][key][field] = val
         except (KeyError, TypeError):
@@ -728,7 +779,21 @@ class SettingsOutputController:
         except Exception:
             pass
         mm.set_gpu_decode(on)
+        if not on:
+            try:
+                eng = _mw.engine
+                worker = getattr(eng, "_canvas_fx", None)
+                if worker is not None:
+                    worker.close()
+                    eng._canvas_fx = None
+                    eng._canvas_fx_reported = False
+            except Exception:
+                pass
         if on:
+            try:
+                _mw.engine.prewarm_gpu_postfx()
+            except Exception:
+                pass
             try:
                 import glctx
                 glctx.preinit()      # glfw 的 init 必须在主线程（这里就是 UI 线程）
@@ -1716,7 +1781,8 @@ class SettingsOutputController:
                     _sid_disp = int(disp)
                 except Exception:                              # noqa: BLE001
                     _sid_type, _sid_disp = "", -2
-                _force = bool(_gpu_on and (_sid_type == "main" or _sid_disp >= 0)
+                _force = bool(_gpu_on and len(wanted) > 1
+                              and (_sid_type == "main" or _sid_disp >= 0)
                               and os.environ.get("AUTOVJ_FORCE_CPU_VIEW") != "1")
                 win._force_gl = bool(_force
                                      or os.environ.get("AUTOVJ_FORCE_GL_VIEW") == "1")
@@ -1905,13 +1971,6 @@ class SettingsOutputController:
         except Exception:
             _rf = 60
         _mw.settings.render_fps.setCurrentIndex({60: 0, 30: 1, 20: 2}.get(_rf, 0))
-        try:
-            _ff = bool((_mw.cfg["perf"] or {}).get("fps_follow_source", True))
-            _mw.settings.chk_fps_follow.blockSignals(True)
-            _mw.settings.chk_fps_follow.setChecked(_ff)
-            _mw.settings.chk_fps_follow.blockSignals(False)
-        except Exception:
-            pass
         # GPU 解码（实验）：配置 → 复选框 + 模块总闸（复选框 setChecked 会触发 stateChanged
         # → set_gpu_decode 再写一遍配置，值相同无副作用）
         try:
@@ -1955,7 +2014,6 @@ class SettingsOutputController:
             _mw.settings.mode_combo.setCurrentIndex(SWITCH_MODES.index(manual) + 1)
         else:
             _mw.settings.mode_combo.setCurrentIndex(0)
-        _mw.settings.sens.setCurrentIndex(int(m.get("sensitivity", 1)))
         b = _mw.cfg["beat"]
         _mw.settings.chk_beat_alt.setChecked(bool(b.get("enabled", False)))
         _mw.settings.beat_pick.setCurrentIndex(0 if b.get("pick_mode", "seq") == "seq" else 1)
@@ -2018,6 +2076,8 @@ class SettingsOutputController:
         _mw.settings.sync_color_palette(lock)
         # 后处理特效回填
         p = _mw.cfg["postfx"]
+        if getattr(_mw.settings, "dj_filter", None) is not None:
+            _mw.settings.dj_filter.reload_target()
         _mw.settings.chk_postfx_on.setChecked(bool(p.get("enabled", True)))
         mi = 1 if p.get("mode", "auto") == "manual" else 0
         _mw.settings.postfx_mode.setCurrentIndex(mi)
@@ -2030,7 +2090,10 @@ class SettingsOutputController:
                 [0, 8, 16, 32, 64].index(int(p.get("auto_hold_beats", 0) or 0)))
         except ValueError:
             _mw.settings.postfx_hold.setCurrentIndex(0)
+        self._reload_spectrum()
         for key, e in (p.get("effects") or {}).items():
+            if key == "spectrum":
+                continue
             cb = _mw.settings.postfx_checks.get(key)
             sl = _mw.settings.postfx_sliders.get(key)
             if cb is not None:

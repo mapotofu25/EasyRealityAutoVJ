@@ -111,3 +111,25 @@ def test_automatic_candidates_and_beat_pairs_reject_nonvideos_without_affecting_
     assert host._new_pair(layer, {"pick_mode": "seq"}, None) == (0, 4)
     layer.auto_mode = False
     assert host._candidate_indices(layer, {"energy": .5}) == [1, 2, 3, 4]
+
+def test_refresh_reuses_only_eligibility_and_keeps_per_layer_history():
+    clips = [media(f"clip-{i}.mov") for i in range(3)]
+    clips[0].roles = clips[1].roles = {"bg": True}
+    clips[2].roles = {"fg": True}
+    lib = {c.path: c for c in clips}
+    calls = []
+    cache = {}
+
+    def available(clip):
+        calls.append(clip.path)
+        return True
+
+    for i in (0, 1):
+        result = match_clips(.5, lib, role="bg", n=1,
+                             exclude_paths=[clips[i].path], is_available=available,
+                             candidate_cache=cache)
+        assert result == [clips[1 - i]]
+    assert len(calls) == 2
+    assert match_clips(.5, lib, role="fg", is_available=available,
+                       candidate_cache=cache) == [clips[2]]
+    assert len(calls) == 3

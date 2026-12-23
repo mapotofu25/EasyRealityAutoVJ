@@ -99,7 +99,6 @@ class GLTextureView(QOpenGLWidget):
             _pms = 33
         self._present_timer.setInterval(max(8, min(100, _pms)))
         self._present_timer.timeout.connect(self._present_tick)
-        self._present_timer.start()
         # 默认 QOpenGLWidget 可能只有 2.0；显式请求 3.3 core（失败会自动回退）
         try:
             fmt = QSurfaceFormat.defaultFormat()
@@ -123,7 +122,12 @@ class GLTextureView(QOpenGLWidget):
             self._flash = max(0.0, min(1.0, float(flash or 0.0)))
         except (TypeError, ValueError):
             self._flash = 0.0
-        # 由 30Hz 节拍器统一 present；这里只换图（见 __init__ 的说明）。
+        # 直接按引擎来帧呈现；独立 33ms 定时器会与 60Hz 合成量化叠加掉到 23fps。
+        try:
+            if self.isVisible():
+                self.update()
+        except Exception:                                      # noqa: BLE001
+            pass
 
     def _present_tick(self):
         try:
@@ -139,7 +143,11 @@ class GLTextureView(QOpenGLWidget):
             self._flash = max(0.0, min(1.0, float(flash or 0.0)))
         except (TypeError, ValueError):
             self._flash = 0.0
-        # 同上：由 30Hz 节拍器 present。
+        try:
+            if self.isVisible():
+                self.update()
+        except Exception:                                      # noqa: BLE001
+            pass
 
     def last_paint_ms(self):
         return float(self._last_paint_ms)

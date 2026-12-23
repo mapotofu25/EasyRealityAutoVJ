@@ -105,7 +105,7 @@ _SCHEMA = (
     #   老库由 `_migrate` 按 `scanned_at` 回填。
     " import_seq INTEGER,"
     # ★ 2026-11-26：手动 Build Up（{start,beats}），从 ERLIB 1.3 起随包导出。
-    " build_up TEXT)",
+    " fp_id TEXT, file_md5 TEXT, sections_auto INTEGER DEFAULT 1, build_up TEXT, scan_version TEXT)",
     "CREATE TABLE IF NOT EXISTS fingerprints ("
     " song_id INTEGER NOT NULL, hash TEXT NOT NULL, offset INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_fp_hash ON fingerprints(hash)",
@@ -165,7 +165,9 @@ def _migrate(conn):
             except Exception:                                    # noqa: BLE001
                 pass
 
-    for col in ("manual", "sections", "sections_raw", "src_path", "build_up"):
+    if "sections_auto" not in cols:
+        conn.execute("ALTER TABLE songs ADD COLUMN sections_auto INTEGER DEFAULT 1")
+    for col in ("manual", "sections", "sections_raw", "src_path", "fp_id", "file_md5", "build_up", "scan_version"):
         if col in cols:
             continue
         try:
@@ -217,6 +219,16 @@ class LibWriter:
             os.makedirs(d, exist_ok=True)
         # A stale read-only attribute on the work DB or its -wal/-shm sidecars
         # makes SQLite reject every write. Clear it before opening a writer.
+        # Read metadata before any WAL switch, schema upgrade or destructive resume.
+        if os.path.isfile(path) and os.path.getsize(path):
+            from contextlib import closing
+            from pathlib import Path
+            with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)) as check:
+                meta = dict(check.execute("SELECT key,value FROM meta"))
+                for key, version in (("format_version", FORMAT_VERSION),
+                                     ("fp_schema_version", _fp_ver())):
+                    if key in meta and int(meta[key]) != version:
+                        raise ValueError(f"Unsupported {key}: {meta[key]} ({path})")
         _make_db_writable(path)
         fresh = not os.path.isfile(path)
         if fresh:
@@ -318,6 +330,14 @@ class LibWriter:
                 return json.dumps(v, ensure_ascii=False, separators=(",", ":"))
             return str(v)
 
+        # A rescan can refresh automatic predictions, never a deliberate edit or clear.
+        if (m.get("grid") or {}).get("build_origin") == "auto":
+            old = self.conn.execute("SELECT build_up, grid FROM songs WHERE song_id=?", (sid,)).fetchone()
+            if old:
+                origin = (json.loads(old[1] or "{}") or {}).get("build_origin")
+                if origin == "manual" or (origin != "auto" and old[0] not in (None, "", "[]", "null")):
+                    m["build_up"] = old[0]
+                    m["grid"] = dict(m["grid"], build_origin="manual")
         manual_val = manual if manual is not None else m.get("manual")
         self.conn.execute("DELETE FROM fingerprints WHERE song_id=?", (sid,))
         self.conn.execute("DELETE FROM covers WHERE song_id=?", (sid,))
@@ -365,8 +385,8 @@ class LibWriter:
             " song_id, rel_path, file_name, file_size, duration, artist, title,"
             " genre_raw, genres, styles, source, level, ai_zh, grid, fp_count,"
             " cover_size, scanned_at, manual, sections, sections_raw, src_path,"
-            " import_seq, build_up)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " fp_id, file_md5, sections_auto, import_seq, build_up, scan_version)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (sid, m.get("rel_path", ""), m.get("file_name", ""),
              int(m.get("file_size") or 0), float(m.get("duration") or 0.0),
              m.get("artist", ""), m.get("title", ""), m.get("genre_raw", ""),
@@ -374,8 +394,10 @@ class LibWriter:
              m.get("level", ""), _j(m.get("ai_zh")), _j(m.get("grid")),
              len(list(fps or ())), len(cover_bytes or b""),
              time.time(), _j(manual_val), _j(m.get("sections")),
-             _j(m.get("sections_raw")), m.get("src_path", ""), _seq,
-             _j(m.get("build_up"))))
+             _j(m.get("sections_raw")), m.get("src_path", ""),
+             str(m.get("fp_id") or ""), str(m.get("file_md5") or ""),
+             int(m.get("sections_auto", 1) or 0), _seq,
+             _j(m.get("build_up")), str(m.get("scan_version") or "")))
         rows = [(sid, h, int(o)) for h, o in (fps or ())]
         if rows:
             self.conn.executemany(
@@ -581,7 +603,7 @@ class LibReader:
         ★★ 2026-11-01（用户 17:20 截图）：
           点「导入曲库分析包」弹
             「导入失败：ValueError: 算法版本不一致：节拍网格（包 6 / 本机 7）
-              —— 请用新版 erlib 重新导出」
+              —— 请用新版 Easy Reality Library 重新导出」
           起因：本轮把 `beatgrid.GRID_VER` 从 6 升到 7（HOP 1024→512，修 200BPM
           被扫成 132.7 的偏差）。旧实现把「指纹版本」和「网格版本」用同一把刀砍
           （任一不一致就整包拒绝）⇒ **一升版本号，用户手上所有旧包全部进不来**。
@@ -601,7 +623,7 @@ class LibReader:
         m = self.meta()
         fv = m.get("format_version")
         if fv != FORMAT_VERSION:
-            return False, ("包格式版本 %r 与本机 %r 不一致，请用新版 erlib 重新导出"
+            return False, ("包格式版本 %r 与本机 %r 不一致，请用新版 Easy Reality Library 重新导出"
                            % (fv, FORMAT_VERSION))
         cur_fp, cur_grid = _fp_ver(), _grid_ver()
         # ① 网格差异：**只记录不拒绝**（理由见 docstring）。一致 ⇒ None。
@@ -616,7 +638,7 @@ class LibReader:
             bad.append("指纹算法（包 %r / 本机 %r）"
                        % (m.get("fp_schema_version"), cur_fp))
         if bad:
-            return False, ("算法版本不一致：%s —— 请用新版 erlib 重新导出"
+            return False, ("算法版本不一致：%s —— 请用新版 Easy Reality Library 重新导出"
                            % "；".join(bad))
         # ③ 走到这里说明"能导"。网格过期就带一句提醒（**不抛异常**）。
         if self.grid_stale:

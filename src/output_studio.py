@@ -30,6 +30,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
 from arrow_combo import ArrowComboBox
 
 import output_model as OM
+import mapping_render
+from i18n import T, lang
 import theme
 
 
@@ -37,7 +39,26 @@ import theme
 _COLOR_CACHE = {}
 
 
-def _color(v, fallback="#7B2FF7"):
+def _screen_color_dialog(initial, parent):
+    # Qt's own catalog covers the picker, screen sampling prompt and buttons.
+    from PySide6.QtCore import QLibraryInfo, QTranslator
+    from PySide6.QtWidgets import QApplication
+
+    translator = QTranslator()
+    app = QApplication.instance()
+    chinese = lang() == "zh"
+    installed = (chinese and translator.load("qtbase_zh_CN",
+                 QLibraryInfo.path(QLibraryInfo.TranslationsPath))
+                 and app.installTranslator(translator))
+    try:
+        title = "选择屏幕边框颜色" if chinese else "Screen border color"
+        return QColorDialog.getColor(initial, parent, title, QColorDialog.DontUseNativeDialog)
+    finally:
+        if installed:
+            app.removeTranslator(translator)
+
+
+def _color(v, fallback="#6f7d7d"):
     """颜色字符串 → QColor（带缓存）。
 
     ★ 性能：输出页预览每帧要为 7 块屏各解析一次颜色串，
@@ -229,7 +250,7 @@ class OutputPreview(QWidget):
         self._render_thread = None
         # ★★★ 2026-11-11（OBS 对照）：预览卡片改为**每屏一个 QLabel + QPixmap**。
         #   OBS 的预览是原生 GPU display，Qt 不参与逐帧绘制；Python 侧每帧画 5 张卡
-        #   即使放到后台线程也会长期持 GIL（实测 6~30ms/帧），反过来拖慢引擎。
+        #
         #   现在图片缩放/贴图交给 Qt C++（QLabel.setPixmap），Python 只在缩略图
         #   更新时 setPixmap 一次；父控件只画棋盘格/边框/文字，不再逐帧 QPainter 画图。
         self._card_labels = {}
@@ -706,6 +727,7 @@ class OutputPreview(QWidget):
             self.fit_all()
 
     def resizeEvent(self, ev):                                   # noqa: N802
+        self._render_size = (max(1, self.width()), max(1, self.height()))
         super().resizeEvent(ev)
         # 左上角那颗「当前屏幕」胶囊是 preview 的子控件，窗口一变就得重新贴角
         fn = getattr(self.studio, "layout_screen_badge", None)
@@ -884,13 +906,6 @@ class OutputPreview(QWidget):
         self._sync_card_labels()
 
     # ---------- 后台渲染线程 ----------
-    def resizeEvent(self, ev):
-        try:
-            self._render_size = (max(1, int(self.width())), max(1, int(self.height())))
-        except Exception:                                      # noqa: BLE001
-            pass
-        super().resizeEvent(ev)
-
     def showEvent(self, ev):
         self._render_active = True
         try:
@@ -1364,7 +1379,7 @@ class ScreenDialog(QDialog):
             self.source.setCurrentIndex(max(0, self.source.findData(main.get("id"))))
 
     def _pick_color(self):
-        c = QColorDialog.getColor(self._color, self, "选择屏幕边框颜色")
+        c = _screen_color_dialog(self._color, self)
         if c.isValid():
             self._color = c
             self._sync_color_btn()
@@ -1574,7 +1589,7 @@ class ScreenSettingsPanel(QWidget):
         editable_size = bool(screen) and t in ("main", "independent")
         follow = bool((screen or {}).get("follow_main", False))
         self.w.setEnabled(editable_size); self.h.setEnabled(editable_size)
-        col = OM.effective_color(cfg, screen) if screen else "#7B2FF7"
+        col = OM.effective_color(cfg, screen) if screen else theme.V("accent")
         self.color.setText(str(col).upper())
         self.color.setEnabled(t in ("main", "independent"))
         c = _color(col)
@@ -1724,7 +1739,7 @@ class ScreenSettingsPanel(QWidget):
     def _on_color(self):
         if not self.screen or self.screen.get("type") not in ("main", "independent"):
             return
-        c = QColorDialog.getColor(_color(self.screen.get("color")), self, "选择屏幕边框颜色")
+        c = _screen_color_dialog(_color(self.screen.get("color")), self)
         if c.isValid():
             self.screen["color"] = c.name()
             self.changed.emit()
@@ -1796,10 +1811,12 @@ class OutputStudio(QWidget):
         self.btn_cfg_menu.setMenu(self._cfg_menu)
         bar.addWidget(self.btn_cfg_menu)
         bar.addSpacing(12)
-        bar.addWidget(QLabel("模式"))
+        from stage_toolbar import config_picker
+        config_picker(self.btn_cfg_menu, self.cfg_combo, self.main)
         self.mode_combo = ArrowComboBox()
         self.mode_combo.addItem("多屏多路输出", "multi")
         self.mode_combo.addItem("多屏单路输出", "single")
+        self.mode_combo.addItem("单屏输出", "stage")
         self.mode_combo.currentIndexChanged.connect(self._on_mode)
         bar.addWidget(self.mode_combo)
         self.lbl_combined = QLabel("整合画布")
@@ -1830,18 +1847,20 @@ class OutputStudio(QWidget):
         self.btn_auto_layout.clicked.connect(self._auto_layout)
         bar.addWidget(self.btn_auto_layout)
         bar.addSpacing(8)
-        self.btn_add_screen = QPushButton("＋屏幕")
-        self.btn_add_screen.setToolTip("新建屏幕（独立 / 复制）")
+        self.btn_add_screen = QPushButton(T("新建屏幕"))
+        self.btn_add_screen.setToolTip(T("新建屏幕（独立 / 复制）"))
         self.btn_add_screen.clicked.connect(self.add_screen)
         bar.addWidget(self.btn_add_screen)
         bar.addSpacing(8)
         self.chk_snap = QCheckBox("吸附")
         self.chk_snap.setChecked(True)
         self.chk_snap.toggled.connect(self._on_snap)
-        bar.addWidget(self.chk_snap)
+        self.chk_snap.setParent(self.top_bar)
+        self.chk_snap.hide()
         self.btn_fit = QPushButton("适应窗口")
         self.btn_fit.clicked.connect(lambda: self.preview.fit_all())
-        bar.addWidget(self.btn_fit)
+        self.btn_fit.setParent(self.top_bar)
+        self.btn_fit.hide()
         # ★ 用户第 11 条：「输出画布…」独立窗口（分辨率 + 拖放排布 + 导出 mapping）
         self.btn_canvas = QPushButton("输出画布…")
         self.btn_canvas.setToolTip('设置输出画布、屏幕位置与 Mapping')
@@ -1892,6 +1911,7 @@ class OutputStudio(QWidget):
         #   它以前没有 HUD 浮层。这里给同一个预览区补一个右上角 HUD，文本由
         #   `_update_status` 与单屏 HUD 共用。
         self.hud = QLabel(self.preview)
+        self.hud.setTextFormat(Qt.PlainText)
         self.hud.setStyleSheet(
             "background:rgba(0,0,0,150);color:#9fe;padding:3px 6px;"
             "border-radius:3px;font-size:11px;")
@@ -1940,7 +1960,8 @@ class OutputStudio(QWidget):
         try:
             self.btn_cfg_menu.setStyleSheet(
                 "QToolButton{background:%s;color:%s;border:1px solid %s;"
-                "border-radius:4px;padding:2px 8px;min-height:18px;}"
+                "border-radius:6px;padding:3px 10px;min-height:21px;}"
+                "QToolButton::menu-indicator{image:none;width:0px;}"
                 "QToolButton:hover{background:%s;}" % (
                     v("btn"), v("text"), v("border"), v("btn_hov")))
         except Exception:                                          # noqa: BLE001
@@ -2065,7 +2086,7 @@ class OutputStudio(QWidget):
             return
         s = OM.screen_by_id(cfg, self.selected_id) or OM.main_screen(cfg)
         name = str((s or {}).get("name") or "-")
-        col = _color(OM.effective_color(cfg, s)) if s else _color("#7B2FF7")
+        col = _color(OM.effective_color(cfg, s)) if s else _color(theme.V("accent"))
         bg = QColor(col)
         bg.setAlpha(165)
         b.setText("当前选择屏幕 · %s  ▾" % name)
@@ -2135,7 +2156,7 @@ class OutputStudio(QWidget):
         # 单路模式：给没有位置的源屏幕补一个自动布局
         if cfg and cfg.get("mode") == "single":
             srcs = OM.layout_sources(cfg)
-            if len(srcs) > 1 and all((s.get("layout") or [0, 0]) == [0, 0] for s in srcs[1:]):
+            if not cfg.get("mapping_order") and len(srcs) > 1 and all((s.get("layout") or [0, 0]) == [0, 0] for s in srcs[1:]):
                 OM.auto_layout(cfg)
         self.preview.set_context((cfg or {}).get("mode", "multi"), screens, cfg,
                                  self.selected_id)
@@ -2169,6 +2190,8 @@ class OutputStudio(QWidget):
         if cur >= 0:
             self.cfg_combo.setCurrentIndex(cur)
         self.cfg_combo.blockSignals(False)
+        from stage_toolbar import config_title
+        config_title(self.btn_cfg_menu, self.cfg_combo)
         self.mode_combo.blockSignals(True)
         self.mode_combo.setCurrentIndex(0 if cfg.get("mode") == "multi" else 1)
         self.mode_combo.blockSignals(False)
@@ -2214,7 +2237,8 @@ class OutputStudio(QWidget):
             "多路：每块屏幕独立 NDI/Spout；上方棋盘格是监看工作区，拖动/缩放不改输出。"
             if not single else
             "单路：多屏拼成一张大画布，只发一路；上方布局会影响 mapping/最终输出。")
-        self.lbl_mode_hint.setToolTip(self.lbl_mode_hint.text())
+        self.lbl_mode_hint.hide()
+        self.mode_combo.setToolTip(self.lbl_mode_hint.text())
         self._loading = False
         self._refresh_screen_badge(cfg)     # ★ 预览区左上角胶囊（选中屏幕 + 颜色）
         try:
@@ -2569,6 +2593,9 @@ class OutputStudio(QWidget):
             self._last_thumbs = th
             self.preview._thumb_rev = _rev
             self.preview.set_thumbs(th)
+            win = getattr(self, "_canvas_win", None)
+            if win is not None and win.isVisible() and win.board.live:
+                win.board.update()
         except Exception:
             pass
 
@@ -2605,10 +2632,18 @@ class OutputStudio(QWidget):
         if not cfg:
             return
         mode = self.mode_combo.itemData(idx) or "multi"
+        running = getattr(self.main.engine, "running", False)
+        if mode == "stage" or running:
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.setCurrentIndex(0 if cfg.get("mode") == "multi" else 1)
+            self.mode_combo.blockSignals(False)
+            if not running:
+                self.main.toggle_multi_output(False)
+            return
         cfg["mode"] = mode
         if mode == "single":
             srcs = OM.layout_sources(cfg)
-            if len(srcs) > 1 and all((s.get("layout") or [0, 0]) == [0, 0] for s in srcs[1:]):
+            if not cfg.get("mapping_order") and len(srcs) > 1 and all((s.get("layout") or [0, 0]) == [0, 0] for s in srcs[1:]):
                 OM.auto_layout(cfg)
         self.apply()
 
@@ -2793,7 +2828,7 @@ class OutputStudio(QWidget):
         #   超出时画布窗口会显示超界提示。
         try:
             _lx = 0
-            for z in cfg.get("screens") or []:
+            for z in OM.mapping_screens(cfg):
                 if z is s:
                     continue
                 zx, zy, zw, zh = OM.screen_rect(cfg, z)
@@ -2873,6 +2908,7 @@ class OutputStudio(QWidget):
             return
         rm = {sid} | {x.get("id") for x in linked}
         cfg["screens"] = [x for x in cfg["screens"] if x.get("id") not in rm]
+        OM.prune_mapping(cfg)
         if self.selected_id in rm:
             self.selected_id = (OM.main_screen(cfg) or {}).get("id") or ""
         self.apply()
@@ -2896,7 +2932,7 @@ class OutputStudio(QWidget):
         s = OM.screen_by_id(cfg, sid) if cfg else None
         if not s or s.get("type") not in ("main", "independent"):
             return
-        c = QColorDialog.getColor(_color(s.get("color")), self, "选择屏幕边框颜色")
+        c = _screen_color_dialog(_color(s.get("color")), self)
         if c.isValid():
             s["color"] = c.name()
             self.apply()
@@ -3000,27 +3036,32 @@ class OutputStudio(QWidget):
         cw, ch = OM.combined_size(cfg)
         stamp = time.strftime("%Y%m%d_%H%M%S")
         base = "mapping_%s_%s" % (str(cfg.get("name") or "config").replace(" ", "_"), stamp)
+        extended = bool(cfg.get("mapping_order") or cfg.get("mapping_copies")
+                        or any(s.get("mapping") for s in cfg.get("screens", ())))
         data = {
-            "version": 1,
+            "version": 2 if extended else 1,
             "config": cfg.get("name"),
             "mode": str(cfg.get("mode") or "single"),
             "combined_size": [cw, ch],
             "screens": [],
         }
-        for s in cfg.get("screens") or []:
+        for s in (OM.mapping_screens(cfg) if extended else cfg.get("screens") or []):
             # ★ 与 PNG 用同一套 `mapping_display_rect`（不再用 screen_rect，两者以前不一致）
             x, y, w, h = mapping_display_rect(cfg, s)
             uv = OM.screen_uv(cfg, s)
             data["screens"].append({
                 "id": s.get("id"), "name": s.get("name"), "type": s.get("type"),
                 "source_id": s.get("source_id"),
-                "pixel_size": [OM.effective_size(cfg, s)[0], OM.effective_size(cfg, s)[1]],
+                "pixel_size": [w, h],
                 "pixel_rect": [x, y, w, h],
                 # ★ 2026-11-11（用户图1）：明确给出左上角/右下角像素坐标，
                 #   和 PNG 上画的两处角标完全同口径。
                 "pixel_pos": {"top_left": [x, y], "bottom_right": [x + w, y + h]},
                 "uv": uv, "color": s.get("color"),
             })
+            if extended:
+                data["screens"][-1].update(include=s.get("include", True),
+                                           mapping=OM.mapping_style(s))
         with open(os.path.join(folder, base + ".json"), "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         # PNG 可视化（1:1，太大时按比例缩到 <=4096）
@@ -3060,7 +3101,7 @@ class OutputStudio(QWidget):
             # ★ 用户第 12 条（I2）：字号**明显放大**，并且把 名字 / 分辨率 / UV 三行
             #   **整体居中**画在格子中间（原来是左上角 11px，缩到 4096 宽后基本看不清）。
             #   ⚠ 两行用两种字号 ⇒ 先量高度再整体居中，否则 UV 行会往下漂、小格里被裁。
-            pw, ph = OM.effective_size(cfg, s)
+            pw, ph = OM.mapping_size(cfg, s)
             uv = OM.screen_uv(cfg, s)
             # ★ 2026-11-11（用户：L1 显示不完全）：以前只按**高度**缩字号，
             #   窄屏（L1 203×597）的 UV 行比格子宽得多，直接左右被裁。
@@ -3205,29 +3246,15 @@ def fit_block(lines, avail_w, avail_h, hi=28, lo=10, shorten=None):
 
 
 def mapping_display_rect(cfg, screen, screens=None):
-    """Mapping **显示用**矩形（画布窗口与导出 PNG 共用这一套）。
-
-    ★ 2026-11-10（用户）：**切分/复制屏也要能独立摆放**。以前这里给辅助屏算"排到源屏
-      右侧 + 垂直堆叠"的显示偏移 ⇒ 每次重画都重算，用户拖了下一帧又被算回去（"拖不动"）。
-      现在一律返回它自己的 `layout`（= `OM.screen_rect`）；`layout` 已被迁移夹进画布内，
-      所以它们会正常出现在画布里、可拖可放。
-      ⚠ 保留 `screens` 参数以兼容旧调用（导出 PNG 也用它）。
-    """
-    if str((screen or {}).get("type") or "main") in ("split", "copy"):
-        # ⚠ `OM.screen_rect()` 对切分/复制屏返回的是**源屏的裁切区**，不反映它自己的
-        #   `layout`；这里必须用"自己的 layout + 自己的实际尺寸"，否则拖了也画在原地。
-        lay = (screen or {}).get("layout") or [0, 0]
-        try:
-            _x, _y = int(lay[0]), int(lay[1])
-        except (TypeError, IndexError, ValueError):
-            _x, _y = 0, 0
-        _w, _h = OM.effective_size(cfg, screen)
-        return _x, _y, int(_w), int(_h)
+    """编辑器、导出与合成使用同一目标矩形。"""
     return OM.screen_rect(cfg, screen)
 
 
 class _CanvasBoard(QWidget):
     moved = Signal()
+    selected = Signal(str)
+    selected_id = ""
+    live = False
 
     def __init__(self, studio, parent=None):
         super().__init__(parent)
@@ -3242,8 +3269,9 @@ class _CanvasBoard(QWidget):
 
     # ---- 坐标换算 ----
     def set_config(self, cfg):
+        if self.cfg is not cfg:
+            self._fit_pending = True
         self.cfg = cfg
-        self._fit_pending = True
         self.update()
 
     def _to_screen(self, x, y):
@@ -3270,17 +3298,17 @@ class _CanvasBoard(QWidget):
         self._fit_pending = False
         self.update()
 
-    def _frames(self):
-        """画布上要画的**全部**屏（含切分/复制），源屏先画、切分/复制后画（叠在上层）。
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.fit()
 
-        ⚠ 之前只返回 `layout_sources()`（主屏+独立屏），导致 4 屏配置里
-          切分屏和复制屏在 Mapping 里完全看不到（用户反馈 #2）。
-        """
+    def _frames(self):
+        """包括隐藏屏与实例，顺序与引擎一致。"""
         return OM.mapping_screens(self.cfg) if self.cfg else []
 
     def _display_rect(self, s):
         """画布上显示用的矩形（= 该屏自己的 `layout`；导出 PNG 也走同一套）。"""
-        return mapping_display_rect(self.cfg, s, self._frames())
+        return mapping_display_rect(self.cfg, s)
 
     def _hit_all(self, pos):
         """这一点的**所有**屏（从上到下）。重叠时用来做"点击循环选择"。"""
@@ -3326,7 +3354,6 @@ class _CanvasBoard(QWidget):
                 cyc = {"pos": QPointF(pos), "sids": sids, "idx": 0}
             self._hit_cycle = cyc
             s, r = hits[cyc["idx"]]
-            self.studio.select_screen(s.get("id"))
         else:
             self._hit_cycle = None
             s, r = self._hit(ev.position())
@@ -3335,6 +3362,9 @@ class _CanvasBoard(QWidget):
         #   `orig` 取 `_display_rect()`（自己的 layout），不能用 `OM.screen_rect()`
         #   （那个对切分屏返回源屏裁切区，拖动会跳）。
         if s is not None:
+            self.selected.emit(s["id"])
+            if s.get("mapping_locked"):
+                return
             _dx, _dy, _dw, _dh = self._display_rect(s)
             self._drag = {"sid": s.get("id"), "start": ev.position(),
                           "orig": [int(_dx), int(_dy)]}
@@ -3355,7 +3385,7 @@ class _CanvasBoard(QWidget):
         if d["sid"] is None:
             self.pan = QPointF(d["orig"][0] + dx, d["orig"][1] + dy)
         else:
-            s = OM.screen_by_id(self.cfg, d["sid"])
+            s = OM.mapping_item(self.cfg, d["sid"])
             if s is not None:
                 nx, ny = d["orig"][0] + dx, d["orig"][1] + dy
                 # ★ S6 #11（后半）：输出画布窗口里拖屏幕**也要吸附**（画布边 + 其它屏幕边/中线）
@@ -3385,7 +3415,7 @@ class _CanvasBoard(QWidget):
 
     def _set_include(self, sid, on):
         try:
-            sc = OM.screen_by_id(self.cfg, sid)
+            sc = OM.mapping_item(self.cfg, sid)
             if sc is not None:
                 sc["include"] = bool(on)
                 self.update()
@@ -3398,10 +3428,10 @@ class _CanvasBoard(QWidget):
         try:
             if not self.cfg:
                 return x, y
-            s = OM.screen_by_id(self.cfg, sid)
+            s = OM.mapping_item(self.cfg, sid)
             if s is None:
                 return x, y
-            w, h = OM.effective_size(self.cfg, s)
+            w, h = OM.mapping_size(self.cfg, s)
             cw, ch = OM.combined_size(self.cfg)
             thr = 8.0
             tx, ty = [0.0, cw / 2.0, float(cw)], [0.0, ch / 2.0, float(ch)]
@@ -3453,21 +3483,35 @@ class _CanvasBoard(QWidget):
             return
         cw, ch = OM.combined_size(self.cfg)
         canvas = self._rect_screen(0, 0, cw, ch)
-        p.fillRect(canvas, QColor("#000000"))
+        # Checkerboard is UI-only. Composite the source frames on transparent
+        # pixels first, then display the result over the transparency indicator.
+        p.fillRect(canvas, QBrush(_CheckerTile.image()) if self.live else QColor("#000000"))
         p.setPen(QPen(QColor("#666666"), 1))
         p.setBrush(Qt.NoBrush)
         p.drawRect(canvas)
+        if self.live:
+            thumbs = self.studio.preview.thumbs
+            if thumbs:
+                # Never allocate the native LED wall dimensions for a GUI preview.
+                width = max(1, min(1600, int(canvas.width())))
+                height = max(1, min(1000, int(canvas.height())))
+                preview = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
+                preview.fill(Qt.transparent)
+                items, _ = mapping_render.compile_layout(self.cfg)
+                mapping_render.compose(preview, items, thumbs, scale=(width / cw, height / ch))
+                p.drawImage(canvas, preview)
+            else:
+                p.setPen(Qt.white)
+                p.drawText(canvas, Qt.AlignCenter, T("暂无画面，等待预览帧"))
+            p.end()
+            return
         for s in self._frames():
             x, y, w, h = self._display_rect(s)
             r = self._rect_screen(x, y, w, h)
             col = _color(OM.effective_color(self.cfg, s))
             fill = QColor(col)
-            fill.setAlpha(200)
+            fill.setAlpha(255 if s.get("include", True) else 20)
             _t = str(s.get("type") or "main")
-            if _t in ("split", "copy"):
-                # 切分/复制屏和源屏矩形重叠（复制=整块、切分=子区域）⇒ 淡填充 + 虚线框，
-                # 否则画上去就被源屏盖住、看着"少了两块"
-                fill.setAlpha(60)
             p.fillRect(r, fill)
             if _t in ("split", "copy"):
                 _pen = QPen(col.lighter(160), 2, Qt.DashLine)
@@ -3476,7 +3520,7 @@ class _CanvasBoard(QWidget):
             else:
                 p.setPen(QPen(col.lighter(140), 2))
             p.drawRect(r)
-            pw, ph = OM.effective_size(self.cfg, s)
+            pw, ph = OM.mapping_size(self.cfg, s)
             uv = OM.screen_uv(self.cfg, s)
             # ★ H2：字号**先量文本再定**——从上限 28 往下试，直到"最宽那行 ≤ 格宽-16"
             #   且"总高 ≤ 格高-16"；下限 10。UV 拆两行（比一行 `→` 短一半，不再被裁）。
@@ -3515,6 +3559,11 @@ class _CanvasBoard(QWidget):
             p.setPen(QColor(255, 255, 255, 200))
             p.drawText(r.adjusted(4, 2, -4, -2), Qt.AlignLeft | Qt.AlignTop,
                        "%d,%d" % (x, y))
+        selected = OM.mapping_item(self.cfg, self.selected_id)
+        if selected:
+            p.setPen(QPen(Qt.white, 2, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(self._rect_screen(*self._display_rect(selected)).adjusted(2, 2, -2, -2))
         # ★ 2026-11-10：底部提示统一由窗口的 QLabel（`self.hint`）显示，
         #   画布里不再 drawText，避免两行文字视觉重叠；"整合画布只合成主屏与独立屏"
         #   这句话也已过时（现在所有参与输出的屏都会被合成）。
@@ -3773,6 +3822,215 @@ class CropDialog(QDialog):
             pass
 
 
+class _MappingControls(QWidget):
+    """Only edits the dialog's working copy. Screen IDs survive list moves."""
+
+    def __init__(self, dialog):
+        super().__init__()
+        self.dialog = dialog
+        self.board = dialog.board
+        self.loading = False
+        layout = QVBoxLayout(self)
+        header = QHBoxLayout()
+        header.addWidget(QLabel(T("屏幕顺序（顶部在前）")))
+        self.live = QCheckBox(T("画面预览"))
+        self.live.toggled.connect(self._preview)
+        header.addWidget(self.live)
+        layout.addLayout(header)
+        self.stack = QListWidget()
+        self.stack.setObjectName("mappingStack")
+        self.stack.setMinimumHeight(90)
+        self.stack.setDragDropMode(QAbstractItemView.InternalMove)
+        self.stack.currentItemChanged.connect(self.load_item)
+        self.stack.model().rowsMoved.connect(self._save_order)
+        layout.addWidget(self.stack, 1)
+        bar = QHBoxLayout()
+        for label, delta in (("置顶", -10000), ("上移", -1), ("下移", 1), ("置底", 10000)):
+            button = QPushButton(T(label))
+            button.clicked.connect(lambda _on=False, d=delta: self.move_item(d))
+            bar.addWidget(button)
+        layout.addLayout(bar)
+        bar = QHBoxLayout()
+        duplicate = QPushButton(T("复用画面"))
+        duplicate.clicked.connect(self.duplicate)
+        bar.addWidget(duplicate)
+        self.remove_btn = QPushButton(T("删除副本"))
+        self.remove_btn.clicked.connect(self.remove_copy)
+        bar.addWidget(self.remove_btn)
+        layout.addLayout(bar)
+        self.include = QCheckBox(T("参与输出"))
+        self.lock = QCheckBox(T("锁定位置"))
+        self.flip_x = QCheckBox(T("水平镜像"))
+        self.flip_y = QCheckBox(T("垂直镜像"))
+        form = QFormLayout()
+        layout.addLayout(form)
+        form.addRow(self.include, self.lock)
+        self.opacity = QSpinBox()
+        self.opacity.setRange(0, 100)
+        self.opacity.setSuffix("%")
+        form.addRow(T("不透明度"), self.opacity)
+
+        def pair(label, lo, hi):
+            row = QHBoxLayout()
+            fields = (QSpinBox(), QSpinBox())
+            for spin in fields:
+                spin.setRange(lo, hi)
+                spin.setKeyboardTracking(False)
+                if hi == 99:
+                    spin.setSuffix("%")
+                spin.valueChanged.connect(self.edit)
+                row.addWidget(spin)
+            form.addRow(T(label), row)
+            return fields
+
+        self.xy = pair("位置 X / Y", -16384, 16384)
+        self.wh = pair("尺寸 W / H", 1, 16384)
+        reset = QPushButton(T("恢复源尺寸"))
+        reset.clicked.connect(self.reset_size)
+        form.addRow(reset)
+        self.lr = pair("裁切 左 / 右", 0, 99)
+        self.tb = pair("裁切 上 / 下", 0, 99)
+        self.rotation = QComboBox()
+        for angle in (0, 90, 180, 270):
+            self.rotation.addItem(str(angle) + "°", angle)
+        form.addRow(T("旋转"), self.rotation)
+        form.addRow(self.flip_x, self.flip_y)
+        self.rotation.currentIndexChanged.connect(self.edit)
+        self.opacity.valueChanged.connect(self.edit)
+        for check in (self.lock, self.include, self.flip_x, self.flip_y):
+            check.toggled.connect(self.edit)
+
+    def _preview(self, on):
+        self.board.live = on
+        self.board.update()
+
+    def item(self):
+        entry = self.stack.currentItem()
+        return OM.mapping_item(self.dialog.cfg, entry.data(Qt.UserRole)) if entry else None
+
+    def reload(self, sid=None):
+        self.loading = True
+        self.stack.clear()
+        for s in reversed(OM.mapping_screens(self.dialog.cfg)):
+            entry = QListWidgetItem(s.get("name") or s["id"])
+            entry.setData(Qt.UserRole, s["id"])
+            self.stack.addItem(entry)
+        self.loading = False
+        self.select(sid or self.board.selected_id)
+
+    def select(self, sid):
+        index = next((i for i in range(self.stack.count())
+                      if self.stack.item(i).data(Qt.UserRole) == sid), 0)
+        self.stack.setCurrentRow(index)
+        self.load_item()
+
+    def _save_order(self):
+        self.dialog.cfg["mapping_order"] = [
+            self.stack.item(i).data(Qt.UserRole) for i in reversed(range(self.stack.count()))]
+        self.board.update()
+
+    def move_item(self, delta):
+        row = self.stack.currentRow()
+        dest = max(0, min(self.stack.count() - 1, row + delta))
+        if row >= 0 and row != dest:
+            self.stack.model().moveRow(self.stack.rootIndex(), row, self.stack.rootIndex(),
+                                       dest + int(dest > row))
+
+    def duplicate(self):
+        s = self.item()
+        if s is None:
+            return
+        cfg = self.dialog.cfg
+        self._save_order()
+        source = OM.mapping_source_id(s)
+        label = OM.screen_by_id(cfg, source).get("name") or source
+        copies = cfg.setdefault("mapping_copies", [])
+        name = T("画面副本") + " · " + label
+        used = {item.get("name") for item in copies}
+        index = 1
+        while f"{name} {index}" in used:
+            index += 1
+        dup = dict(id=OM.new_id("map"), name=f"{name} {index}", type="instance",
+                   source_id=source, include=True, color=s.get("color"),
+                   layout=list(s.get("layout") or [0, 0]),
+                   mapping=copy.deepcopy(s.get("mapping") or {}))
+        dup["mapping"].pop("blend", None)
+        copies.append(dup)
+        self.reload(dup["id"])
+        self._save_order()
+        self.dialog._stage()
+
+    def remove_copy(self):
+        s = self.item()
+        if s and s.get("type") == "instance":
+            cfg = self.dialog.cfg
+            cfg["mapping_copies"].remove(s)
+            OM.prune_mapping(cfg)
+            self.reload(s["source_id"])
+            self.dialog._stage()
+
+    def reset_size(self):
+        s = self.item()
+        if s:
+            s.setdefault("mapping", {}).pop("size", None)
+            self.load_item()
+            self.dialog._stage()
+
+    def load_item(self, *_):
+        if self.loading:
+            return
+        s = self.item()
+        if s is None:
+            return
+        self.loading = True
+        self.board.selected_id = s["id"]
+        self.remove_btn.setEnabled(s.get("type") == "instance")
+        self.include.setChecked(bool(s.get("include", True)))
+        self.lock.setChecked(bool(s.get("mapping_locked")))
+        style = OM.mapping_style(s)
+        self.opacity.setValue(style["opacity"])
+        self.rotation.setCurrentIndex(self.rotation.findData(style["rotate"]))
+        self.flip_x.setChecked(style["flip_x"])
+        self.flip_y.setChecked(style["flip_y"])
+        for field in self.xy:
+            field.setEnabled(not self.lock.isChecked())
+        for spin, value in zip(self.xy + self.wh, OM.screen_rect(self.dialog.cfg, s)):
+            spin.setValue(value)
+        for spin, value in zip(self.lr + self.tb, style["crop"][::2] + style["crop"][1::2]):
+            spin.setMaximum(99)
+            spin.setValue(value)
+        self._limit_crop()
+        self.loading = False
+        self.board.update()
+
+    def _limit_crop(self):
+        for a, b in (self.lr, self.tb):
+            a.setMaximum(99 - b.value())
+            b.setMaximum(99 - a.value())
+
+    def edit(self, *_):
+        if self.loading:
+            return
+        s = self.item()
+        if s is None:
+            return
+        self._limit_crop()
+        s["include"] = self.include.isChecked()
+        s["mapping_locked"] = self.lock.isChecked()
+        for field in self.xy:
+            field.setEnabled(not s["mapping_locked"])
+        if self.sender() in self.xy:
+            s["layout"] = [spin.value() for spin in self.xy]
+        m = s.setdefault("mapping", {})
+        if self.sender() in self.wh:
+            m["size"] = [spin.value() for spin in self.wh]
+        m.update(opacity=self.opacity.value(),
+                 flip_x=self.flip_x.isChecked(), flip_y=self.flip_y.isChecked(),
+                 rotate=self.rotation.currentData(),
+                 crop=[spin.value() for spin in (self.lr[0], self.tb[0], self.lr[1], self.tb[1])])
+        self.dialog._stage()
+
+
 class OutputCanvasWindow(QDialog):
     """用户第 11 条：「输出画布…」独立窗口（多屏**单路**输出的 mapping 工具）。
 
@@ -3790,7 +4048,7 @@ class OutputCanvasWindow(QDialog):
         # ★★ 2026-11-10（副本方案，team-lead 定案）：
         #   `_real_cfg` = **真配置对象，从头到尾只读**；`self.cfg` = 它的**深拷贝副本**，
         #   窗口内所有编辑只改这份副本 ⇒ 「取消」天然回滚（真配置一个字都没动），
-        #   「应用」时只把三样东西（combined_size / 每屏 layout / include）合并回真配置再下发。
+        #   「应用」只合并 Mapping 属性，保留外部图层及输出设置。
         self._real_cfg = self.studio.active_config()      # 真对象，只读
         try:
             self._snapshot = copy.deepcopy(self._real_cfg or {})
@@ -3846,7 +4104,17 @@ class OutputCanvasWindow(QDialog):
         # ★ 副本模型：board 直接持有**同一份副本对象**（不 deepcopy，否则改的和看的不是一份）
         self.board.set_config(self.cfg)
         self.board.moved.connect(self._on_moved)
-        lay.addWidget(self.board, 1)
+        self.controls = _MappingControls(self)
+        self.board.selected.connect(self.controls.select)
+        body = QHBoxLayout()
+        body.addWidget(self.board, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.controls)
+        scroll.setMinimumWidth(max(300, self.controls.minimumSizeHint().width() + 28))
+        scroll.setMaximumWidth(scroll.minimumWidth() + 36)
+        body.addWidget(scroll)
+        lay.addLayout(body, 1)
         # ★ B：底部「应用 / 取消」——只有点「应用」才写盘 + 下发引擎
         btns = QHBoxLayout()
         btns.addStretch(1)
@@ -3856,13 +4124,12 @@ class OutputCanvasWindow(QDialog):
         btns.addWidget(self.btn_apply)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setToolTip("丢弃本次改动，恢复打开窗口时的排版")
-        self.btn_cancel.clicked.connect(self._cancel_changes)
+        self.btn_cancel.clicked.connect(self.reject)
         btns.addWidget(self.btn_cancel)
         lay.addLayout(btns)
-        self._base_hint = (
-            "拖动调整各屏幕的输出位置，点击「应用」生效；取消则放弃本次修改。\n"
-            "右键点击屏幕可开关「参与输出」；画布尺寸小于布局时会给出提示。")
-        self.hint = QLabel(self._base_hint)
+        self.hint = QLabel(T(
+            "打开「画面预览」查看叠加。透明区域显示下层画面，棋盘格表示输出透明，不透明的黑色仍为黑色。\n"
+            "拖动调整位置，右键开关「参与输出」。点击「应用」生效，取消则放弃修改。"))
         self.hint.setStyleSheet("color:#8a8a8a;font-size:11px;padding:1px 4px;")
         self.hint.setStyleSheet("color:#888;")
         self.hint.setWordWrap(True)
@@ -3870,24 +4137,8 @@ class OutputCanvasWindow(QDialog):
 
     def reload(self):
         cfg = self.cfg
-        # ★ U5-1（用户第 5 条）：纯提示，**不改任何数据**（用户对"没动手却变了"很敏感）。
-        #   新屏现在在**创建时**就排到已有屏右边（见 add_screen），重叠加只可能是老配置遗留。
-        try:
-            if cfg:
-                src = OM.layout_sources(cfg)
-                pos = [(int(x), int(y)) for x, y, _w, _h in
-                       (OM.screen_rect(cfg, s) for s in src)]
-                _base_hint = self._base_hint
-                if len(src) > 1 and len(set(pos)) < len(pos):
-                    self.hint.setText(
-                        "⚠ 检测到 %d 块屏幕位置完全重叠，Mapping 里会互相遮挡 —— "
-                        "点「自动排列」把它们横向排开（本窗口不会自己改你的布局）。\n"
-                        % (len(pos) - len(set(pos)) + 1) + _base_hint)
-                else:
-                    self.hint.setText(_base_hint)
-        except Exception:                                          # noqa: BLE001
-            pass
         self.board.set_config(cfg)
+        self.controls.reload()
         if cfg:
             cw, ch = OM.combined_size(cfg)
             # ★ BUG-C：回填不抢用户正在敲的字
@@ -3941,7 +4192,7 @@ class OutputCanvasWindow(QDialog):
             pass
 
     def _apply_changes(self):
-        """「应用」：把副本里的三样东西合并回**真配置**，再写盘 + 下发引擎。"""
+        """仅提交 Mapping 属性，不替换真实屏或原图层混合。"""
         try:
             self.studio._flush_geometry_apply()
         except Exception:                                          # noqa: BLE001
@@ -3950,8 +4201,9 @@ class OutputCanvasWindow(QDialog):
             # ⚠ 必须用**当前**的 active_config()：`studio.apply()` 之后配置对象可能被替换，
             #   窗口打开时抓的 `_real_cfg` 会变成孤儿 ⇒ 合并写了等于没写（include 失效的真因）。
             real = self.studio.active_config()
-            if real is None:
-                real = self._real_cfg
+            if real is None or real.get("id") != self.cfg.get("id"):
+                QMessageBox.warning(self, self.windowTitle(), T("输出配置已切换，请重新打开画布。"))
+                return
             if real is not None and isinstance(self.cfg, dict):
                 _cp_by_id = {str(s0.get("id") or ""): s0
                              for s0 in (self.cfg.get("screens") or [])}
@@ -3961,6 +4213,13 @@ class OutputCanvasWindow(QDialog):
                         continue
                     s0["layout"] = list(cp.get("layout") or [0, 0])
                     s0["include"] = bool(cp.get("include", True))
+                    for key in ("mapping", "mapping_locked"):
+                        if key in cp:
+                            s0[key] = copy.deepcopy(cp[key])
+                real["mapping_order"] = [s["id"] for s in OM.mapping_screens(self.cfg)]
+                real["mapping_copies"] = copy.deepcopy(self.cfg.get("mapping_copies", []))
+                real["layout_migrated"] = True
+                OM.prune_mapping(real)
                 real["combined_size"] = list(self.cfg.get("combined_size")
                                              or [1280, 720])
             self.studio.apply()          # 写盘 + 下发引擎
@@ -4046,6 +4305,7 @@ class OutputCanvasWindow(QDialog):
         if not cfg:
             return
         OM.auto_layout(cfg, "h")
+        self.controls.load_item()
         self._stage()
         self.board.set_config(cfg)
         self.board.fit()
@@ -4054,6 +4314,7 @@ class OutputCanvasWindow(QDialog):
     def _on_moved(self):
         """拖动结束：★ 只暂存，不写盘不下发（点「应用」才生效）。"""
         self._stage()
+        self.controls.load_item()
 
     def _export(self):
         # ★ 导出窗口里**当前看到的副本**（没点应用也能导出对的排版）

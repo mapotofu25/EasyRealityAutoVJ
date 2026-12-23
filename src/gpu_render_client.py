@@ -13,6 +13,7 @@ from __future__ import annotations
 from app_paths import data_root
 from app_paths import storage_join
 
+import ctypes
 import hashlib
 import queue
 import multiprocessing as mp
@@ -25,10 +26,83 @@ from multiprocessing import shared_memory
 import numpy as np
 from PySide6.QtGui import QImage
 from gpu_frames import BcFrame
-from gpu_frame_transport import InputBuffers
+from gpu_frame_transport import InputBuffers, gil_memmove
 
 _PREVIEW_W, _PREVIEW_H = 480, 270
 _SINK_HDR = 32
+
+
+def _read_published(sinks, pooled=False):
+    """Copy directly into private Qt storage and publish only a stable slot."""
+    out = {}
+    for sid, st in list(sinks.items()):
+        try:
+            buf = st["shm"].buf
+            for _ in range(2):
+                seq, index = struct.unpack_from("<qq", buf, 0)
+                if seq == st["seq"] or index not in (0, 1):
+                    break
+                w, h = st["w"], st["h"]
+                size = w * h * 4
+                if w <= 0 or h <= 0 or _SINK_HDR + 2 * size > len(buf):
+                    break
+                # The producer may reuse this slot immediately after publication.
+                # Never return a QImage wrapping shared memory or an exported view.
+                if pooled:
+                    pool = st.get("pool")
+                    if (not pool or pool[0].width() != w or pool[0].height() != h):
+                        pool = st["pool"] = [QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+                                             for _ in range(4)]
+                        st["pool_i"] = 0
+                    gi = int(st.get("pool_i", 0)) % len(pool)
+                    img = pool[gi]
+                    st["pool_i"] = (gi + 1) % len(pool)
+                else:
+                    img = QImage(w, h, QImage.Format_ARGB32_Premultiplied)
+                if img.isNull():
+                    break
+                source = np.frombuffer(buf, np.uint8, size, _SINK_HDR + index * size)
+                _dstarr = np.frombuffer(img.bits(), np.uint8, size)
+                gil_memmove(_dstarr.ctypes.data, source.ctypes.data, size)
+                del source, _dstarr
+                if struct.unpack_from("<qq", buf, 0) != (seq, index):
+                    continue
+                st["seq"] = seq
+                out[sid] = img
+                break
+        except (ValueError, TypeError, BufferError, struct.error, OSError):
+            # A resized or closed shared memory block may disappear during shutdown.
+            continue
+    return out
+
+
+def _read_views(sinks):
+    """Zero-copy QImage views over the current double-buffer slot (single output path)."""
+    out, tokens = {}, {}
+    for sid, st in list(sinks.items()):
+        try:
+            buf = st["shm"].buf
+            seq, index = struct.unpack_from("<qq", buf, 0)
+            if index not in (0, 1):
+                continue
+            w, h = int(st["w"]), int(st["h"])
+            size = w * h * 4
+            if w <= 0 or h <= 0 or _SINK_HDR + 2 * size > len(buf):
+                continue
+            views = st.get("views")
+            if views is None or st.get("view_size") != (w, h):
+                bufs = [buf[_SINK_HDR + i * size:_SINK_HDR + (i + 1) * size]
+                        for i in (0, 1)]
+                views = [QImage(mv, w, h, w * 4,
+                                QImage.Format_ARGB32_Premultiplied) for mv in bufs]
+                st["views"] = views
+                st["view_bufs"] = bufs
+                st["view_size"] = (w, h)
+            out[sid] = views[index]
+            tokens[sid] = (st, int(seq), int(index))
+        except (ValueError, TypeError, BufferError, struct.error, OSError):
+            continue
+    return out, tokens
 
 
 def _fmt_of(img):
@@ -59,6 +133,7 @@ class GpuRenderClient:
         self._pending = set()
         self._job_seq = 0
         self._last_ack_at = time.monotonic()
+        self._got_ack = False
         self._sinks = {}
         self._thumbs = {}
         self._gen = 0
@@ -77,7 +152,7 @@ class GpuRenderClient:
                 name="avj_prev_%s" % self._run)
             self._preview_seq = self._ctx.Value("q", 0)
             self._q = self._ctx.Queue(maxsize=2)
-            self._acks = self._ctx.Queue(maxsize=4)
+            self._acks = self._ctx.Value("q", 0)
             from gpu_render_proc import render_main
             self._proc = self._ctx.Process(
                 target=render_main,
@@ -120,10 +195,9 @@ class GpuRenderClient:
             pass
         self._inputs.close()
         self._pending.clear()
-        for channel in (self._q, self._acks):
-            if channel is not None:
-                channel.cancel_join_thread()
-                channel.close()
+        if self._q is not None:
+            self._q.cancel_join_thread()
+            self._q.close()
         self._q = self._acks = None
         for st in list(self._sinks.values()):
             try:
@@ -150,17 +224,21 @@ class GpuRenderClient:
 
     # ------------------------------------------------------------------ 共享内存槽
     def _drain_acks(self):
-        if self._acks is None:
+        # One FIFO producer and one consumer. Completed and superseded jobs
+        # are acknowledged in order. Avoid polling a Win32 pipe per frame.
+        ack = self._acks
+        if not self._pending or ack is None or not ack.get_lock().acquire(False):
             return
-        while True:
-            try:
-                job = self._acks.get_nowait()
-            except queue.Empty:
-                return
-            if job in self._pending:
+        try:
+            completed = ack.get_obj().value
+        finally:
+            ack.get_lock().release()
+        for job in tuple(self._pending):
+            if job <= completed:
                 self._inputs.release(job)
                 self._pending.remove(job)
                 self._last_ack_at = time.monotonic()
+                self._got_ack = True
 
     def _write(self, key, img, job):
         if img is None or img.isNull():
@@ -236,63 +314,26 @@ class GpuRenderClient:
         return st
 
     def poll_thumbs(self):
-        out = {}
-        for sid, st in list(self._thumbs.items()):
-            try:
-                shm = st["shm"]
-                _ok = False
-                for _try in range(2):
-                    seq, idx = struct.unpack_from("<qq", shm.buf, 0)
-                    if seq == st.get("seq"):
-                        _ok = True
-                        break
-                    w, h = int(st["w"]), int(st["h"])
-                    off = _SINK_HDR + (0 if int(idx) == 0 else w * h * 4)
-                    raw = bytes(shm.buf[off:off + w * h * 4])
-                    seq2, idx2 = struct.unpack_from("<qq", shm.buf, 0)
-                    if seq2 != seq or idx2 != idx:
-                        continue
-                    img = QImage(raw, w, h, w * 4,
-                                 QImage.Format_ARGB32_Premultiplied).copy()
-                    st["seq"] = seq
-                    out[sid] = img
-                    _ok = True
-                    break
-                if not _ok:
-                    continue
-            except Exception:                                  # noqa: BLE001
-                continue
-        return out
+        return _read_published(self._thumbs)
 
-    def poll_route_frames(self):
+    def poll_route_frames(self, pooled=False):
         """返回 {sid: QImage}，只给本 tick 有新帧的屏。"""
-        out = {}
-        for sid, st in list(self._sinks.items()):
+        return _read_published(self._sinks, pooled=pooled)
+
+    def poll_route_views(self):
+        """零拷贝：返回当前共享内存槽的 QImage 视图，用完须立即 views_stable()。"""
+        return _read_views(self._sinks)
+
+    def views_stable(self, tokens):
+        """槽位在被消费期间不能被循环写回（最多允许发布下一帧到另一槽）。"""
+        for _sid, (st, seq, index) in (tokens or {}).items():
             try:
-                shm = st["shm"]
-                _ok = False
-                for _try in range(2):
-                    seq, idx = struct.unpack_from("<qq", shm.buf, 0)
-                    if seq == st.get("seq"):
-                        _ok = True
-                        break
-                    w, h = int(st["w"]), int(st["h"])
-                    off = _SINK_HDR + (0 if int(idx) == 0 else w * h * 4)
-                    raw = bytes(shm.buf[off:off + w * h * 4])
-                    seq2, idx2 = struct.unpack_from("<qq", shm.buf, 0)
-                    if seq2 != seq or idx2 != idx:
-                        continue
-                    img = QImage(raw, w, h, w * 4,
-                                 QImage.Format_ARGB32_Premultiplied).copy()
-                    st["seq"] = seq
-                    out[sid] = img
-                    _ok = True
-                    break
-                if not _ok:
-                    continue
-            except Exception:                                  # noqa: BLE001
-                continue
-        return out
+                now_seq, now_index = struct.unpack_from("<qq", st["shm"].buf, 0)
+            except (ValueError, TypeError, BufferError, struct.error, OSError):
+                return False
+            if now_seq != seq and not (now_seq == seq + 1 and now_index != index):
+                return False
+        return True
 
     # ------------------------------------------------------------------ 提交
     def submit(self, screens):
@@ -309,7 +350,8 @@ class GpuRenderClient:
         self._drain_acks()
         if not screens:
             return True
-        if self._pending and time.monotonic() - self._last_ack_at > 4.0:
+        if self._pending and time.monotonic() - self._last_ack_at > (
+                4.0 if self._got_ack else 60.0):
             self._log('GPU input acknowledgement timed out; falling back to CPU')
             return False
         if len(self._pending) >= 3:
@@ -345,7 +387,8 @@ class GpuRenderClient:
                 ow = int(sc.get("out_w") or w)
                 oh = int(sc.get("out_h") or h)
                 sink = None
-                if sc.get("ndi") or sc.get("capture"):
+                direct = sc.get("direct_only") and sc.get("spout") and not sc.get("display")
+                if sc.get("ndi") or (sc.get("capture") and not direct):
                     _s = self._ensure_sink(sid, ow, oh)
                     sink = {"name": _s["name"], "w": ow, "h": oh}
                 thumb = None
@@ -367,6 +410,8 @@ class GpuRenderClient:
                             "preview": bool(sc.get("preview")),
                             "display_monitor": int(sc.get("display_monitor") or 0),
                             "title": str(sc.get("title") or "Easy Reality Output"),
+                            "send_fps": sc.get("send_fps"),
+                            "pipeline": sc.get("pipeline"),
                             "spout": str(sc.get("spout") or ""),
                             "ndi": bool(sc.get("ndi")),
                             "sink": sink,
@@ -374,7 +419,7 @@ class GpuRenderClient:
                             "postfx": sc.get("postfx"),
                             "layers": layers, "lut": lut,
                             "blackout": bool(sc.get("blackout"))})
-            job = {"seq": job_id, "screens": out}
+            job = {"seq": job_id, "screens": out, "submitted": time.monotonic()}
             if not self._pending:
                 self._last_ack_at = time.monotonic()
             try:
@@ -400,9 +445,8 @@ class GpuRenderClient:
             if seq == self._preview_last:
                 return None
             self._preview_last = seq
-            raw = bytes(self._preview.buf[:_PREVIEW_W * _PREVIEW_H * 4])
-            img = QImage(raw, _PREVIEW_W, _PREVIEW_H, _PREVIEW_W * 4,
-                         QImage.Format_ARGB32_Premultiplied).copy()
-            return img
+            # Copy once into Qt-owned storage. Never export the shared view.
+            return QImage(self._preview.buf, _PREVIEW_W, _PREVIEW_H, _PREVIEW_W * 4,
+                          QImage.Format_ARGB32_Premultiplied).copy()
         except Exception:                                      # noqa: BLE001
             return None

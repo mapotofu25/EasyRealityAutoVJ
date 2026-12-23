@@ -10,7 +10,7 @@ class FrameSampler:
         self._phase = 0.0
 
     def present(self, fps, cap, speed=1.0):
-        mode = (fps, cap, speed)
+        mode = (fps, cap)  # Speed adjusts the step without restarting the sampling cycle.
         step = min(1.0, cap / (fps * speed)) if cap > 0 else 1.0
         if mode != self._mode:
             self._mode = mode

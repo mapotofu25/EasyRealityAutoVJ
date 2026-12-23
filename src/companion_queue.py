@@ -16,9 +16,15 @@ class CompanionQueue:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
                 raise ValueError(f"Unsupported companion queue version: {version}")
-            db.execute("CREATE TABLE IF NOT EXISTS pending(kind TEXT,path TEXT,payload TEXT,token TEXT,"
-                       "PRIMARY KEY(kind,path))")
-            db.execute("PRAGMA user_version=1")
+            # Normal reads must not rewrite the schema header or contend with a writer.
+            if version == 0:
+                db.execute("BEGIN IMMEDIATE")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise ValueError(f"Unsupported companion queue version: {version}")
+                db.execute("CREATE TABLE IF NOT EXISTS pending(kind TEXT,path TEXT,payload TEXT,token TEXT,"
+                           "PRIMARY KEY(kind,path))")
+                db.execute("PRAGMA user_version=1")
             db.commit()
             return db
         except BaseException:

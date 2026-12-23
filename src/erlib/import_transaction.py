@@ -28,7 +28,8 @@ def import_staged(package, base_dir, import_fn, *, on_progress=None, clear_first
         preserve = False
         try:
             stats = import_fn(package, str(stage), on_progress=on_progress, skip_sids=skip_sids)
-            commit_stage(stage, base_dir, clear_first=clear_first)
+            commit_stage(stage, base_dir, clear_first=clear_first,
+                         preserve_build_up=stats.pop("_legacy_no_build_up", False))
             return stats
         except ImportRecoveryError:
             preserve = True
@@ -39,7 +40,7 @@ def import_staged(package, base_dir, import_fn, *, on_progress=None, clear_first
                 shutil.rmtree(stage)
 
 
-def commit_stage(stage, base_dir, *, clear_first=False):
+def commit_stage(stage, base_dir, *, clear_first=False, preserve_build_up=False):
     fingerprints = Path(storage_join(base_dir, "fingerprints.db"))
     covers = Path(IL.cover_dir(base_dir))
     covers.mkdir(parents=True, exist_ok=True)
@@ -74,6 +75,15 @@ def commit_stage(stage, base_dir, *, clear_first=False):
                 backups[target] = backup
         try:
             db.execute("BEGIN IMMEDIATE")
+            if preserve_build_up:
+                # Copy only manual markers for the same song ID, before any
+                # clear/replace. Never carry over the previous scan version.
+                db.execute("""
+                    UPDATE incoming.songs AS staged
+                    SET build_up = (SELECT old.build_up FROM main.songs AS old
+                                    WHERE old.song_id = staged.song_id)
+                    WHERE staged.song_id IN (SELECT song_id FROM main.songs)
+                """)
             if clear_first:
                 for table in ("songs", "waveforms", "skipped_build_ups"):
                     db.execute(f"DELETE FROM main.{table}")

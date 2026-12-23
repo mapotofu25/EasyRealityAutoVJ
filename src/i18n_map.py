@@ -18,6 +18,15 @@
 
 # 长文案统一用 Q 前缀（引用时清晰），短词直接用
 ZH2EN = {
+    '未锁定歌曲位置，未修改演出标记': 'No song position lock. Performance markers unchanged.',
+    '本曲没有待取消的演出标记': 'No active or upcoming performance marker.',
+    '本曲没有后续的 Build Up → Drop': 'No current or upcoming Build Up → Drop.',
+    '这一段已有演出标记': 'This section is already marked.',
+    '曲库已变更，请稍后重试': 'The music library changed. Try again.',
+    '已取消演出标记': 'Performance marker removed',
+    '已标记 Build Up 演出': 'Build Up performance marked',
+    '{} · {:.2f} 秒 · {} 拍': '{} · {:.2f} s · {} beats',
+    '演出标记修改失败，请检查曲库': 'Could not update performance markers. Check the music library.',
     '倍频修正': 'BPM ×½ / ×2',
     '只对自动识别的 BPM 尝试 ÷2 或 ×2；箭头可设置常用范围。': 'Try half or double of the detected BPM only. Use the arrow to set the preferred range.',
     '设置 BPM 范围…': 'Set BPM range…',
@@ -37,7 +46,7 @@ ZH2EN = {
     '曲库：{} 首 · 已有节拍网格 {} 首': 'Library: {} tracks · {} with beat grids',
 
     "尚无码表。请在「码表」页导入 .ercue 包。": "No Cue packages. Import an .ercue package on the Cue page.",
-    '接收局域网音频；发送机需运行 EasyReality 音频发送端，防火墙需放行 UDP。设备栏填写端口（默认 47811）或发送机 IP。': 'Receive LAN audio. Run EasyReality Audio Sender on the source computer and allow UDP through the firewall. Enter a port (default 47811) or the sender IP in Device.',
+    '接收局域网音频；发送机需运行 Easy Reality Send，防火墙需放行 UDP。设备栏填写端口（默认 47811）或发送机 IP。': 'Receive LAN audio. Run Easy Reality Send on the source computer and allow UDP through the firewall. Enter a port (default 47811) or the sender IP in Device.',
     '已清理 {} 首导入副本：指纹 {} 条，封面 {} 张。\n元数据备份：{}\n音乐文件已保留；重新导入时可选择「跳过这些」。': 'Removed {} imported copies: {} fingerprints and {} covers.\nMetadata backup: {}\nMusic files were kept. Choose Skip These when importing again.',
     '后处理：无生效效果': 'Post FX: inactive',
     '自动效果强度 = 全局强度（上限 60%）× 能量；能量低于 0.15 时休眠，达到 0.70 时满额。': 'Automatic intensity = global intensity (capped at 60%) × energy. Inactive below 0.15 energy; full scale at 0.70.',
@@ -50,10 +59,11 @@ ZH2EN = {
     '手动效果使用各自强度，不受全局强度影响。': 'Manual effects use their own intensity, independent of global intensity.',
     '上层覆盖下层。': 'Upper layers cover lower layers.',
     '自动轮换颜色；点击色卡可临时锁色。': 'Rotate colors automatically; click a swatch to lock its color temporarily.',
-    "尚无码表。导入 .ercue 包，或使用 <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>EasyRealityCue</a> 制作。": "No Cue packages. Import an .ercue package or create one with <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>EasyRealityCue</a>.",
+    "尚无码表。导入 .ercue 包，或使用 <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>Easy Reality Cue</a> 制作。": "No Cue packages. Import an .ercue package or create one with <a href='https://github.com/mapotofu25/EasyRealityAutoVJ/releases'>Easy Reality Cue</a>.",
 
     # 简洁操作文案
-    'GPU 解码 DXV，不支持时自动回退 CPU。仅作用于普通图层，下次切换素材时生效。': 'Decode DXV on the GPU with CPU fallback. Applies to regular layers from the next clip change.',
+    '用显卡解码 DXV 并加速部分后期效果。不支持时自动使用 CPU。DXV 解码在下次切换素材时生效。': 'Accelerate DXV decoding and selected effects on the GPU with CPU fallback. DXV changes apply on the next clip.',
+    'GPU 加速（DXV 解码和部分后期效果）': 'GPU acceleration (DXV decoding and selected effects)',
     '主题、语言、快捷键、日志与关于': 'Theme, language, shortcuts, logs and About',
     '后台扫描素材标签，支持继续扫描。': 'Scan clip tags in the background; scanning can be resumed.',
     '仅显示当前收藏夹的素材': 'Show clips in the current collection only',
@@ -73,13 +83,12 @@ ZH2EN = {
     '在资源管理器中定位 .ercue 文件': 'Locate the .ercue file in Explorer',
     '刷新码表包信息': 'Refresh Cue package information',
     '最近文件、绑定曲目、手动起拍与定位设置': 'Recent files, track binding, manual start and seek settings',
-    '管理已导入的 Cue 包。编辑请使用 EasyRealityCue。': 'Manage imported Cue packages. Edit them in EasyRealityCue.',
+    '管理已导入的 Cue 包。编辑请使用 Easy Reality Cue。': 'Manage imported Cue packages. Edit them in Easy Reality Cue.',
     '将清理已解压的临时文件，不会删除原始 .ercue 文件。': 'Extracted temporary files will be cleared. Original .ercue files will be kept.',
     '监听 3 秒，将静音阈值设为底噪以上 3 dB。': 'Listen for 3 seconds and set the silence threshold 3 dB above the noise floor.',
     '静音切入': 'Fade in on silence',
     '有声切出': 'Fade out on audio',
     '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择 16 拍或 8 拍。\n16 拍 / 8 拍：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。': 'Auto: switch pools at energy sections, with up to 64 beats between switches within a section. Without sections, energy picks 16 beats or 8 beats.\n16 beats / 8 beats: fixed intervals; section boundaries still trigger a switch.\nManual: use Next Clip or Play Clip; KV and Cue playback are unaffected.',
-    '渲染帧率不超过素材帧率；开启时也会限制手动选择的 60 FPS。': 'Cap rendering at the clip frame rate, including when 60 FPS is selected manually.',
     '对输出画面整体调色': 'Apply color grading to the output',
     'LUT：整体调色，保留素材细节。\n双色调：将明暗映射为双色渐变。': 'LUT: grade colors while preserving detail.\nDuotone: map luminance to a two-color gradient.',
     '频闪素材可暂停染色，避免闪烁与变色叠加。随机模式在每次换素材时决定，片段内保持不变。手动锁色优先。': 'Pause coloring on strobe clips to avoid combined flashing and color changes. Random decides per clip and stays fixed during playback. Manual color lock takes priority.',
@@ -226,7 +235,7 @@ ZH2EN = {
     "还有 {} 拍": "{} beats to go",
     "未开始": "not started",
     "自动（推荐）——让软件自己决定什么时候换素材：\n"
-    "· 这首歌在曲库里标过「能量段落」⇒ 跟着段落边界切：进 drop 那一拍就换，\n"
+    "· 这首歌在曲库里标过「能量段落」⇒ 跟着段落边界切：进 Drop 那一拍就换，\n"
     "  并提前换好符合该段动态（低/中/高）的素材池，不再等 8/16 拍排期；\n"
     "· 没有段落表 ⇒ 按能量在「16 拍 / 8 拍」之间自动选；\n"
     "· 一个段落再长，最多 64 拍也会换一次，不会长时间不动；\n"
@@ -258,17 +267,22 @@ ZH2EN = {
     "移到其他图层": "Move to another layer",
 
     # ==================== 两界面（页签条）====================
-    "🎬 演出台": "🎬 Live",
-    "🎵 曲库 · 曲风": "🎵 Music · Genres",
+    "新建屏幕": "New screen",
+    "新建屏幕…": "New screen…",
+    "新建屏幕（独立 / 复制）": "New screen (independent or copy)",
+    "＋\n新建屏幕": "+\nNew screen",
+    "屏幕设置": "Screen settings",
+    "演出台": "Live",
+    "曲库 · 曲风": "Music · Genres",
     "现场：预览 / 图层 / 效果 / 输出": "Live: preview / layers / effects / output",
     "演出前准备：音乐曲库（导入音乐 + 扫描分析曲风）/ 曲风映射":
         "Pre-show prep: music library (import + genre scan) / genre mapping",
     "双击缩略图 = 立即播放到当前图层；右键可「添加到图层」": "Double-click a thumbnail = play it on the current layer; right-click for \"Add to layer\"",
-    "演出前的准备工作都在这里：导入音乐、扫描分析曲风（每首歌的曲风 + 节拍网格），以及编辑「曲风 → 画面标签」的绑定关系。\n素材库在「🎬 演出台」上，演出中随时能取素材、直接拖进图层。":
+    "演出前的准备工作都在这里：导入音乐、扫描分析曲风（每首歌的曲风 + 节拍网格），以及编辑「曲风 → 画面标签」的绑定关系。\n素材库在「演出台」上，演出中随时能取素材、直接拖进图层。":
         "All the pre-show prep lives here: import music, scan & analyze genres (per-track genre + beat "
-        "grid), and edit the \"genre → visual tag\" bindings.\nThe media library is on the \"🎬 Live\" "
+        "grid), and edit the \"genre → visual tag\" bindings.\nThe media library is on the \"Live\" "
         "page, so you can grab clips and drag them into layers during the show.",
-    "🎵 音乐曲库…": "🎵 Music Library…",
+    "音乐曲库…": "Music Library…",
     "曲风映射…": "Genre Mapping…",
     "曲库：已导入 {} 首；其中 {} 首已有节拍网格（八拍乐句对齐要用它）":
         "Library: {} track(s) imported; {} of them have a beat grid (used for 8-beat phrase alignment)",
@@ -277,8 +291,35 @@ ZH2EN = {
     "素材库": "Media Library",
     "标签: 全部": "Tag: All",
     "按标签筛选素材（可多选）": "Filter clips by tag (multi-select)",
+    "分类": "Category",
+    "已扫描": "Scanned",
+    "排除扫描": "Excluded from Scan",
+    "常用": "Favorites",
+    "已排除": "Excluded",
+    "未扫描": "Unscanned",
+    "文件丢失": "Missing File",
+    "动态": "Motion",
     "角色": "Role",
     "全部": "All",
+    "按动态档位筛选：低动态 / 中动态 / 高动态 / 频闪。\n"
+    "「全部」= 不限动态档位；未扫描的素材没有动态标签，不会出现在 1~4 档里。":
+        "Filter by motion tier: Low / Mid / High / Flicker.\n"
+        "\"All\" = any motion tier; unscanned clips have no motion tags and won't appear "
+        "in tiers 1-4.",
+    "按素材分类筛选：\n"
+    "「全部」= 库里所有素材；\n"
+    "「已扫描」= 已完成扫描分析的素材（不含排除扫描、未扫描、文件丢失）；\n"
+    "「排除扫描」= 右键设过「排除自动匹配」的素材；\n"
+    "「未扫描」= 还没有任何标签（没跑过「扫描素材」）的视频素材（图片/GIF 不扫描）；\n"
+    "「文件丢失」= 磁盘上找不到文件的素材。\n"
+    "分类按「文件丢失 → 排除扫描 → 已扫描 → 未扫描」互斥归类。":
+        "Filter by clip category:\n"
+        "\"All\" = every clip in the library;\n"
+        "\"Scanned\" = clips that have completed scan analysis (not excluded, unscanned, or missing);\n"
+        "\"Excluded from Scan\" = clips marked \"Exclude from auto-match\" in the context menu;\n"
+        "\"Unscanned\" = videos without any tags yet (images/GIFs are never scanned);\n"
+        "\"Missing File\" = clips whose file cannot be found on disk.\n"
+        "Categories are mutually exclusive in the order Missing > Excluded from Scan > Scanned > Unscanned.",
     "数量:": "Count:",
     "搜索文件名 / 标签": "Search filename / tag",
     "扫描打标": "Scan & Tag",
@@ -341,7 +382,7 @@ ZH2EN = {
         "Check the tags to show (a clip appears if it has ANY checked tag; none checked = all):",
 
     # ==================== 音频 / 音源 ====================
-    "🎛 音源": "🎛 Audio",
+    "音源": "Audio",
     "音源设置": "Audio Source Settings",
     "音源类型": "Source Type",
     "系统声音（WASAPI Loopback）": "System Sound (WASAPI Loopback)",
@@ -367,15 +408,15 @@ ZH2EN = {
         "· /live.wav is appended when only the host is given (EngineX default path)\n"
         "· You may also use http://…/live.wav?buffer=120 to adjust the buffer (default 120ms)",
     "接收另一台电脑通过局域网发来的音频（需在 A 机运行"
-    "「EasyReality 音频发送端」）。零第三方依赖，两机需在同一局域网，"
+    "「Easy Reality Send」）。零第三方依赖，两机需在同一局域网，"
     "防火墙放行 UDP。下方「设备」填端口，默认 47811。":
-        "Receive audio from another PC over the LAN (run \"EasyReality Audio Sender\" "
+        "Receive audio from another PC over the LAN (run \"Easy Reality Send\" "
         "on PC A). No third-party dependencies. Both PCs must be on the same LAN and "
         "the firewall must allow UDP. The \"Device\" field below is the port (default 47811).",
-    "在 A 机运行「EasyReality 音频发送端」，"
+    "在 A 机运行「Easy Reality Send」，"
     "两台电脑需在同一局域网。端口保持默认即可，"
     "改过 A 机端口这里要跟着改。":
-        "Run \"EasyReality Audio Sender\" on PC A. Both PCs must be on the same LAN. "
+        "Run \"Easy Reality Send\" on PC A. Both PCs must be on the same LAN. "
         "Keep the default port unless you changed it on PC A.",
     "设备": "Device",
     "重新扫描": "Rescan",
@@ -502,7 +543,14 @@ ZH2EN = {
     "16 拍": "16 Beats",
     "8 拍": "8 Beats",
     "逐拍交替": "Beat Alternation",
-    "灵敏度": "Sensitivity",
+    "自动按音乐变化选择 16 拍或 32 拍。也可以指定拍数，或选手动自行切换。": "Auto chooses 16 or 32 beats based on the music. You can also set a fixed interval or switch manually.",
+    "画面跟拍缩放": "Pulse zoom",
+    "按音乐强弱选素材": "Match clips to music energy",
+    "自动选素材时，高潮优先选动感画面，舒缓时优先选平缓画面。": "Prefer energetic clips during peaks and calmer visuals in quiet passages.",
+    "视频速度跟随音乐": "Match video speed to tempo",
+    "音乐节奏越快，视频播放越快。不会改变音乐速度。": "Faster music speeds up the video. Audio playback is unaffected.",
+    "切换画面对齐八拍": "Align switches to 8 beats",
+    "曲库有这首歌的节拍数据时，尽量在每组八拍的开头切换。没有数据时自动跟随实时节拍。": "Use the library beat grid to switch at the start of an 8-beat phrase. Otherwise follow live beats.",
     "低": "Low",
     "中": "Medium",
     "高": "High",
@@ -613,7 +661,6 @@ ZH2EN = {
     "强度：0 无效果，100 最强": "Strength: 0 = no effect, 100 = strongest",
 
     # ==================== 音乐曲库 ====================
-    "🎵 音乐曲库": "🎵 Music Library",
     "音乐曲库": "Music Library",
     "导入音乐、扫描分析曲风（演出前准备）":
         "Import music and analyze genres (pre-show prep)",
@@ -679,6 +726,65 @@ ZH2EN = {
 
     # ==================== 输出预览 / 画面设置 ====================
     "输出预览": "Output Preview",
+    "静音多久显示 KV": "Show KV after",
+    "有声多久隐藏 KV": "Hide KV after",
+    "素材轮换间隔": "Clip interval",
+    "低于这个音量时，开始计算静音时间。": "Start counting silence below this level.",
+    "静音检测与过渡": "Silence and transitions",
+    "恢复跟随全局": "Use global settings",
+    "清除此屏的独立演出设置并跟随全局？素材和输出位置不会改变。": "Use global settings for this screen? Clips and output positions will stay unchanged.",
+    "音频可视化 · 跟随源屏": "Audio visualization \u00b7 Source screen",
+    "请在源屏调整音频可视化。": "Edit audio visualization on the source screen.",
+    "单屏输出": "Single screen",
+    "视图": "View",
+    "设置": "Settings",
+    "显示画面预览": "Show preview",
+    "显示演出信息 HUD": "Show performance HUD",
+    "屏幕自动吸附": "Snap screens",
+    "切换或管理配置": "Switch or manage profiles",
+    "倍频修正立即生效": "BPM correction takes effect immediately",
+    "日志、数据管理与关于": "Logs, data and About",
+    "切分屏幕": "Screen slice",
+    "独立屏幕": "Independent screen",
+    "复制屏幕": "Mirrored screen",
+    "开始或停止 VJ": "Start or stop VJ",
+    "开始演出。停止前会再次确认。": "Start the show. Stopping requires confirmation.",
+    "将输出切为黑色，再按一次恢复。": "Black out the output. Press again to restore it.",
+    "停在当前画面，再按一次恢复播放。": "Hold the current frame. Press again to resume.",
+    "暂停自动切换": "Pause auto switching",
+    "暂停自动换素材，当前视频继续播放。": "Stop automatic clip changes while video keeps playing.",
+    "切换到下一组素材，从当前拍重新计时。": "Switch clips and restart the countdown from this beat.",
+    "下一素材（备用键）": "Next clip (alternate)",
+    "和下一素材相同，可额外设置一组按键。": "A second shortcut for Next clip.",
+    "锁定或解锁素材": "Lock or unlock clips",
+    "锁定时阻止素材切换，视频继续播放。": "Prevent clip changes while playback continues.",
+    "听到第一拍时按下，校准实时节拍。": "Press on the first beat to align the live beat clock.",
+    "开关 Drop 段交替": "Toggle Drop alternation",
+    "让前景素材在 Drop 段按节拍交替。": "Alternate foreground clips on the beat during a Drop.",
+    "交替顺序或随机": "Sequential or random",
+    "只改变 Drop 段交替的选材顺序。": "Only affects clip order during Drop alternation.",
+    "增大跟拍缩放": "Increase pulse zoom",
+    "画面随低频节拍放大的幅度增加一档，后期效果强度不变。": "Increase zoom on bass beats by one step. Post effects stay unchanged.",
+    "减小跟拍缩放": "Decrease pulse zoom",
+    "画面随低频节拍放大的幅度减少一档，最低可关闭。": "Reduce zoom on bass beats by one step, down to off.",
+    "切换原色和调色": "Original or graded colors",
+    "在素材原色和调色后的画面之间切换。": "Switch between original and graded colors.",
+    "输出窗口全屏": "Full-screen output",
+    "切换输出窗口的全屏和窗口显示。": "Switch the output between full screen and windowed mode.",
+    "最小化或恢复主窗口": "Minimize or restore",
+    "仅窗口快捷键在最小化后不可用，可从任务栏恢复。": "Window-only shortcuts cannot restore a minimized window. Use the taskbar.",
+    "重置软件设置和图层": "Reset settings and layers",
+    "确认后恢复默认设置，清空图层和素材库列表，保留磁盘文件。": "Resets settings, layers and the media list after confirmation. Files on disk are kept.",
+    "请按键…  Esc 取消": "Press keys\u2026 Esc to cancel",
+    "点击快捷键一栏，再按单键或组合键。Esc 取消本次录入，点击应用后生效。": "Click a shortcut and press a key or combination. Esc cancels capture. Click Apply to save.",
+    "将鼠标移到操作名称上，可查看功能说明。": "Hover over an action to see what it does.",
+    "清除选中快捷键": "Clear selected shortcut",
+    "点击后按下快捷键，按 Esc 取消。": "Click and press a shortcut. Esc cancels capture.",
+    "全局在其他软件中也生效，可能占用 DJ 软件的按键。仅窗口只在本软件前台生效。": "Global shortcuts can take keys from DJ software. Window shortcuts work only in Easy Reality AutoVJ.",
+    "以下快捷键重复，只有一个操作会生效。仍然保存吗？": "Only one action per shortcut will work. Save these duplicates anyway?",
+    "将恢复默认设置并清空图层和素材库列表。磁盘文件会保留。确定重置吗？": "Reset settings and clear layers and the media list? Files on disk will be kept.",
+    "操作": "Action",
+    "恢复默认快捷键": "Reset shortcuts",
     "画面设置": "Display Settings",
     "预览显示设置：缩放模式 / 刷新率":
         "Preview display settings: scale mode / refresh rate",
@@ -714,8 +820,8 @@ ZH2EN = {
 
     # ==================== 顶部工具条 / 其它 ====================
     "切换亮色/暗色主题": "Toggle light / dark theme",
-    "☀ 亮色": "☀ Light",
-    "🌙 暗色": "🌙 Dark",
+    "亮色": "Light",
+    "暗色": "Dark",
     "高级设置 ▸": "Advanced ▸",
     "高级设置 ▾": "Advanced ▾",
     "配置 ▾": "Config ▾",
@@ -807,14 +913,14 @@ ZH2EN = {
     "⋯ 更多": "⋯ More",
     "更多：主题 / 语言 / 快捷键 / 导出日志 / 关于":
         "More: theme / language / hotkeys / export logs / about",
-    # 「导出全部日志…」（把日志 + config 打成 zip，方便用户回传排查）
+    # 「导出全部日志…」（只导出脱敏日志摘要）
     "导出全部日志…": "Export all logs…",
     "导出全部日志": "Export all logs",
-    "把日志与配置文件打包成 zip，方便反馈问题":
-        "Pack logs and the config file into a zip for bug reports",
+    "打包脱敏日志摘要，不含配置文件":
+        "Export redacted log summaries without configuration files",
     "Zip 压缩包 (*.zip)": "Zip archive (*.zip)",
     "导出失败：": "Export failed: ",
-    "已导出 %d 个日志/配置文件到：": "Exported %d log/config file(s) to:",
+    "已导出 %d 个脱敏日志文件到：": "Exported %d redacted log file(s) to:",
     # ==================== 右键菜单（2026-09-27 P4：长条目拆短，说明挪进悬停提示）====================
     # ⚠ 短标题也必须进词表：菜单是用 i18n.retranslate(menu) 遍历替换的，缺了就露中文。
     "Solo": "Solo",
@@ -1141,11 +1247,11 @@ ZH2EN = {
     "在「{}」里新建一个曲风（会出现在纠正曲风里）":
         "Add a genre to “{}” (it will also show up in Fix Genre)",
     "退出全屏并按输出分辨率重置窗口大小": "Leave fullscreen and reset the window to the output resolution",
-    "🗂 素材库": "🗂 Library",
+    "素材库": "Library",
     "全屏管理素材：搜索 / 筛选 / 导入 / 打标签（演出台那份原样不动）":
         "Manage clips full-screen: search / filter / import / tag (the Live-page copy stays untouched)",
-    "这里是全屏版素材库，和「🎬 演出台」上那份是同一批素材（那份保持原样）。\n搜索 / 筛选 / 导入 / 右键扫描素材都在这里做；双击缩略图 = 播放到当前图层。\n如需将素材拖入指定图层，请切回「🎬 演出台」操作。":
-        "This is the full-screen copy of the media library (same clips as the 🎬 Live page, which stays untouched).\nSearch / filter / import / right-click to scan here; double-click a thumbnail to play it on the current layer.\nTo drag clips directly onto a layer, switch back to the 🎬 Live page.",
+    "这里是全屏版素材库，和「演出台」上那份是同一批素材（那份保持原样）。\n搜索 / 筛选 / 导入 / 右键扫描素材都在这里做；双击缩略图 = 播放到当前图层。\n如需将素材拖入指定图层，请切回「演出台」操作。":
+        "This is the full-screen copy of the media library (same clips as the Live page, which stays untouched).\nSearch / filter / import / right-click to scan here; double-click a thumbnail to play it on the current layer.\nTo drag clips directly onto a layer, switch back to the Live page.",
     "排序 / 筛选": "Sort / Filter",
     "排序": "Sort",
     "BPM（按节拍网格）": "BPM (from beat grid)",
@@ -1203,13 +1309,13 @@ ZH2EN = {
         "LAN peer not found — check that the other PC selected LAN Audio, ports match, and the firewall allows UDP",
     "端口 / 对端IP":
         "Port / Remote IP",
-    "接收另一台电脑通过局域网发来的音频（需在 A 机运行「EasyReality 音频发送端」）。零第三方依赖，两机需在同一局域网，防火墙放行 UDP。下方「设备」填端口（默认 47811），或直接填 A 机的 IP（如 192.168.1.100）以跳过自动发现。":
-        "Receive audio sent over LAN from another PC (run the EasyReality audio sender on PC A). "
+    "接收另一台电脑通过局域网发来的音频（需在 A 机运行「Easy Reality Send」）。零第三方依赖，两机需在同一局域网，防火墙放行 UDP。下方「设备」填端口（默认 47811），或直接填 A 机的 IP（如 192.168.1.100）以跳过自动发现。":
+        "Receive audio sent over LAN from another PC (run Easy Reality Send on PC A). "
         "No third-party dependencies; both PCs must be on the same LAN with UDP allowed. "
         "In the field below enter the port (default 47811) or the IP of PC A "
         "(e.g. 192.168.1.100) to skip auto-discovery.",
-    "在 A 机运行「EasyReality 音频发送端」，两台电脑需在同一局域网。\n• 默认自动发现（填端口 47811 即可）\n• 自动发现连不上时，在这里直接填 A 机的 IP，如 192.168.1.100（也可写 192.168.1.100:47811）":
-        "Run the EasyReality audio sender on PC A; both PCs must be on the same LAN.\n"
+    "在 A 机运行「Easy Reality Send」，两台电脑需在同一局域网。\n• 默认自动发现（填端口 47811 即可）\n• 自动发现连不上时，在这里直接填 A 机的 IP，如 192.168.1.100（也可写 192.168.1.100:47811）":
+        "Run Easy Reality Send on PC A; both PCs must be on the same LAN.\n"
         "• Auto-discovery by default (just enter port 47811)\n"
         "• If auto-discovery fails, enter PC A's IP here, e.g. 192.168.1.100 "
         "(or 192.168.1.100:47811)",
@@ -1217,8 +1323,8 @@ ZH2EN = {
     "导入曲库分析包": "Import analysis package",
     "导入 %v/%m": "Import %v/%m",
     "导入中…": "Importing…",
-    "导入 erlib 导出的 .eravjlib（DJ 机扫好的曲风/封面/指纹/节拍网格）":
-        "Import .eravjlib exported by erlib "
+    "导入 Easy Reality Library 导出的 .eravjlib（DJ 机扫好的曲风/封面/指纹/节拍网格）":
+        "Import .eravjlib exported by Easy Reality Library "
         "(genre / cover / fingerprint / grid scanned on the DJ machine)",
     # ---- 曲库列表里的「导入包」展示（2026-10-08）----
     "导入包": "Import",
@@ -1512,16 +1618,16 @@ ZH2EN.update({
     "码表：这个图层由码表接管（点开可换表 / 卸下）": "Cue sheet: this layer is driven by a cue sheet (click to change/unload)",
 
     # ==================== 码表管理页（第 4 个页签）+ 码表图层 ====================
-    "🎞 码表": "🎞 Cue Sheets",
+    "码表": "Cue Sheets",
     "演出前准备：管理 .ercue 码表（查看 / 添加 / 删除 / 定位）":
         "Pre-show: manage .ercue cue sheets (view / add / remove / locate)",
     "这里管理演出端可用的码表文件：查看 / 添加 / 移除 / 定位。双击一行查看详情（只读）。\n"
     "「删除」只把码表从列表里移除，不会删除磁盘上的 .ercue 文件。"
-    "编排请在 EasyRealityCue 里做，演出端只负责执行。":
+    "编排请在 Easy Reality Cue 里做，演出端只负责执行。":
         "Manage the cue-sheet files available to the show: view / add / remove / locate. "
         "Double-click a row for read-only details.\n"
         "“Delete” only removes the cue sheet from this list — it does NOT delete the "
-        ".ercue file on disk. Authoring is done in EasyRealityCue; the show only plays it.",
+        ".ercue file on disk. Authoring is done in Easy Reality Cue; the show only plays it.",
     "添加…": "Add…",
     "定位文件": "Show in folder",
     "更多操作…": "More actions…",
@@ -1568,6 +1674,10 @@ ZH2EN.update({
     "正在移除码表指纹…": "Removing the cue-sheet fingerprints…",
     "码表指纹已入库：{}（{} 首 / {} 条，{} ms）":
         "Cue-sheet fingerprints imported: {} ({} track(s) / {} hash(es), {} ms)",
+    "码表指纹：{}（复用本机 {} 首，无需重复导入）":
+        "Cue-sheet fingerprints: {} (reused {} local track(s), no duplicates imported)",
+    "码表指纹：{}（复用本机 {} 首，新增 {} 首 / {} 条，{} ms）":
+        "Cue-sheet fingerprints: {} (reused {} local track(s), added {} track(s) / {} hash(es), {} ms)",
     "码表指纹：{} 包里没有指纹（老包，跳过）":
         "Cue-sheet fingerprints: {} has none in the package (old package, skipped)",
     "码表指纹：{} 读不出曲目": "Cue-sheet fingerprints: cannot read tracks from {}",
@@ -1769,7 +1879,7 @@ ZH2EN.update({
     "正在提交工程…": "Committing project…",
     "请先停止演出，再管理工程和分析数据。": "Stop the show before managing projects or analyses.",
     "后台任务尚未结束，请等待导入和扫描完成。": "Wait for background imports and scans to finish.",
-    "请先关闭 ERLIB 曲库工具，再管理数据。": "Close the ERLIB tool before managing data.",
+    "请先关闭 Easy Reality Library，再管理数据。": "Close Easy Reality Library before managing data.",
     "解决所选修订冲突…": "Resolve selected revision conflict…",
     "请选择要采用的修订，原修订保留在本机历史中：\n{}": "Choose a revision. Previous revisions remain in local history:\n{}",
     "采用本机修订": "Use local revision",
@@ -1795,6 +1905,13 @@ ZH2EN["；{} 个素材未校验，可在数据管理中重新校验"] = "; {} me
 ZH2EN["未校验（应急导入）"] = "Unverified (emergency import)"
 ZH2EN["缩略图 {}/{}（%p%）"] = "Thumbnails {}/{} (%p%)"
 ZH2EN["缩略图 %p%"] = "Thumbnails %p%"
+ZH2EN["编码扫描 %v/%m"] = "Codec scan %v/%m"
+ZH2EN["标记演出段落"] = "Mark show section"
+ZH2EN["取消演出标记"] = "Remove show mark"
+ZH2EN["标记当前或下一个 Build Up 演出段落并保存到曲库。"] = "Mark the current or next Build Up and save it to the library."
+ZH2EN["取消当前或下一个演出标记并保存到曲库。"] = "Remove the current or next show mark and save the change to the library."
+ZH2EN["编码扫描 %v/%m（演出中，扫描暂停）"] = "Codec scan %v/%m (paused for show)"
+ZH2EN["缩略图 {}/{}（演出中，扫描暂停）"] = "Thumbnails {}/{} (paused for show)"
 ZH2EN["静音播放所选素材，移开鼠标后停止"] = "Play the selected clip silently; move the pointer away to stop"
 ZH2EN["预览缓存已清理"] = "Preview cache cleared"
 
@@ -1823,9 +1940,369 @@ ZH2EN["　·　当前 {} 块屏使用独立画面参数"] = "  ·  {} screen(s) 
 ZH2EN["继续导入将跳过重复检测，本机已有的同名或相同曲目不会被自动过滤。\n若需要排查重复检测异常，可在「⋯ 更多 → 导出全部日志…」中查看详细错误。"] = (
     "Continuing will import without deduplication; existing tracks with the same name or content will not be skipped.\n"
     "For troubleshooting details, use \"⋯ More → Export All Logs…\".")
-ZH2EN["只作用于前景层（背景层不参与）。只在 drop 段触发；曲目没有能量段落表时不会触发。一对素材跟着段落换：进入新的 drop 段才换下一对，段内一直 A↔B 交替。"] = (
+ZH2EN["只作用于前景层（背景层不参与）。只在 Drop 段触发；曲目没有能量段落表时不会触发。一对素材跟着段落换：进入新的 Drop 段才换下一对，段内一直 A↔B 交替。"] = (
     "Applies to foreground layers only during drop sections (requires an energy section map). "
     "Alternates A↔B within each drop and picks a new pair on the next drop.")
 ZH2EN["拖动调整各屏幕的输出位置，点击「应用」生效；取消则放弃本次修改。\n右键点击屏幕可开关「参与输出」；画布尺寸小于布局时会给出提示。"] = (
     "Drag screens to arrange their output layout and click Apply to commit, or Cancel to discard.\n"
     "Right-click a screen to toggle Output; a warning appears if the canvas is smaller than the layout.")
+
+from dj_i18n import TRANSLATIONS as _DJ
+from mapping_i18n import TRANSLATIONS as _MAPPING
+from filter_i18n import TRANSLATIONS as _FILTER
+ZH2EN.update(_DJ)
+ZH2EN.update(_MAPPING)
+ZH2EN.update(_FILTER)
+from release_i18n import TRANSLATIONS as _RELEASE
+ZH2EN.update(_RELEASE)
+
+ZH2EN.update({
+    "连接教程": "Connection Guide",
+    "查看当前 DJ 软件的连接步骤": "View connection steps for the current DJ software",
+    "DJ 软件连接教程": "DJ Software Connection Guide",
+    "仅用于 DJ 软件实时数据；按步骤操作，截图里的红框就是要点": "For live DJ data only. Follow the steps; red boxes in the screenshots highlight the key controls.",
+    "上一步": "Previous",
+    "下一步": "Next",
+    "步骤": "Steps",
+    "步骤 {} / {}": "Step {} / {}",
+    "切换查看 VirtualDJ / djay Pro 教程": "Switch between the VirtualDJ and djay Pro guides",
+    "截图缺失：{}": "Screenshot missing: {}",
+    "VirtualDJ 连接教程": "VirtualDJ Connection Guide",
+    "djay Pro 连接教程": "djay Pro Connection Guide",
+    "1. 安装 Network Control（HTTP）": "1. Install Network Control (HTTP)",
+    "2. 仪表盘 / 接收验证": "2. Dashboard / Receive Check",
+    "1. djay Pro 6 开启 OSC": "1. Enable OSC in djay Pro 6",
+    "2. 仪表盘验证": "2. Dashboard Check",
+    "该软件教程待补充": "Tutorial for this software is not available yet",
+})
+
+ZH2EN.update({
+    "音频源": "Audio source",
+    "DJ 数据源": "DJ source",
+    "本机声卡 / 网络流 / 局域网接收": "Local sound card / network stream / LAN receiver",
+    "从另一台电脑的 Easy Reality Send 接收音频与 DJ 数据": "Receive audio and DJ data from Easy Reality Send on another PC",
+    "展开": "Expand",
+    "收起": "Collapse",
+    "展开或收起 Easy Reality Send 接收设置": "Expand or collapse Easy Reality Send receiver settings",
+    "请在下方 Easy Reality Send 接收设置中切换音频来源。": "Change the audio source in the Easy Reality Send receiver section below.",
+    "请在下方 Easy Reality Send 接收设置中切换 DJ 来源。": "Change the DJ source in the Easy Reality Send receiver section below.",
+    "勾选一路或两路。未勾选的输入使用其他区域的设置。端口需与发送端一致。": "Select one or both streams. Unchecked inputs use the settings in the other sections. Match the sender’s ports.",
+    "Easy Reality Send（SND）": "Easy Reality Send (SND)",
+    "Easy Reality Send / UDP": "Easy Reality Send / UDP",
+    "音频接收端口": "Audio receive port",
+    "DJ 数据接收端口": "DJ data receive port",
+    "发送端 IP（可留空）": "Sender IP (optional)",
+    "从另一台电脑的 Easy Reality Send 接收音频（默认 UDP 47811）；无需本机声卡。": "Receive audio from Easy Reality Send on another PC over UDP (default 47811); no local sound card needed.",
+    "从另一台电脑的 Easy Reality Send 接收音频；填写接收端口与发送端 IP，点「应用」后开始接收。": "Receive audio from Easy Reality Send on another PC. Enter the receive port and sender IP, then click Apply.",
+    "从另一台电脑的 Easy Reality Send 接收音频（默认 UDP 47811）；填写端口和 IP 后点「应用」。": "Receive audio from Easy Reality Send on another PC (default UDP 47811). Enter the port and IP, then click Apply.",
+    "选择 Easy Reality Send（SND）后填写接收端口和发送端 IP。": "Select Easy Reality Send (SND) to receive DJ data over UDP.",
+    "分析与电平": "Analysis & Levels",
+    "仅使用左侧音频信号；需要跟随 DJ 软件或 Easy Reality Send 时选择来源。": "Uses the audio source on the left only. Select a source to follow DJ software or Easy Reality Send.",
+    "VirtualDJ 直连需要 HTTP 端口与 OSC 发送/接收端口，保持默认即可。": "VirtualDJ direct needs HTTP plus OSC send/receive ports; defaults usually work.",
+    "djay Pro 只需一个 OSC 接收端口（默认 10000）。": "djay Pro only needs one OSC receive port (default 10000).",
+    "从 Easy Reality Send 接收 DJ 数据；端口需与发送端一致（默认 47812）。": "Receive DJ data from Easy Reality Send; match the sender's port (default 47812).",
+    "Easy Reality Send / UDP 接收端口（默认 47812）。": "Easy Reality Send / UDP receive port (default 47812).",
+    "OSC 端口": "OSC port",
+    "OSC Back 端口": "OSC Back port",
+    "HTTP 端口": "HTTP port",
+})
+
+ZH2EN.update({
+    "{}扫描算法已更新至 {}，有 {} 项使用旧版算法。": "{} scan algorithm updated to {}. Items scanned with an older version: {}.",
+    "{}有 {} 项旧扫描结果未记录算法版本，建议空闲时重新扫描。": "{} has {} results with no scan version recorded. Rescan when convenient.",
+    "扫描版本提醒": "Scan version notice",
+    "已有分析结果仍可使用，本次不会自动重扫。": "Existing results are still usable. No automatic rescan will run.",
+    "本地歌曲": "Local songs",
+    "LIB 导入歌曲": "Songs imported from LIB",
+    "视频素材": "Video clips",
+    "{}（算法 {}）：旧版 {}，未记录版本 {}，较新版 {}": "{} (algorithm {}): older {}, unknown {}, newer {}",
+    "建议在演出结束后重新扫描旧版或未记录版本的项目。": "After the show, rescan items with older or unknown versions.",
+    "从 LIB 导入的歌曲请在 LIB 中重新分析，再导入更新后的曲库。": "Reanalyze imported songs in LIB, then reimport the updated library.",
+    "较新版数据请保留，请先确认对应的扫描算法版本。": "Keep newer results and check the associated algorithm version first.",
+})
+
+ZH2EN.update({
+    "经典闪白": "Classic white flash",
+    "能量联动": "Energy sync",
+    "节奏脉冲": "Rhythm pulse",
+    "能量震荡": "Energy shake",
+    "视觉失焦": "Defocus",
+    "色彩分离": "RGB split",
+    "万花镜": "Kaleidoscope",
+    "旋涡扭转": "Vortex",
+    "像素崩解": "Pixel breakup",
+    "信号撕裂": "Signal tear",
+    "多屏裂变": "Screen tiles",
+    "参与 Build Up 效果": "Apply Build Up to this layer",
+    "Build Up 效果": "Build Up effect",
+    "按歌曲的 Build Up 演出标记触发。随机模式每段选一次，所有屏幕同步。": "Triggered by Build Up performance markers. Random selects one effect per section across all screens.",
+})
+
+ZH2EN.update({
+    "开启「锁定画面」后，本层不随能量脉冲缩放、不随氛围漂移，也不参与 Build Up 效果。素材选择不受影响。": "Locking this layer disables pulse scaling, drift and Build Up effects. Clip selection is unaffected.",
+    "本层已开启「锁定画面」，无法参与 Build Up。请先在图层栏关闭锁定，解锁后恢复原来的选择。": "This layer is locked. Turn off Lock Motion in the layer bar to restore its previous Build Up selection.",
+    "Build Up 应用图层": "Build Up layers",
+    "随机效果": "Random effect",
+    "试听音量": "Preview volume",
+    "仅调整歌曲试听音量，所有歌曲共用。": "Controls preview audio only. The same volume is used for all songs.",
+    "段落演出": "Section effects",
+    "作用范围：全局（普通演出台）": "Scope: global (single screen)",
+    "跟随来源屏「{}」，请在来源屏设置 Drop 段交替。": "Follows “{}”. Set Drop alternation on that source screen.",
+    "「{}」没有自动前景图层，Drop 段交替不会生效。": "“{}” has no automatic foreground layers. Drop alternation has no effect.",
+    "主屏「{}」与单屏共用设置，自动前景图层 {} 个。": "Main screen “{}” shares single-screen settings. Automatic foreground layers: {}.",
+    "当前屏幕「{}」，自动前景图层 {} 个。": "Current screen “{}”. Automatic foreground layers: {}.",
+    "Build Up 演出 · {}拍（点击确定）": "Build Up performance section · {} beats (click to confirm)",
+    "4K 转 1080p 后，复制或移动入库的文件会被覆盖，仅引用或正在使用的文件会另存代理。转码后文件可能更大，可分批选择或仅打标。": "Converting 4K to 1080p replaces files copied or moved into the library. Linked files and files in use get separate proxies. Converted files may be larger. You can select batches or just tag the clips.",
+    "Build Up 演出": "Build Up performance section",
+    "Build Up 演出 · {}拍": "Build Up performance section · {} beats",
+    "Build Up 演出：{} · {}拍": "Build Up performance section: {} · {} beats",
+    "Build Up 演出：{} 个标记（{} … {}）": "Build Up performance section: {} markers ({} … {})",
+    "启用 Build Up 演出（所有屏幕）": "Enable Build Up effects (all screens)",
+    "仅在有 Build Up 演出标记时触发。悬停效果名称可预览。": "Only marked Build Up performance sections trigger effects. Hover over an effect to preview it.",
+    "选择随机效果": "Choose random effects",
+    "选择随机效果（{}/{}）": "Choose random effects ({}/{})",
+    "悬停预览。每段随机选一种，所有屏幕同步。": "Hover to preview. One effect is chosen per section for all screens.",
+    "经典闪白 · 仅展示静态示意": "Classic white flash · Still preview",
+    "{} · 加速预览 · 第 {} / 32 拍": "{} · Fast preview · Beat {} / 32",
+    "已选 {} 种 · 下一段生效": "{} selected · Applies from the next section",
+    "请至少选择一种效果": "Select at least one effect",
+    "跟随「{}」，勾选会同时修改来源屏的图层。": "Follows “{}”. Changes also apply to the source screen.",
+    "当前屏幕没有可用图层。": "No layers on this screen.",
+    "仅列出当前屏幕的图层。所有效果都只应用于勾选且未锁定的图层。": "Only layers on this screen are listed. Effects apply only to checked, unlocked layers.",
+    "应用图层": "Layers",
+    "普通": "Manual",
+    "完成": "Done",
+    "默认只选自动匹配的前景和背景。勾选后立即生效。": "Only automatic foreground and background layers are selected by default. Changes take effect immediately.",
+})
+
+ZH2EN.update({
+    "扫描失败 {} 个，少量缺帧 {} 个。失败项保留原数据。": "{} failed, {} with minor frame loss. Previous data kept for failed items.",
+    "素材扫描结果": "Video scan results",
+    "重试失败项": "Retry failed items",
+    "无法解码或有效帧不足": "Cannot decode or too few usable frames",
+    "缺帧过多，已读取 {} / {} 帧，未更新": "Too many frames missing. Read {} / {} frames. No changes made.",
+    "已读取 {} / {} 帧，使用可读部分": "Read {} / {} frames. Usable frames analyzed.",
+})
+
+
+# --- 2026-12-20: fill missing English UI strings (151 entries from i18n_coverage) ---
+ZH2EN.update({
+    "  |  距下一段 {} 拍": "  |  {} beats to next section",
+    "Build Up 演出：未标记": "Build Up performance section: not marked",
+    "Build Up 演出：移动鼠标选起点，单击波形确定；Esc 取消": "Build Up performance section: move the mouse to choose the start, click the waveform to confirm; Esc to cancel",
+    "Ctrl+滚轮 缩放 · Shift+滚轮 / 普通滚轮 平移 · 拖动可移动播放头（播放从这里开始） · 右键编辑 BPM 分段": "Ctrl+wheel zoom · Shift+wheel / wheel pan · drag to move the playhead (playback starts here) · right-click to edit BPM segments",
+    "Spout/NDI 输出 Alpha（透明通道）": "Spout/NDI output alpha (transparency)",
+    "logo 等固定素材：不参与自动匹配": "Fixed clips such as logos: excluded from auto-matching",
+    "{} 段能量段落（蓝=低 / 黄=中 / 红=高）": "{} energy sections (blue = low / yellow = mid / red = high)",
+    "▶ 播放": "▶ Play",
+    "▶ 播放中": "▶ Playing",
+    "⚠ 输入已削波：请降低声卡输入增益；软件增益无法恢复": "⚠ Input is clipping: lower the sound-card input gain; software gain cannot recover it",
+    "✂ 裁切…": "✂ Crop…",
+    "✓ 已把「{}」绑到图层「{}」。": "✓ Bound “{}” to layer “{}”.",
+    "✓ 已绑定到图层。": "✓ Bound to layer.",
+    "「{}」列宽按内容自适应": "“{}” column width fits the content",
+    "【固定开启】多路下每块屏都按预乘 Alpha 发送；\nOBS 的 Spout2 源把 Composite mode 选 Premultiplied Alpha。": "[Always on] In multi-route mode, every screen is sent with premultiplied alpha;\nset the Spout2 source in OBS to Composite mode: Premultiplied Alpha.",
+    "丢弃本次裁切并恢复打开窗口时的 UV/尺寸": "Discard this crop and restore the UV/size from when the window was opened",
+    "仅打标（不转码）": "Tag only (no transcode)",
+    "从列表移除，清理解压临时文件（保留 .ercue）": "Remove from the list and clean up the extracted temp files (.ercue is kept)",
+    "从播放头竖线所在位置开始播放；播放中再点就是暂停": "Play from the playhead line; click again while playing to pause",
+    "以下设置作用于主屏幕（= 全局设置，单屏 / 多屏共用）": "These settings apply to the main screen (global settings, shared by single- and multi-screen)",
+    "位置 / mapping": "Position / Mapping",
+    "位置 0.00s": "Position 0.00s",
+    "使用的图层": "Layers used",
+    "停止 VJ 后才能切换": "Stop VJ before switching",
+    "八拍（乐句）": "8 beats (phrase)",
+    "关闭 = 不弹出输出窗口（默认；开始 VJ 时仍会自动显示，可在这里关掉）\n窗口模式 = 可拖动的独立窗口；显示器 N = 全屏到该显示器（适合双屏演出）": "Off = don't pop up an output window (default; it still shows automatically when VJ starts, and can be turned off here)\nWindow mode = a movable standalone window; Display N = fullscreen on that display (good for dual-screen shows)",
+    "关闭（不弹出输出窗口）": "Off (don't pop up an output window)",
+    "关闭：普通演出台（原图层/预览/素材库）\n打开：多屏输出工作区 + 同一套图层和素材库": "Off: regular Live workspace (original layers / preview / library)\nOn: multi-screen output workspace + the same layers and library",
+    "关闭：画面不随低频能量脉冲缩放（其余效果不受影响）": "Off: the picture no longer pulses with low-end energy (other effects unaffected)",
+    "切分屏幕取源屏幕的一块：创建后在右侧「屏幕设置」里填 UV（左/上/右/下），或直接拖动裁切框；图层与分辨率跟随源屏。": "A screen slice takes part of the source screen: after creating it, fill in the UV (left / top / right / bottom) under Screen settings on the right, or drag the crop box directly; layers and resolution follow the source screen.",
+    "切分屏幕取源屏的一块：点「裁切…」拖框，或直接改 UV。": "A screen slice takes part of the source screen: click Crop… to drag a box, or edit the UV directly.",
+    "切分屏的画面来自源屏，切换节奏请在源屏上调": "A screen slice shows the source screen's picture; adjust the switching rhythm on the source screen",
+    "删除选中段": "Delete selected section",
+    "削波": "Clipping",
+    "削波（原始）": "Clipping (raw)",
+    "削波（增益后）": "Clipping (after gain)",
+    "勾选后分辨率/性能跟随主屏幕；图层集合仍可单独选择。": "When checked, resolution/performance follow the main screen; layers can still be chosen separately.",
+    "勾选后，点「下一素材」时本层不会切换。\n只对手动图层生效；Kv 图层有自己的切换速度设置，不受影响。": "When checked, Next Clip does not switch this layer.\nOnly applies to manual layers; the Kv layer has its own switch rate setting and is unaffected.",
+    "包内标题：{}": "Title in package: {}",
+    "单路 · 主屏幕：{}（Kv / 演出行为 / 画面效果 = 全局设置，与普通演出台共用；性能与输出设置也是全局的）": "Single route · Main screen: {} (Kv / performance behavior / visual effects = global settings, shared with the regular Live workspace; performance and output settings are also global)",
+    "单路 · 当前屏幕：{}（Kv / 演出行为 / 画面效果只作用于这块屏；性能与输出设置是全局的）": "Single route · Current screen: {} (Kv / performance behavior / visual effects apply to this screen only; performance and output settings are global)",
+    "单路模式：切分屏幕可直接拖动裁切框或在这里输入 UV；导出 JSON+PNG。": "Single-route mode: drag the crop box directly on a screen slice or enter its UV here; export JSON+PNG.",
+    "单路：多屏拼成一张大画布，只发一路；上方布局会影响 mapping/最终输出。": "Single route: multiple screens form one large canvas and are sent as a single route; the layout above affects Mapping / final output.",
+    "原始峰值 0% · 补偿后 0%": "Raw peak 0% · after compensation 0%",
+    "原始峰值 {:.0f}% · 补偿后 {:.0f}%": "Raw peak {:.0f}% · after compensation {:.0f}%",
+    "只有「切分屏幕」需要裁切。先在预览里选中一块切分屏，或新建一块切分屏。": "Only Screen slice needs cropping. First select a screen slice in the preview, or create a new screen slice.",
+    "只看收藏夹": "Current collection only",
+    "含已扫过的一起重扫（动态三档 / 频闪 / 铺满度 + 角色）": "Include already-scanned clips in the rescan (3 motion tiers / flicker / coverage + role)",
+    "启用逐拍交替": "Enable Beat Alternation",
+    "吸附": "Snap",
+    "回退自动": "Revert to Auto",
+    "固定名字。OBS 用 Spout2 Capture 插件时选它。": "Fixed name. Pick this when using the Spout2 Capture plugin in OBS.",
+    "在资源管理器里打开并选中该文件": "Show and select this file in Explorer",
+    "增益": "Gain",
+    "声卡采集后的数字增益：-12 ~ +12 dB。\n只影响软件分析/表头，不改现场 PA；已削波无法恢复。": "Digital gain after sound-card capture: -12 to +12 dB.\nAffects software analysis/meters only, not the live PA; clipped audio cannot be restored.",
+    "复制/切分/主屏不单独选图层：复制跟随主屏，切分跟随源屏。": "Mirrored / Screen slice / Main screen do not choose layers separately: Mirrored follows the main screen, Screen slice follows the source screen.",
+    "复制屏幕只跟随主屏幕：没有独立图层，内容/分辨率/颜色/性能全部跟主屏，名称可改。": "A mirrored screen only follows the main screen: it has no independent layers; content/resolution/color/performance all follow the main screen, and its name can be edited.",
+    "多屏单路输出": "Multi-screen single-route output",
+    "多屏多路输出": "Multi-screen multi-route output",
+    "多屏输出已开启": "Multi-screen output enabled",
+    "多路模式不显示 mapping；每块屏幕按自身分辨率独立输出。": "Multi-route mode does not show Mapping; each screen outputs independently at its own resolution.",
+    "多路：每块屏幕独立 NDI/Spout 输出\n单路：多屏拼成一张大画布，只发一路（在「输出画布…」里排布）": "Multi-route: each screen has its own NDI/Spout output\nSingle route: multiple screens form one large canvas sent as a single route (arrange them in Output Canvas…)",
+    "多路：每块屏幕独立 NDI/Spout；上方棋盘格是监看工作区，拖动/缩放不改输出。": "Multi-route: each screen has its own NDI/Spout output; the checkerboard above is a monitoring workspace, so dragging/scaling does not change the output.",
+    "多锚 {}BPM · 锚{}": "Multi-anchor {} BPM · anchor {}",
+    "定位": "Locate",
+    "导入前的重复检测没跑起来：{}": "Pre-import duplicate check failed to start: {}",
+    "导入完成：新增 {} 个，跳过 {} 个（全部已打标）": "Import finished: {} added, {} skipped (all already tagged)",
+    "导入完成：新增 {} 个，跳过 {} 个；还有 {} 个视频未打标，点「扫描素材」处理": "Import finished: {} added, {} skipped; {} video(s) still untagged — click Scan Media to process them",
+    "导入码表包": "Import cue sheet package",
+    "导出 mapping（JSON + PNG）": "Export Mapping (JSON + PNG)",
+    "小节（4 拍）": "Bar (4 beats)",
+    "屏幕设置 · 性能（全局）": "Screen settings · Performance (Global)",
+    "已切换到普通演出台": "Switched to the regular Live workspace",
+    "已移除 {} 张码表；临时解压目录已清理，.ercue 原文件保留。": "Removed {} cue sheet(s); temporary extraction folders cleaned up, original .ercue files kept.",
+    "已装表（{} 首编排）。现在没有在播放的曲目，放歌后会自动绑定对应的那首。": "Cue sheet loaded ({} tracks arranged). No track is playing right now; the matching track will bind automatically once you play it.",
+    "布局 X": "Layout X",
+    "布局 Y": "Layout Y",
+    "开关声卡采集后的数字增益补偿；不开启时滑块不可用": "Enable digital gain compensation after sound-card capture; the slider is disabled when off",
+    "当前选中的屏幕（点击切换）": "Currently selected screen (click to switch)",
+    "恢复默认列宽": "Reset column widths",
+    "恢复默认四段模板": "Restore default 4-section template",
+    "打开多屏输出：上方棋盘格预览，下方保留演出台图层和素材库": "Open multi-screen output: checkerboard preview above, Live layers and library kept below",
+    "打开文件所在位置": "Show in folder",
+    "打开歌曲详情失败：{}": "Failed to open song details: {}",
+    "打开裁切窗口：在源屏画面上拖框选区域，自动换算 UV 与分辨率（双向同步）": "Open the crop window: drag a box on the source-screen picture to select an area; UV and resolution are converted automatically (two-way sync)",
+    "扫描前检测": "Pre-scan check",
+    "把所有列宽恢复成默认比例，并重新铺满窗口": "Restore all column widths to the default proportions and refill the window",
+    "拖动调整图层上下顺序\n多屏多路：也可以拖到另一个屏幕的图层栈里": "Drag to reorder layers\nMulti-screen multi-route: you can also drag into another screen's layer stack",
+    "拖动调整左列宽度（图层头 ↔ 素材格）": "Drag to adjust the left column width (layer header ↔ clip grid)",
+    "按 BPM 重新分段": "Re-segment by BPM",
+    "收藏夹": "Collection",
+    "改动这个值即为手动覆盖（与自动值相同则仍走自动）": "Changing this value creates a manual override (if it matches the auto value, auto still applies)",
+    "整合画布": "Combined canvas",
+    "文件不存在（可能已被移动或删除）。": "File does not exist (it may have been moved or deleted).",
+    "曲目：{} 首": "Tracks: {}",
+    "未选中屏幕：设置不可修改（先在预览里点一块屏）": "No screen selected: settings cannot be changed (click a screen in the preview first)",
+    "本机曲库为空，已取消清理（避免误删本机指纹）。": "Local library is empty; cleanup cancelled (to avoid deleting local fingerprints by mistake).",
+    "标记 Build Up 演出": "Mark Build Up performance section",
+    "检查重复失败：{}": "Duplicate check failed: {}",
+    "歌曲详情": "Song Details",
+    "歌曲详情…": "Song Details…",
+    "正在取消重新分段…": "Cancelling re-segmentation…",
+    "正在播放的是「{}」，但这张表里没有它的编排 ⇒ 图层暂不接管（画面仍走普通自动调度）。": "“{}” is playing, but this sheet has no arrangement for it ⇒ this layer is not taken over yet (normal auto scheduling continues).",
+    "正在检测素材编码（GPU 解码需要）": "Detecting clip codecs (needed for GPU decoding)",
+    "正在重新分段…": "Re-segmenting…",
+    "段{} {}BPM · 锚{}": "Section {} {} BPM · anchor {}",
+    "没有重复：导入库里没有与本机同名同长的曲目。": "No duplicates: the imported library has no tracks with the same name and duration as local tracks.",
+    "波形": "Waveform",
+    "清理与本机重复的导入曲目…（{} 首）": "Clean up imported tracks that duplicate local tracks… ({} track(s))",
+    "清理失败：{}": "Cleanup failed: {}",
+    "清理重复导入曲目": "Clean up duplicate imported tracks",
+    "源屏幕": "Source screen",
+    "点一下后在波形上移动：洋红色 32 拍段落会跟随鼠标并吸附八拍线；\n在波形上单击确定（一次只放一个）；要标多个就再点一次按钮；\n双击已标记的段落可取消该段；点其他位置或 Esc 取消。\n只有带 Build Up 演出标记的段落才会触发所选效果。": "After clicking, move over the waveform: a magenta 32-beat section follows the mouse and snaps to 8-beat lines;\nclick the waveform to confirm (places one at a time); to mark more, click the button again;\ndouble-click a marked section to remove it; click elsewhere or press Esc to cancel.\nOnly sections with a Build Up performance marker trigger the selected effect.",
+    "点击波形确定…": "Click the waveform to confirm…",
+    "点这里选中这块屏幕": "Click here to select this screen",
+    "独立屏幕初始图层为空、不显示任何图层，创建后可单独修改分辨率/颜色/图层。": "An independent screen starts with no layers and shows nothing; after creating it you can set its resolution/color/layers separately.",
+    "用上面 BPM 框里的值重算能量段落（前奏/中段/Drop/尾奏）。\n只重算这一首，不重扫曲库；会同时把这个 BPM 记为手动值。\n自动 BPM 差半拍、或半速/倍速判错导致分段碎掉时点它。": "Recalculate the energy sections (Intro / Mid / Drop / Outro) using the value in the BPM box above.\nOnly this track is recalculated (the library is not rescanned); this BPM is also saved as a manual value.\nUse this when auto BPM is half a beat off or half/double-tempo errors break the sections apart.",
+    "等同于直接双击这条分隔线": "Same as double-clicking this divider",
+    "能量段落 — 让段落切换踩在八拍上": "Energy Sections — make section switches land on the 8-beat grid",
+    "自动 BPM：—": "Auto BPM: —",
+    "行高": "Row height",
+    "裁切": "Crop",
+    "裁切…": "Crop…",
+    "裁切（拖框选择源屏上的区域）": "Crop (drag a box to select an area on the source screen)",
+    "要清理这 {} 首导入副本吗？\n\n{}\n\n这些歌本机已有同名同长的文件，移除导入副本后将只保留本机记录。\n仅从软件的导入记录中移除，不会删除你的音乐文件（操作前会自动备份导入记录）。": "Clean up these {} imported copies?\n\n{}\n\nThese tracks already exist locally with the same name and duration; removing the imported copies leaves only the local records.\nThey are removed from the app's imported records only — your music files are not deleted (imported records are backed up automatically first).",
+    "触发方式（常驻/事件）、音频驱动等详细设置": "Advanced settings such as trigger mode (continuous / event) and audio driver",
+    "该屏没有可显示的图层（在「⋯ → 使用的图层」里勾选）": "This screen has no layers to show (select them under “⋯ → Layers used”)",
+    "该屏还没有图层 —— 点「+ 新建图层」建一个": "This screen has no layers yet — click “+ New Layer” to create one",
+    "读取本机曲库失败，已取消清理（避免误删本机指纹）。": "Failed to read the local library; cleanup cancelled (to avoid deleting local fingerprints by mistake).",
+    "跟随主屏幕设置": "Follow main screen settings",
+    "转码并打标（推荐）": "Transcode & Tag (Recommended)",
+    "转码并打标（未选素材）": "Transcode & Tag (no clips selected)",
+    "输入偏小：可打开「输入增益」适当补偿": "Input level is low: open “Input Gain” to compensate",
+    "输入增益": "Input Gain",
+    "输出画布…": "Output Canvas…",
+    "输出路由": "Output Routing",
+    "边界吸附：": "Snap boundary:",
+    "还没有分析段落": "No analyzed sections yet",
+    "这台机器暂时用不了 GPU 加速，已自动回退软解：\n{}": "GPU acceleration is unavailable on this machine; fell back to software decoding:\n{}",
+    "选择颜色…": "Choose Color…",
+    "逐拍交替（仅前景 · 仅 Drop）": "Beat Alternation (Foreground · Drop only)",
+    "配置": "Profile",
+    "配置管理：新建 / 复制当前 / 重命名 / 删除当前": "Profile management: New / Duplicate Current / Rename / Delete Current",
+    "重新分段失败": "Re-segmentation failed",
+    "重新分段失败：写盘失败": "Re-segmentation failed: could not write to disk",
+    "重新分段失败：算不出段落": "Re-segmentation failed: could not determine sections",
+    "静音时停止显示本层（无声音时隐藏）": "Hide this layer while silent (hidden when there is no audio)",
+    "（双击标记可取消）": "(double-click a mark to remove it)",
+    "（还没有收藏夹）": "(no collections yet)",
+    "＋ 在播放头加段": "＋ Add section at playhead",
+    "📚 打开素材库": "📚 Open Library",
+})
+
+# Video scan issue review
+ZH2EN.update({
+    "原路径已变化，请重新打开异常素材。": "The file has changed. Reopen Scan Issues.",
+    "请选择可用的视频文件。": "Choose an existing video file.",
+    "该文件已在素材库中，请选择其他文件。": "This file is already in the library. Choose another file.",
+    "异常素材管理": "Review Scan Issues",
+    "扫描失败会保留原标签，少量缺帧使用可读部分。按 Ctrl 或 Shift 可多选。": "Failed scans keep previous tags. Small gaps use readable frames. Use Ctrl or Shift to select multiple clips.",
+    "异常原因": "Issue",
+    "读取帧数": "Frames read",
+    "保留": "Keep",
+    "忽略提醒": "Mute Alerts",
+    "移入回收站": "Move to Recycle Bin",
+    "本次不处理，保留文件和现有标签。": "Leave files and tags unchanged for now.",
+    "同一文件的相同异常不再弹窗，可在异常素材中恢复。": "Hide recurring alerts for the same file and issue. Restore them in Scan Issues.",
+    "仅移除库和图层中的引用，原文件不变。": "Remove library and layer references only. Original files are kept.",
+    "仅限素材库目录内的本地视频。无法回收时保留文件。": "Only local videos inside the library folder can be recycled. Files are kept if recycling fails.",
+    "少量缺帧，已更新": "Minor gaps, updated",
+    "缺帧过多，未更新": "Too many gaps, unchanged",
+    "已忽略": "Muted",
+    "播放": "Play",
+    "重新关联": "Relink",
+    "异常素材 {} 个 · 已选 {} 个": "{} scan issues · {} selected",
+    "暂无异常素材": "No scan issues",
+    "恢复提醒": "Restore Alerts",
+    "请在演出、扫描和转码结束后再处理。": "Wait until the show, scan and conversion have finished.",
+    "无法播放，请检查文件和默认播放器。": "Cannot play this video. Check the file and default player.",
+    "视频文件": "Video files",
+    "将 {} 个原视频移入回收站，并从素材库、收藏夹和图层移除？": "Move {} original videos to the Recycle Bin and remove them from the library, favorites and layers?",
+    "从素材库、收藏夹和图层移除 {} 个素材？原文件不会删除。": "Remove {} clips from the library, favorites and layers? Original files will be kept.",
+    "\n另有 {} 个文件": "\nAnd {} more files",
+    "以下文件未处理，已保留原记录。": "These files and their records were kept.",
+    "异常素材": "Scan Issues",
+    "发现 {} 个异常素材，可到素材库查看。": "{} scan issues found. Review them in the library."
+})
+
+ZH2EN.update({
+    "选择旧数据目录": "Select previous data folder",
+    "首次启动": "First launch",
+    "创建空白数据": "Start with empty data",
+    "选择要升级的数据": "Select data to upgrade",
+    "检测到多个来源，请选择一个。其他数据会原样保留。": "Multiple sources found. Select one. Other sources will remain unchanged.",
+    "{} · {} · 曲目 {} · 素材 {}": "{} · {} · Tracks {} · Clips {}",
+    "主配置无法读取，是否使用备份？\n{}": "Cannot read the main configuration. Use the backup?\n{}",
+    "未检测到可识别的旧数据。请选择其他目录。": "No recognizable previous data found. Choose a different folder.",
+    "关闭正在运行的 AutoVJ 后再试。": "Close the running AutoVJ instance and try again.",
+    "数据已升级，原始文件已保留。": "Data upgraded. Original files have been preserved.",
+    "查看报告": "View report",
+    "进入工程": "Open project",
+    "旧指纹与当前识别器不兼容。旧记录已保留，请重新扫描曲库以恢复识别。": "Previous fingerprints are incompatible with this recognizer. Old records have been kept. Rescan the music library to restore recognition."
+})
+
+ZH2EN.update({
+    "演出强度": "Intensity",
+    "柔和": "Soft",
+    "标准": "Standard",
+    "强烈": "Strong",
+    "所有屏幕共用。只改变 Build Up 效果强度，不改变拍数和图层选择。": "Applies to all screens. Changes Build Up intensity only. Timing and layer selection stay the same."
+})
+
+ZH2EN.update({
+    "距下一次 Build Up 演出还有 {} 拍": "{} beats until the next Build Up performance",
+    "Build Up 演出中": "Build Up in progress",
+    "已标记 Build Up 演出：{} 段": "Build Up performance markers: {}",
+    "曲库扫描完成": "Music library scan complete",
+    "本次成功扫描 {} 首，其中 {} 首带有 Build Up 演出标记。": "Scanned {} songs successfully, including {} with Build Up performance markers.",
+})

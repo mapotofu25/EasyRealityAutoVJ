@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QImage
 from PySide6.QtWidgets import QDialog, QMenu, QWidget
 
 from output_window import OutputWindow
@@ -57,6 +57,54 @@ def test_fullscreen_refresh_does_not_recreate_or_reactivate_window(qtbot, config
         assert host.out_wins['side'].is_output_fullscreen()
     finally:
         ctrl._hide_extra_output_windows()
+
+
+def test_gpu_display_follows_gpu_acceleration_toggle(qtbot, config_factory):
+    from PySide6.QtGui import QImage
+    cfg = config_factory()
+    cfg['output']['gpu_display'] = False
+    cfg['perf']['gpu_decode'] = False
+    window = OutputWindow(cfg)
+    qtbot.addWidget(window)
+    window._gl_view = object()
+    window._img = QImage(640, 360, QImage.Format_RGB32)
+    window.resize(1920, 1080)
+    assert window._want_gpu() is False
+    cfg['perf']['gpu_decode'] = True
+    assert window._want_gpu() is True
+
+
+def test_hidden_fullscreen_output_stays_hidden_when_always_top_changes(
+        qtbot, config_factory, monkeypatch):
+    monkeypatch.setenv('AUTOVJ_FORCE_CPU_VIEW', '1')
+    cfg = config_factory()
+    cfg['output']['always_top'] = True
+    window = OutputWindow(cfg)
+    qtbot.addWidget(window)
+    window.show_fullscreen_on(QGuiApplication.primaryScreen())
+    window.hide()
+    assert window._borderless_full
+    assert not window.isVisible()
+    window.set_always_top(False)
+    assert not window.isVisible()
+    window.set_always_top(True)
+    assert not window.isVisible()
+
+
+def test_fullscreen_output_stays_visible_when_dialog_toggles_always_top(
+        qtbot, config_factory, monkeypatch):
+    monkeypatch.setenv('AUTOVJ_FORCE_CPU_VIEW', '1')
+    cfg = config_factory()
+    cfg['output']['always_top'] = True
+    window = OutputWindow(cfg)
+    qtbot.addWidget(window)
+    window.show_fullscreen_on(QGuiApplication.primaryScreen())
+    assert window.isVisible() and window.is_output_fullscreen()
+    window.set_always_top(False)
+    assert window.isVisible() and window.is_output_fullscreen()
+    window.set_always_top(True)
+    assert window.isVisible() and window.is_output_fullscreen()
+    assert not (window.windowFlags() & Qt.WindowStaysOnTopHint)
 
 
 def test_physical_fullscreen_output_does_not_start_left_button_drag(qtbot, config_factory, monkeypatch):
@@ -285,6 +333,130 @@ def test_main_and_independent_output_windows_keep_default_call_signature(
         assert host.out_wins['scr_logo'].is_output_fullscreen()
         assert main_window.is_output_fullscreen()
         assert not (host.out_wins['scr_logo'].windowFlags() & Qt.WindowStaysOnTopHint)
+    finally:
+        ctrl._hide_extra_output_windows()
+
+
+def test_single_main_output_stays_on_cpu_view_at_1to1(qtbot, config_factory, monkeypatch):
+    import output_model
+    import settings_output_controller
+    cfg = config_factory()
+    cfg['perf']['gpu_decode'] = True
+    cfg['output']['gpu_display'] = True
+    plan = _split_plan([dict(id='scr_main', type='main', display=0)])
+    monkeypatch.setattr(output_model, 'active_config', lambda data: plan)
+    main_window = OutputWindow(cfg)
+    qtbot.addWidget(main_window)
+    host = _output_host(cfg, [], out_win=main_window)
+    ctrl = SettingsOutputController(host)
+    try:
+        ctrl._ensure_multi_output_windows()
+        assert main_window._force_gl is False
+        main_window._img = QImage(1920, 1080, QImage.Format_ARGB32_Premultiplied)
+        main_window.resize(1920, 1080)
+        assert main_window._want_gpu() is False
+    finally:
+        ctrl._hide_extra_output_windows()
+
+
+def test_primary_fullscreen_ignores_always_top(qtbot, config_factory, monkeypatch):
+    monkeypatch.setenv('AUTOVJ_FORCE_CPU_VIEW', '1')
+    cfg = config_factory()
+    cfg['output']['always_top'] = True
+    cfg['output']['borderless'] = True
+    cfg['output']['screen'] = 0
+    window = OutputWindow(cfg)
+    qtbot.addWidget(window)
+    window.show_fullscreen_on(QGuiApplication.primaryScreen())
+    assert window.isVisible() and window.is_output_fullscreen()
+    assert not (window.windowFlags() & Qt.WindowStaysOnTopHint)
+    assert not window.testAttribute(Qt.WA_QuitOnClose)
+    window.close()
+
+
+def test_alt_f4_and_close_hide_fullscreen_output_without_closing_main(
+        qtbot, config_factory, monkeypatch):
+    monkeypatch.setenv('AUTOVJ_FORCE_CPU_VIEW', '1')
+    cfg = config_factory()
+    cfg['output']['always_top'] = True
+    cfg['output']['borderless'] = True
+    cfg['output']['screen'] = 0
+    main = QWidget()
+    qtbot.addWidget(main)
+    main.show()
+    window = OutputWindow(cfg)
+    qtbot.addWidget(window)
+    primary = QGuiApplication.primaryScreen()
+
+    window.show_fullscreen_on(primary)
+    qtbot.keyClick(window, Qt.Key_Escape)
+    assert window.isVisible(), 'Esc 不能误触关闭输出窗'
+
+    qtbot.keyClick(window, Qt.Key_F4, Qt.AltModifier)
+    assert not window.isVisible()
+    assert main.isVisible()
+
+    window.show_fullscreen_on(primary)
+    assert window.close()
+    assert not window.isVisible()
+    assert main.isVisible()
+
+
+def test_windowed_always_top_survives_primary_fullscreen_roundtrip(
+        qtbot, config_factory, monkeypatch):
+    monkeypatch.setenv('AUTOVJ_FORCE_CPU_VIEW', '1')
+    cfg = config_factory()
+    cfg['output']['always_top'] = True
+    window = OutputWindow(cfg)
+    qtbot.addWidget(window)
+    window.show_windowed()
+    assert window.isVisible()
+    assert window.windowFlags() & Qt.WindowStaysOnTopHint
+
+    window.show_fullscreen_on(QGuiApplication.primaryScreen())
+    assert not (window.windowFlags() & Qt.WindowStaysOnTopHint)
+
+    window.show_windowed()
+    assert window.isVisible()
+    assert window.windowFlags() & Qt.WindowStaysOnTopHint
+    window.set_always_top(False)
+    assert not (window.windowFlags() & Qt.WindowStaysOnTopHint)
+    window.set_always_top(True)
+    assert window.windowFlags() & Qt.WindowStaysOnTopHint
+    window.close()
+
+
+def test_closed_multi_output_window_stays_hidden_across_display_ticks(
+        qtbot, config_factory, monkeypatch):
+    import output_model
+    import settings_output_controller
+
+    monkeypatch.setenv('AUTOVJ_FORCE_CPU_VIEW', '1')
+    cfg = config_factory()
+    cfg['output']['always_top'] = True
+    plan = dict(mode='multi', screens=[dict(id='side', type='independent', display=0)])
+    monkeypatch.setattr(output_model, 'active_config', lambda data: plan)
+    calls = []
+
+    class Window(OutputWindow):
+        def show_fullscreen_on(self, screen, topmost=None):
+            calls.append((screen, topmost))
+            super().show_fullscreen_on(screen, topmost)
+
+    monkeypatch.setattr(settings_output_controller, 'OutputWindow', Window)
+    host = _output_host(cfg, [])
+    ctrl = SettingsOutputController(host)
+    try:
+        ctrl._ensure_multi_output_windows()
+        win = host.out_wins['side']
+        assert win.isVisible() and len(calls) == 1
+        assert not (win.windowFlags() & Qt.WindowStaysOnTopHint)
+        qtbot.keyClick(win, Qt.Key_F4, Qt.AltModifier)
+        assert not win.isVisible()
+        for _ in range(5):
+            ctrl._on_display_windows_tick()
+        assert not win.isVisible()
+        assert len(calls) == 1
     finally:
         ctrl._hide_extra_output_windows()
 

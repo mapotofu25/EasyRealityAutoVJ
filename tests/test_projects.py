@@ -127,9 +127,10 @@ class ProjectTests(unittest.TestCase):
             song.write_bytes(b"no audio decode")
             state = {"audio": {"device": "source"}, "library": [str(clip_a), str(clip_b)],
                      "clip_scanned": {str(clip_a): True}, "clip_tags": {str(clip_a): ["tag"]},
+                     "clip_scan_version": {str(clip_a): "1.7"},
                      "clip_score": {str(clip_a): .8}, "dyn_tag_ver": 9,
                      "clip_roles": {str(clip_a): {"fg": True}}, "music_library": [str(song)],
-                     "music_meta": {str(song): {"song_id": 123, "title": "test", "grid_manual": {"bpm": 120},
+                     "music_meta": {str(song): {"song_id": 123, "title": "test", "scan_version": "1.6", "grid_manual": {"bpm": 120},
                                                "build_ups": [{"start": 1,"beats": 8}]}},
                      "layers": [{"clips": [str(clip_a),str(clip_b)]}]}
             session = ProjectSession(source, state)
@@ -152,6 +153,8 @@ class ProjectTests(unittest.TestCase):
             self.assertEqual(imported["audio"]["device"], "receiver")
             self.assertEqual([Path(p).read_bytes() for p in imported["library"]], [b"first", b"second"])
             new_song = imported["music_library"][0]
+            self.assertEqual(imported["clip_scan_version"][imported["library"][0]], "1.7")
+            self.assertEqual(imported["music_meta"][new_song]["scan_version"], "1.6")
             new_id = imported["music_meta"][new_song]["song_id"]
             self.assertNotEqual(new_id, 123)
             self.assertEqual(imported["music_meta"][new_song]["build_ups"], [{"start": 1,"beats": 8}])

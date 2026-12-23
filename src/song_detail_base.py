@@ -6,20 +6,22 @@ UI 布局、波形交互、BPM 分段右键菜单、试听播放与异步重新�
 """
 from __future__ import annotations
 
+from copy import deepcopy
 import os
 import sys
 
-from PySide6.QtCore import QEvent, QThread, QTimer, Signal, Qt
+from PySide6.QtCore import QEvent, QSettings, QThread, QTimer, Signal, Qt
 from PySide6.QtWidgets import (
     QDialog, QDoubleSpinBox, QFormLayout, QFrame, QHBoxLayout,
     QInputDialog, QLabel, QMenu, QMessageBox, QPushButton,
-    QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget, QSlider,
 )
 
 _SRC = os.path.dirname(os.path.abspath(__file__))
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
+from i18n import T, Tf
 import sections as S                                        # noqa: E402
 from section_ui import EnergySectionDialog                   # noqa: E402
 
@@ -73,39 +75,49 @@ class _ResegmentWorker(QThread):
     done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, path, bpm, anchor, decode_fn=None, parent=None):
+    def __init__(self, path, bpm, anchor, decode_fn=None, parent=None, *,
+                 grid=None, file_size=None, file_md5=None):
         super().__init__(parent)
         self._path = str(path)
         self._bpm = float(bpm)
         self._anchor = float(anchor)
         self._decode_fn = decode_fn
+        self._grid = deepcopy(grid or {})
+        self._file_size = file_size
+        self._file_md5 = file_md5
 
-    def run(self):                                               # noqa: D102
+    def run(self):
         try:
-            import beatgrid as _bg
+            if self.isInterruptionRequested():
+                return
+            before = os.stat(self._path)
+            if self._file_size and int(self._file_size) != before.st_size:
+                raise ValueError("音频已变化，请重新定位")
+            if self._file_md5:
+                from fp import file_md5
+                if file_md5(self._path).lower() != str(self._file_md5).lower():
+                    raise ValueError("音频已变化，请重新定位")
             if self.isInterruptionRequested():
                 return
             if self._decode_fn is not None:
-                sig, sr, _dur = self._decode_fn(self._path)
+                sig, sr, dur = self._decode_fn(self._path)
             else:
                 from audio_decode import decode_mono
-                sig, sr, _dur = decode_mono(self._path, maxsec=None)
+                sig, sr, dur = decode_mono(self._path, maxsec=None)
             if self.isInterruptionRequested():
                 return
-            m2, s2 = _bg.resample(sig, sr, _bg.SR_TARGET)
-            del sig
-            if self.isInterruptionRequested():
-                return
-            f = _bg.features(m2, s2)
-            dur = len(m2) / float(s2)
-            grid = {
-                "anchor": self._anchor,
-                "beat_len": round(60.0 / self._bpm, 6),
-                "bpm": self._bpm,
-            }
-            got = S.auto_segments(f, dur=dur, grid=grid)
-            raw = S.auto_segments(f, dur=dur, grid=None, phrase_grid=grid)
-            del m2, f
+            from erlib.dj2106.scan16 import analyze
+            self._grid.update(anchor=self._anchor, beat_len=60.0 / self._bpm, bpm=self._bpm)
+            updated = analyze(self._path, sig, sr, dur, self._grid)
+            # Match LIB's BPM-only action. Automatic performance candidates
+            # and model-side grid edits must not replace the user's markers.
+            got = updated["sections"]
+            raw = updated["sections_raw"] or got
+            after = os.stat(self._path)
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise ValueError("扫描期间音频文件已变更")
+            if not got:
+                raise ValueError("特征不足，保留原段落")
         except Exception as exc:                                 # noqa: BLE001
             if not self.isInterruptionRequested():
                 self.failed.emit("%s: %s" % (type(exc).__name__, exc))
@@ -200,6 +212,27 @@ class SongDetailDialogBase(QDialog):
         self.btn_play.setToolTip("从播放头竖线所在位置开始播放；播放中再点就是暂停")
         self.btn_play.clicked.connect(self._on_play_toggle)
         bar.addWidget(self.btn_play)
+        from app_paths import data_root
+        from audio_playback import DEFAULT_PREVIEW_VOLUME
+        self._preview_settings = QSettings(str(data_root() / "audition.ini"), QSettings.Format.IniFormat)
+        try:
+            volume = int(self._preview_settings.value("volume_percent", DEFAULT_PREVIEW_VOLUME))
+        except (ValueError, TypeError, OverflowError):
+            volume = DEFAULT_PREVIEW_VOLUME
+        self.preview_volume = QSlider(Qt.Horizontal)
+        self.preview_volume.setObjectName("songPreviewVolume")
+        self.preview_volume.setRange(0, 100)
+        self.preview_volume.setFixedWidth(94)
+        self.preview_volume.setAccessibleName(T("试听音量"))
+        self.preview_volume.setToolTip(T("仅调整歌曲试听音量，所有歌曲共用。"))
+        self.preview_volume.setValue(volume if 0 <= volume <= 100 else DEFAULT_PREVIEW_VOLUME)
+        self.volume_label = QLabel(f"{self.preview_volume.value()}%")
+        self.volume_label.setFixedWidth(self.volume_label.fontMetrics().horizontalAdvance("100%") + 6)
+        self.volume_label.setProperty("_i18nDynamic", True)
+        self.preview_volume.valueChanged.connect(self._set_preview_volume)
+        bar.addWidget(QLabel(T("试听音量")))
+        bar.addWidget(self.preview_volume)
+        bar.addWidget(self.volume_label)
         self.lbl_pos = QLabel("位置 0.00s")
         self.lbl_pos.setMinimumWidth(150)
         bar.addWidget(self.lbl_pos)
@@ -207,25 +240,25 @@ class SongDetailDialogBase(QDialog):
 
         self.btn_resec = QPushButton("按 BPM 重新分段")
         self.btn_resec.setToolTip(
-            "用上面 BPM 框里的值重算能量段落（前奏/中段/drop/尾奏）。\n"
+            "用上面 BPM 框里的值重算能量段落（前奏/中段/Drop/尾奏）。\n"
             "只重算这一首，不重扫曲库；会同时把这个 BPM 记为手动值。\n"
             "自动 BPM 差半拍、或半速/倍速判错导致分段碎掉时点它。")
         self.btn_resec.clicked.connect(lambda: self._resegment_by_bpm(ask=True))
         bar.addWidget(self.btn_resec)
 
         if self.ENABLE_BUILD_UP:
-            self.btn_build = QPushButton("标记 Build Up 演出段")
+            self.btn_build = QPushButton(T("标记 Build Up 演出"))
             self.btn_build.setCheckable(True)
             self.btn_build.setToolTip(
                 "点一下后在波形上移动：洋红色 32 拍段落会跟随鼠标并吸附八拍线；\n"
                 "在波形上单击确定（一次只放一个）；要标多个就再点一次按钮；\n"
-                "双击已标记的段落可取消该段；点其他位置或 Esc 取消。\n只有手动标记的 Build Up 演出段，AutoVJ 才会演出这一段闪白。")
+                "双击已标记的段落可取消该段；点其他位置或 Esc 取消。\n只有带 Build Up 演出标记的段落才会触发所选效果。")
             self.btn_build.clicked.connect(self._toggle_build_up)
             bar.addWidget(self.btn_build)
             self.lbl_build_hint = QLabel("（双击标记可取消）")
             self.lbl_build_hint.setStyleSheet("color:#888;font-size:11px;")
             bar.addWidget(self.lbl_build_hint)
-            self.lbl_build = QLabel("Build Up 演出段：未标记")
+            self.lbl_build = QLabel(T("Build Up 演出：未标记"))
             self.lbl_build.setStyleSheet("color:#ff6ae6;")
             bar.addWidget(self.lbl_build)
         v.addLayout(bar)
@@ -806,6 +839,12 @@ class SongDetailDialogBase(QDialog):
         self._mark_dirty()
 
     # ---------------- 试听播放 ----------------
+    def _set_preview_volume(self, percent):
+        self.volume_label.setText(f"{percent}%")
+        if self._player is not None:
+            self._player.set_volume(percent)
+        self._preview_settings.setValue("volume_percent", percent)
+
     def _ensure_player(self):
         if self._player is not None:
             return self._player
@@ -816,6 +855,7 @@ class SongDetailDialogBase(QDialog):
             return None
         try:
             self._player = AudioPlayer()
+            self._player.set_volume(self.preview_volume.value())
         except Exception as e:                                   # noqa: BLE001
             self.lbl_pos.setText("无法播放：%s" % e)
             return None
@@ -1004,7 +1044,7 @@ class SongDetailDialogBase(QDialog):
         if ask:
             ret = QMessageBox.question(
                 self, "按 BPM 重新分段",
-                "按当前 BPM %.1f 重新计算这首歌的能量段落（前奏/中段/drop/尾奏）？\n\n"
+                "按当前 BPM %.1f 重新计算这首歌的能量段落（前奏/中段/Drop/尾奏）？\n\n"
                 "· 只重算这一首，不重扫曲库\n"
                 "· 这个 BPM 会一并记为手动值\n"
                 "· 手动编辑过的段落会被覆盖" % bpm,
@@ -1019,8 +1059,11 @@ class SongDetailDialogBase(QDialog):
 
         self._shutdown_audio()
         self._resec_close_pending = False
+        meta = self._meta or {}
         w = _ResegmentWorker(self.path, bpm, anchor,
-                             decode_fn=self._reseg_decode_fn(), parent=self)
+                             decode_fn=self._reseg_decode_fn(), parent=self,
+                             grid=self._grid, file_size=meta.get("file_size"),
+                             file_md5=meta.get("file_md5"))
         self._resec_worker = w
         w.done.connect(self._on_reseg_done)
         w.failed.connect(self._on_reseg_failed)
@@ -1124,24 +1167,24 @@ class SongDetailDialogBase(QDialog):
             return
         if not checked:
             self.wave.cancel_build_up()
-            self.btn_build.setText("标记 Build Up 演出段")
+            self.btn_build.setText(T("标记 Build Up 演出"))
             return
         if self.wave._beat_len() <= 0:
             self.btn_build.setChecked(False)
             QMessageBox.information(
-                self, "Build Up",
+                self, T("Build Up 演出"),
                 "这首歌还没有节拍网格，无法对齐八拍线。请先扫描分析。")
             return
         self.wave.begin_build_up(32)
-        self.btn_build.setText("点击波形确定…")
-        self.lbl_build.setText("Build Up 演出段：移动鼠标选起点，单击波形确定；Esc 取消")
+        self.btn_build.setText(T("点击波形确定…"))
+        self.lbl_build.setText(T("Build Up 演出：移动鼠标选起点，单击波形确定；Esc 取消"))
         self.lbl_build.setStyleSheet("color:#ffd166;")
 
     def _on_build_up_cancelled(self):
         if not self.ENABLE_BUILD_UP:
             return
         self.btn_build.setChecked(False)
-        self.btn_build.setText("标记 Build Up 演出段")
+        self.btn_build.setText(T("标记 Build Up 演出"))
         self._update_build_label()
 
     def _on_build_up_changed(self, bu):
@@ -1153,7 +1196,7 @@ class SongDetailDialogBase(QDialog):
         self._after_build_up_saved()
         self.wave.set_build_ups(lst)
         self.btn_build.setChecked(False)
-        self.btn_build.setText("标记 Build Up 演出段")
+        self.btn_build.setText(T("标记 Build Up 演出"))
         self._update_build_label()
 
     def _update_build_label(self):
@@ -1161,7 +1204,7 @@ class SongDetailDialogBase(QDialog):
             return
         lst = self.wave.build_ups()
         if not lst:
-            self.lbl_build.setText("Build Up 演出段：未标记")
+            self.lbl_build.setText(T("Build Up 演出：未标记"))
             self.lbl_build.setStyleSheet("color:#ff6ae6;")
             return
 
@@ -1171,11 +1214,11 @@ class SongDetailDialogBase(QDialog):
 
         if len(lst) == 1:
             bu = lst[0]
-            self.lbl_build.setText("Build Up 演出段：%s · %d拍"
-                                   % (_fmt_time(bu), int(bu.get("beats") or 32)))
+            self.lbl_build.setText(Tf("Build Up 演出：{} · {}拍",
+                                      _fmt_time(bu), int(bu.get("beats") or 32)))
         else:
-            self.lbl_build.setText("Build Up 演出段：%d 个标记（%s … %s）"
-                                   % (len(lst), _fmt_time(lst[0]), _fmt_time(lst[-1])))
+            self.lbl_build.setText(Tf("Build Up 演出：{} 个标记（{} … {}）",
+                                      len(lst), _fmt_time(lst[0]), _fmt_time(lst[-1])))
         self.lbl_build.setStyleSheet("color:#ff6ae6;")
 
     def eventFilter(self, obj, ev):
@@ -1186,7 +1229,7 @@ class SongDetailDialogBase(QDialog):
                         and obj is not self.wave and obj is not self.btn_build):
                     self.wave.cancel_build_up()
                     self.btn_build.setChecked(False)
-                    self.btn_build.setText("标记 Build Up 演出段")
+                    self.btn_build.setText(T("标记 Build Up 演出"))
             except Exception:                                    # noqa: BLE001
                 pass
         return super().eventFilter(obj, ev)
@@ -1197,7 +1240,7 @@ class SongDetailDialogBase(QDialog):
                 and self.wave.mode() == "buildup"):
             self.wave.cancel_build_up()
             self.btn_build.setChecked(False)
-            self.btn_build.setText("标记 Build Up 演出段")
+            self.btn_build.setText(T("标记 Build Up 演出"))
             ev.accept()
             return
         super().keyPressEvent(ev)

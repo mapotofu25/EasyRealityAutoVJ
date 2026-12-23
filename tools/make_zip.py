@@ -11,7 +11,7 @@
 
 包内容：
     EasyRealityAutoVJ/            整个 dist 目录（exe + _internal）
-    使用说明.txt / 使用说明_EN.txt   放在压缩包顶层，方便直接看到
+    使用说明.html / 使用说明.txt / 使用说明_EN.txt   放在压缩包顶层，方便直接看到
 """
 import os
 import shutil
@@ -40,11 +40,11 @@ def _is_cyndilib_junk(path):
             or "directshow" in low or "uwp" in low)
 
 
-# —— PySide6 里项目用不到的 Qt 模块 / 插件（2026-10-01 取证：src/ 只 import QtCore/QtGui/QtWidgets）——
+# 更新检查需要 QtNetwork、networkinformation 和 TLS 插件，必须随包保留。
 # 为什么要在「写包时跳过」而不是 build_exe 里 --exclude-module：
-#   这些 Qt6*.dll 是 **Qt 插件**（qsvgicon / qsvg / qpdf / qtvirtualkeyboard / tls …）的
+#   这些 Qt6*.dll 是 **Qt 插件**（qsvgicon / qsvg / qpdf / qtvirtualkeyboard）的
 #   **二进制依赖**，PyInstaller 会沿 PE 导入表自动跟随收进 dist；--exclude-module 只拦得住
-#   Python 绑定（如 QtNetwork.pyd），拦不住 DLL 本体。跳过的每一份都经「临时改名 + 冒烟 +
+#   Python 绑定（如 QtSvg.pyd），拦不住 DLL 本体。跳过的每一份都经「临时改名 + 冒烟 +
 #   界面渲染」实测确认用不到（tools/_qt_reach.md 有完整证据链）。
 _QT_UNUSED_TOP = {
     "qt6quick.dll", "qt6qml.dll", "qt6qmlmodels.dll", "qt6qmlmeta.dll",
@@ -52,12 +52,10 @@ _QT_UNUSED_TOP = {
     "qt6pdf.dll",                  # 仅 imageformats/qpdf.dll 用
     "qt6svg.dll",                  # 仅 qsvgicon / qsvg 插件用
     "qt6virtualkeyboard.dll",      # 仅 qtvirtualkeyboardplugin 用
-    "qt6network.dll",              # 仅 networkinformation / tls 插件用
     # ★ 2026-11-20.23：**不能再跳过 qt6opengl.dll** —— 输出窗口的 GPU 缩放用
     #   `PySide6.QtOpenGLWidgets.QOpenGLWidget`，Qt6OpenGLWidgets.dll 的 PE
     #   延迟加载依赖 Qt6OpenGL.dll。以前剔掉它 ⇒ 用户包里 import 失败 ⇒
     #   QOpenGLWidget=None ⇒ 启动即 TypeError（112010/112022 实测崩）。
-    "qtnetwork.pyd",               # 对应 Python 绑定
 }
 # 相对 PySide6/plugins/ 的 (插件类型目录, 文件名)
 _QT_UNUSED_PLUGINS = {
@@ -65,13 +63,7 @@ _QT_UNUSED_PLUGINS = {
     ("imageformats", "qpdf.dll"),
     ("imageformats", "qsvg.dll"),
     ("iconengines", "qsvgicon.dll"),
-    ("networkinformation", "qnetworklistmanager.dll"),
-    ("tls", "qcertonlybackend.dll"),
-    ("tls", "qopensslbackend.dll"),
-    ("tls", "qschannelbackend.dll"),
     # ★ 2026-10-01：TUIO 多点触控设备输入插件（触摸桌/交互墙用），桌面鼠标场景永不加载。
-    #   它 PE 硬依赖被跳过的 Qt6Network.dll —— 与其为它多带整条 Networking 链，
-    #   不如连它一起跳过（见 tools/_dep_audit.md 的悬空依赖审计）。
     ("generic", "qtuiotouchplugin.dll"),
 }
 
@@ -149,23 +141,13 @@ def main():
     #   slim_cyndilib() 保留着（手动需要时可以在允许删除的环境里调），主流程不再调它。
     print("cyndilib 无用文件：写包时跳过（dist 里不删）")
 
-    for m in MANUALS:
-        src = os.path.join(ROOT, m)
-        if os.path.exists(src):
-            shutil.copy(src, os.path.join(DIST, m))
-    # ★ 2026-11-08：**许可与署名必须随二进制一起分发** —— MIT 要求附许可全文，
-    #   NOTICE.md 里是第三方署名（VJVision / KVJ-KDJ / Genre Police AutoVJ / Beat This!）。
-    #   以前包里只有两份使用说明，用户拿到的 exe 找不到任何许可信息。
-    for m in LEGAL:
-        src = os.path.join(ROOT, m)
-        if os.path.exists(src):
-            shutil.copy(src, os.path.join(DIST, m))
-    # 旧版只有中文说明，dist 里可能残留 → 不在本次清单里的说明文件一并进包（顶层）
-    # 注意：只认「使用说明*」+ 许可文件，其它 txt（更新内容等）一律不进包
-    top_files = [f for f in os.listdir(DIST)
-                 if os.path.isfile(os.path.join(DIST, f))
-                 and ((f.lower().endswith(".txt") and "使用说明" in f)
-                      or f in LEGAL)]
+    # 2026-12-18：说明/许可只在压缩包顶层放一份；不再复制进 dist 的
+    # EasyRealityAutoVJ/ 子目录，避免解压后出现「外面一份、点进去又一份」。
+    top_sources = []
+    for name in ("使用说明.html", "使用说明.txt", "使用说明_EN.txt", "LICENSE", "NOTICE.md"):
+        src = os.path.join(ROOT, name)
+        if os.path.isfile(src):
+            top_sources.append((src, name))
 
     n = 0
     skipped = 0
@@ -189,10 +171,17 @@ def main():
                     qt_skipped += 1
                     continue
                 rel = os.path.relpath(p, os.path.dirname(DIST))   # 保留 EasyRealityAutoVJ/ 前缀
+                # 旧 dist 可能残留说明/许可：不进子目录，顶层只写一份
+                if (root == DIST and f in (
+                        "使用说明.html", "使用说明.txt", "使用说明_EN.txt",
+                        "LICENSE", "NOTICE.md")):
+                    skipped += 1
+                    continue
                 z.write(p, rel)
                 n += 1
-        for f in top_files:
-            z.write(os.path.join(DIST, f), f)
+        # 离线网页内嵌所有截图；所有说明/许可只在包顶层写一份。
+        for src, name in top_sources:
+            z.write(src, name)
             n += 1
     print(f"完成：{zip_path}")
     print(f"      {n} 条目 / {os.path.getsize(zip_path) / 1048576:.1f} MB / 用时 {time.time() - t0:.0f}s"

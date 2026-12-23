@@ -43,7 +43,7 @@ class MusicWorkflowController:
             pass
 
     def import_erlib_package(self):
-        """导入 erlib 导出的曲库分析包（`.eravjlib`）——
+        """导入 Easy Reality Library 导出的曲库分析包（`.eravjlib`）——
         别的机器（DJ 机）扫好的**曲风 / 封面 / 指纹 / 离线节拍网格**。
 
         ⚠ 包**不含音频**：演出机不需要有这些歌的文件 —— 靠**指纹**认出来即可。
@@ -57,7 +57,7 @@ class MusicWorkflowController:
         win = self.win
         p, _ = QFileDialog.getOpenFileName(
             win, "选择曲库分析包（.eravjlib）", "",
-            "erlib 分析包 (*.eravjlib);;所有文件 (*)")
+            "Easy Reality Library 分析包 (*.eravjlib);;所有文件 (*)")
         if not p:
             return
         th = getattr(win, "_erlib_imp", None)
@@ -237,7 +237,7 @@ class MusicWorkflowController:
                 _ver_txt = ""
             _lines.append(
                 "· 节拍网格：%d 首来自旧算法%s，BPM 可能偏差 → "
-                "建议用新版 ERLIB 重新导出，或在详情页手改 BPM"
+                "建议用新版 Easy Reality Library 重新导出，或在详情页手改 BPM"
                 % (n_grid_stale, _ver_txt))
         _lines.append("· 本机累计导入：%d 首" % n_now)
         _lines.append("")
@@ -258,7 +258,7 @@ class MusicWorkflowController:
         QMessageBox.warning(win, T("导入曲库分析包"),
                             "导入失败：\n%s\n\n"
                             "常见原因：包的指纹算法版本与本机不一致"
-                            "（用新版 erlib 重新导出即可）。" % msg)
+                            "（用新版 Easy Reality Library 重新导出即可）。" % msg)
 
     def import_music_dir(self):
         win = self.win
@@ -344,6 +344,8 @@ class MusicWorkflowController:
         """扫描线程结束（正常或异常）⇒ 放开重入守卫并丢弃旧波形缓存。"""
         win = self.win
         win._scan_pending = False
+        if getattr(win, "_closing", False):
+            return
         try:
             win.music_bar.hide()
         except Exception:                                      # noqa: BLE001
@@ -358,6 +360,17 @@ class MusicWorkflowController:
                 panel.invalidate_wave_cache()
         except Exception:                                      # noqa: BLE001
             pass
+
+        dlg = getattr(win, "music_dialog", None)
+        if dlg is not None:
+            dlg.progress.hide()
+            dlg.refresh()
+            win._init_recognizer()
+        summary = getattr(getattr(win, "_music_scan", None), "scan_summary", None)
+        if summary is not None:
+            QMessageBox.information(
+                win, T("曲库扫描完成"),
+                Tf("本次成功扫描 {} 首，其中 {} 首带有 Build Up 演出标记。", *summary))
 
     def scan_music(self, force=False):
         win = self.win
@@ -393,15 +406,13 @@ class MusicWorkflowController:
             dlg.progress.show()
             dlg.progress.setRange(0, 1)
             dlg.progress.setValue(0)
-            win._music_scan.finished.connect(
-                lambda: (dlg.progress.hide(), dlg.refresh(), win._init_recognizer()))
         # ★ 2026-10-29 用户要求：「扫到相同音乐（名字或指纹相似）时给个弹窗，
         #   对比选择是留着还是删掉一个」。
         #   放在扫描**结束之后**统一查一遍，而不是扫到哪首就弹哪首 ——
         #   扫描是并行的，逐首弹会连着炸出好几个窗口，而且那时别的歌还没入库、
         #   时长/指纹都还取不到。扫完再查一次既完整又不打扰。
         win._music_scan.finished.connect(
-            lambda: win.find_duplicate_music(auto=True))
+            lambda: not getattr(win, '_closing', False) and win.find_duplicate_music(auto=True))
         try:
             win._music_scan.start()
         except Exception:                                          # noqa: BLE001
@@ -482,8 +493,6 @@ class MusicWorkflowController:
         if dlg:
             dlg.progress.show()
             dlg.progress.setRange(0, 1)
-            win._music_scan.finished.connect(
-                lambda: (dlg.progress.hide(), dlg.refresh(), win._init_recognizer()))
         try:
             win._music_scan.start()
         except Exception:                                          # noqa: BLE001
@@ -636,7 +645,7 @@ class MusicWorkflowController:
         """
         win = self.win
         # 计时：现场「点清除后卡死」（2026-10-30 02:06）就是这段慢到 3 分钟。
-        # 现在 `purge_except` 改成重建表（实测 0.16 秒 / 146 万行），但**留着这行日志**：
+        #
         # 库规模是用户环境变量，下次变慢要能一眼看到是哪一步。
         _t_all = time.perf_counter()
         # ★★★ 白名单必须在**动 `music_meta` 之前**算：四级反查要用里面的
@@ -701,7 +710,7 @@ class MusicWorkflowController:
         except Exception as _e:                                  # noqa: BLE001
             print("[曲库] 清除后重建识别器失败：%s: %s" % (type(_e).__name__, _e))
         _dt = time.perf_counter() - _t_all
-        # 阈值 5 秒：重建表要"搬保留的行 + 重建两个索引"，259 万行的真实库实测 3.98 秒
+        #
         # （146 万行时 1.9 秒）⇒ 按库规模正常增长，不该报"偏慢"。超过 5 秒才值得看。
         print("[曲库] 清除分析数据完成：%.2f 秒%s"
               % (_dt, "  ⚠ 偏慢，检查库规模/磁盘" if _dt > 5.0 else ""))

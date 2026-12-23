@@ -142,13 +142,13 @@ def test_frame_by_frame_transition():
 # E1：回滞
 # --------------------------------------------------------------------------
 def test_hysteresis_no_flip():
-    te = _track(bpm=0.0)                       # 退化：回滞=0.05s，大跳变=2.0s
+    te = _track(bpm=0.0)                       # 退化：回滞=0.15s，大跳变=8.0s
     te.composition.layers.append(_layer("L1", 0, [
         _item("i1", "c1", 0.0, trans_in="cut", trans_out="cut"),
         _item("i2", "c2", 10.0, trans_in="cut", trans_out="cut"),
     ]))
     rt = tl.CueRuntime(_sheet(te), te, _paths("c1", "c2"))
-    assert abs(rt.hyst - 0.05) < 1e-9 and abs(rt.jump - 2.0) < 1e-9, (rt.hyst, rt.jump)
+    assert abs(rt.hyst - 0.15) < 1e-9 and abs(rt.jump - 8.0) < 1e-9, (rt.hyst, rt.jump)
 
     # 单调推进到边界
     p = 0.0
@@ -160,15 +160,16 @@ def test_hysteresis_no_flip():
     for k in range(50):
         pos = 10.0 + (-0.01 if k % 2 else 0.01)
         st = {s.lyr_id: s for s in rt.update(pos)}["L1"]
-        assert not rt.jumped, "±0.01s 抖动（< 回滞 0.05s）不应判为跳转 @%.3f" % pos
+        assert not rt.jumped, "±0.01s 抖动（< 回滞 0.15s）不应判为跳转 @%.3f" % pos
         seq.append(st.item_id)
     assert len(set(seq)) == 1 and seq[0] == "i2", seq
     print("  ✓ E1 回滞：边界 ±0.01s 抖动 50 次，item 恒为 i2、未误判跳转")
 
-    # 回滞是有界的：退到 9.90s（超出 0.05s 回滞窗）应回到 i1
+    # 回滞是有界的：退到 9.80s（超出 0.15s 回滞窗）应回到 i1
     rt2 = tl.CueRuntime(_sheet(te), te, _paths("c1", "c2"))
-    assert {s.lyr_id: s for s in rt2.update(9.90)}["L1"].item_id == "i1"
-    print("  ✓ E1 回滞有界：9.90s（超窗）正确回落 i1")
+    assert {s.lyr_id: s for s in rt2.update(9.90)}["L1"].item_id == "i2"
+    assert {s.lyr_id: s for s in rt2.update(9.80)}["L1"].item_id == "i1"
+    print("  ✓ E1 回滞有界：9.80s（超窗）正确回落 i1")
 
 
 # --------------------------------------------------------------------------

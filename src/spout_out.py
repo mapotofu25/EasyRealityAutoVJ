@@ -23,7 +23,7 @@
   · 渲染线程只做一次 `bytearray(...)` 拷贝（实测 720p ≈ 1.7ms，max 2.8ms）。
     ⚠ 绝不能用 `bytes(...)`：`sendImage` 的形参要求**可写** buffer（同 NDI 的
       `BufferError: Object is not writable` 坑）。
-  · 队列只留**最新一帧**（`maxsize=1`）：发送线程慢的时候丢旧帧，绝不排队积压。
+  · 队列最多保留两帧：发送线程慢的时候丢旧帧，绝不排队积压。
   · 发送线程里的异常只记录、不抛出，由 `last_error()` 交给引擎走既有的
     退避重试（`_output_fail`），**绝不永久停**。
 """
@@ -38,16 +38,126 @@ except Exception:                                              # noqa: BLE001
     QImage = None
 
 
+class _TextureUpload:
+    """Stage one BGRA frame on the sender's private GL context before playout."""
+    def __init__(self):
+        import ctypes as ct
+        self._gl = gl = ct.WinDLL("opengl32")
+        self._id = ct.c_uint()
+        self._size = None
+        gl.glGenTextures(1, ct.byref(self._id))
+        if not self._id.value:
+            raise RuntimeError("OpenGL texture allocation failed")
+        gl.glBindTexture(0x0DE1, self._id)  # GL_TEXTURE_2D
+        for param in (0x2800, 0x2801):  # MAG/MIN_FILTER
+            gl.glTexParameteri(0x0DE1, param, 0x2601)  # LINEAR
+        gl.glBindTexture(0x0DE1, 0)
+
+    def prepare(self, buf, w, h):
+        import ctypes as ct
+        import numpy as np
+        gl = self._gl
+        pixels = np.frombuffer(buf, dtype=np.uint8, count=w*h*4)
+        address = ct.c_void_p(pixels.ctypes.data)
+        gl.glBindTexture(0x0DE1, self._id)
+        try:
+            # BGRA / UNSIGNED_BYTE, no channel swap or row reversal on CPU.
+            if self._size != (w, h):
+                gl.glTexImage2D(0x0DE1, 0, 0x8058, w, h, 0, 0x80E1, 0x1401, address)
+                self._size = w, h
+            else:
+                gl.glTexSubImage2D(0x0DE1, 0, 0, 0, w, h, 0x80E1, 0x1401, address)
+        finally:
+            gl.glBindTexture(0x0DE1, 0)
+        gl.glFlush()
+        if gl.glGetError():
+            raise RuntimeError("Spout texture upload failed")
+
+    def send(self, sender, width, height):
+        return sender.sendTexture(self._id.value, 0x0DE1, width, height, False, 0)
+
+    def close(self):
+        import ctypes as ct
+        self._gl.glDeleteTextures(1, ct.byref(self._id))
+
+
+class _FrameClock:
+    """A bounded playout delay for real frames. Reset phase after a stall."""
+    def __init__(self, live=False):
+        self.live = live
+        self._dry = 0
+        self.deadline = self.period = self.last_start = 0.0
+
+    def sent(self, started, completed):
+        self.last_start = started
+        if self.live and self.period == 1 / 30:
+            # A blocked SDK call may return after the next frame is due.
+            # Keep at least 0.55 periods after completion for a 60 Hz receiver.
+            self.last_start = max(started, completed - .20 * self.period)
+
+    def delay(self, now, fps, *, backlog=False):
+        try:
+            fps = float(fps or 0)
+        except (ValueError, TypeError):
+            fps = 0
+        if not 1 <= fps <= 120:
+            self.period = 0.0
+            return 0.0
+        period = 1.0 / fps
+        live30 = self.live and fps == 30
+        restart = period != self.period or now - self.last_start > 3 * period
+        if period != self.period:
+            # At 30 Hz leave half a period for upload / GPU scheduling jitter.
+            # The two-slot queue can hold the next frame without an overflow.
+            self.deadline = now + (1.5 * period if live30 else min(period, 1 / 30))
+            self.period = period
+            self.last_start = now - period
+        elif now > self.deadline + 3 * period:
+            # Re-prime after the render processes finish starting up. With
+            # exactly matched clocks an empty queue never refills on its own.
+            # With a backlog the next frame is already available. Another
+            # 50 ms hold would unnecessarily overflow the two-slot queue.
+            self.deadline = now + (1.5 * period if live30 and not backlog else 0.)
+            # The ideal deadline can fall behind cumulatively even when the
+            # previous actual send is recent. Keep its spacing guard in that case.
+            if restart or not live30:
+                self.last_start = now - period
+        # A skipped render can shift arrivals by one or two whole periods
+        # without triggering the long-gap reset. With matched clocks the
+        # sender would then run empty indefinitely. Refill only after six
+        # late arrivals, never while draining queued frames or a slow SDK.
+        if (live30 and not restart and not backlog and now - self.last_start > .010
+                and self.deadline - now < .017):
+            self._dry += 1
+            if self._dry == 6:
+                self.deadline = now + .040
+                self._dry = 0
+        else:
+            self._dry = 0
+        # Recover short slips gradually, with real frames only. Never empty
+        # the queue in a burst when two jobs arrive together after a stall.
+        target = max(self.deadline, self.last_start + .75 * period)
+        if live30 and not restart:
+            # Recover lost buffering over several real frames. A fresh 50 ms
+            # hold after a short gap doubles the stall. Leave 10 ms for the
+            # scheduler and SDK within a 50 ms inter-frame budget.
+            target = min(target, self.last_start + .040)
+        self.last_start = max(now, target)
+        self.deadline += period
+        return self.last_start - now
+
+
 class SpoutOut:
     """Spout 发送端。`send()` 可在渲染线程安全调用（只拷贝+入队）。"""
 
     def __init__(self, name="EasyRealityAutoVJ"):
         self.name = str(name or "EasyRealityAutoVJ")
-        self._q = queue.Queue(maxsize=1)
+        self._q = queue.Queue(maxsize=2)
         self._dead = False
         self._thr = None
         self._lock = threading.Lock()
         self._err = None            # 最近一次发送线程异常（None = 正常）
+        self.send_fps = None
         self._sent = 0              # 成功提交帧数（诊断用）
         self._longest_ms = 0.0      # 单帧 sendImage 最长耗时（诊断用）
         self._size = (0, 0)
@@ -169,6 +279,8 @@ class SpoutOut:
         except queue.Full:
             try:
                 old = self._q.get_nowait()
+                if old is not None:
+                    self.dropped += 1
                 if old is not None and not (QImage is not None
                                             and isinstance(old[0], QImage)):
                     with self._lock:
@@ -178,6 +290,7 @@ class SpoutOut:
             try:
                 self._q.put_nowait((buf, w, h))
             except queue.Full:
+                self.dropped += 1
                 with self._lock:
                     self._free.append(buf)
         return True
@@ -195,9 +308,9 @@ class SpoutOut:
             ② 拷进发送缓冲（1080p ~1.4ms）
           多一路 NDI 又各做一遍，两路合计 ~5ms/帧，正好把 30fps 顶到 20fps。
           现在引擎只做**一次**私有快照，NDI / Spout **共用同一张 QImage**；
-          发送线程直接读它的 `bits()`（只读，不修改），渲染线程零拷贝入队。
+          发送线程直接读它的 `constBits()`（只读，不修改），渲染线程零拷贝入队。
 
-        ⚠ 调用方必须保证 `img` 之后不再被修改（引擎传的是私有 copy / 转换结果）。
+        Qt 画布用隐式共享快照，外部缓冲仍须由调用方保证发送期间不被覆写。
         """
         if self._dead:
             with self._lock:
@@ -212,19 +325,21 @@ class SpoutOut:
             self._size = (w, h)
             self.start()
             try:
-                self._q.put_nowait((img, w, h))
+                self._q.put_nowait((QImage(img), w, h))
             except queue.Full:
                 try:
                     old = self._q.get_nowait()
+                    if old is not None:
+                        self.dropped += 1
                     if old is not None and not isinstance(old[0], QImage):
                         with self._lock:
                             self._free.append(old[0])
                 except queue.Empty:
                     pass
                 try:
-                    self._q.put_nowait((img, w, h))
+                    self._q.put_nowait((QImage(img), w, h))
                 except queue.Full:
-                    pass
+                    self.dropped += 1
             return True
         except Exception as e:                                     # noqa: BLE001
             with self._lock:
@@ -252,12 +367,23 @@ class SpoutOut:
             with self._lock:
                 self._err = "SpoutGL 不可导入：%s" % traceback.format_exc(limit=1)
             return
-        s = None
+        s = upload = None
         try:
             s = SpoutSender()
             s.setSenderName(self.name)
             # ★ createOpenGL 必须在本线程：GL 上下文线程绑定（实测专用线程可行）
             s.createOpenGL()
+            # Match the renderer's Windows thread priority while the show is
+            # active. No busy wait and no process-wide or realtime priority.
+            from output_thread_priority import set_current_priority
+            set_current_priority(2)
+            if hasattr(s, "sendTexture") and self.send_fps == 30:
+                try:
+                    upload = _TextureUpload()
+                except (AttributeError, OSError, RuntimeError):
+                    pass
+            clock = _FrameClock(live=True)
+            failed = 0
             while not self._dead:
                 try:
                     item = self._q.get(timeout=0.2)
@@ -265,19 +391,42 @@ class SpoutOut:
                     continue
                 if item is None:
                     break
+                # Absorb producer jitter in the sender, never block the renderer.
+                # Each deadline consumes a real frame; never replay stale images.
+                now = time.perf_counter()
+                deadline = now + clock.delay(now, self.send_fps, backlog=not self._q.empty())
                 buf, w, h = item
                 is_img = QImage is not None and isinstance(buf, QImage)
-                t0 = time.perf_counter()
                 try:
+                    pixels = buf
                     if is_img:
                         img = buf
                         if img.format() == QImage.Format_ARGB32:
-                            img = img.convertToFormat(
-                                QImage.Format_ARGB32_Premultiplied)
-                        s.sendImage(memoryview(img.bits()), int(w), int(h),
-                                    GL_BGRA_EXT, False, 0)
-                    else:
-                        s.sendImage(buf, w, h, GL_BGRA_EXT, False, 0)
+                            img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+                        pixels = memoryview(img.constBits())
+                    if upload is not None:
+                        try:
+                            upload.prepare(pixels, w, h)
+                        except Exception:
+                            upload.close()
+                            upload = None
+                    delay = deadline - time.perf_counter()
+                    if delay > 0:
+                        time.sleep(delay)
+                    if self._dead:
+                        break
+                    t0 = time.perf_counter()
+                    if upload is not None:
+                        try:
+                            sent = upload.send(s, w, h)
+                        except Exception:
+                            sent = False
+                        if sent is False:
+                            upload.close()
+                            upload = None
+                    if upload is None:
+                        sent = s.sendImage(pixels, int(w), int(h), GL_BGRA_EXT, False, 0)
+                    pixels = None
                 finally:
                     # 缓冲交还给渲染线程复用（限制上限，分辨率切换时旧尺寸自然淘汰）
                     # QImage 快照不归池管：发送线程用完直接丢引用即可。
@@ -285,8 +434,21 @@ class SpoutOut:
                         with self._lock:
                             if len(self._free) < self._buf_max:
                                 self._free.append(buf)
-                dt = (time.perf_counter() - t0) * 1000
+                # Release pooled QImage references before waiting on the next deadline.
+                item = img = buf = None
+                completed = time.perf_counter()
+                clock.sent(t0, completed)
+                dt = (completed - t0) * 1000
+                if sent is False:
+                    # Creating/resizing a shared texture can take multiple calls.
+                    # Keep the GL context alive and never count a rejected frame.
+                    failed += 1
+                    if failed < 8:
+                        continue
+                    raise RuntimeError("Spout sendImage failed on eight consecutive frames")
+                failed = 0
                 with self._lock:
+                    self._err = ""
                     self._sent += 1
                     if dt > self._longest_ms:
                         self._longest_ms = dt
@@ -294,6 +456,11 @@ class SpoutOut:
             with self._lock:
                 self._err = traceback.format_exc()
         finally:
+            if upload is not None:
+                try:
+                    upload.close()
+                except Exception:
+                    pass
             if s is not None:
                 try:
                     s.releaseSender()

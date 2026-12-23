@@ -1,0 +1,10 @@
+PySide6-Essentials==6.11.2
+numpy==2.5.3
+sounddevice==0.5.3
+soundfile==0.14.0
+mutagen==1.48.1
+Pillow==12.3.0
+onnxruntime==1.30.0 ; platform_machine == "arm64"
+onnxruntime==1.23.2 ; platform_machine == "x86_64"
+pyinstaller==6.16.0
+pyinstaller-hooks-contrib==2026.11

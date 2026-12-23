@@ -129,11 +129,12 @@ class AudioTrack:
         尚未读到流信息时为 0，调用方用 `sr or 默认值` 兜底）。
     """
 
-    def __init__(self, path, samplerate=SR, channels=2):
+    def __init__(self, path, samplerate=SR, channels=2, *, preserve_mono=False):
         self.path = str(path or "")
         # `None`（或非正数）= 保持源原生率；否则强制重采样到该率。0 表示"尚未确定"。
         self._want_sr = _normalize_want_sr(samplerate)
         self._sr = self._want_sr
+        self._preserve_mono = preserve_mono
         self._ch = int(channels)
         self._buf = None                 # (channels, frames) float32
         self.error = ""
@@ -167,21 +168,25 @@ class AudioTrack:
                     native = 0
                 rate = self._want_sr or native or SR
                 self._sr = int(rate)
-                # 统一成 fltp（planar float32）/ 立体声；`rate` 与源相同则不改率（等同直通）。
-                res = av.AudioResampler(format="fltp", layout="stereo", rate=self._sr)
+                # 指纹扫描要与 AVJ 直接读取单声道的振幅一致。播放仍固定转为立体声。
+                mono = self._preserve_mono and st.codec_context.channels == 1
+                if mono:
+                    self._ch = 1
+                res = av.AudioResampler(format="fltp", layout="mono" if mono else "stereo",
+                                        rate=self._sr)
                 chunks = []
                 for frame in c.decode(st):
                     for fr in res.resample(frame):
-                        arr = fr.to_ndarray()          # fltp stereo → (2, N) float32
+                        arr = fr.to_ndarray()          # fltp → (channels, frames)
                         if arr.ndim == 1:
-                            arr = np.stack([arr, arr], axis=0)
+                            arr = arr[None, :] if mono else np.stack([arr, arr], axis=0)
                         chunks.append(np.asarray(arr, dtype=np.float32))
                 # flush 重采样器里残留的样本
                 try:
                     for fr in res.resample(None):
                         arr = fr.to_ndarray()
                         if arr.ndim == 1:
-                            arr = np.stack([arr, arr], axis=0)
+                            arr = arr[None, :] if mono else np.stack([arr, arr], axis=0)
                         chunks.append(np.asarray(arr, dtype=np.float32))
                 except Exception:                                # noqa: BLE001
                     pass

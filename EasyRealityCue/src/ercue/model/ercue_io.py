@@ -44,6 +44,7 @@ import time
 import zipfile
 from typing import Optional
 
+from .. import PRODUCT_NAME
 from . import fp_pack, units
 from .units import to_float as _f
 from .cuesheet import (
@@ -80,7 +81,7 @@ def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def _sha256_file(path, chunk=1 << 20) -> str:
+def _sha256_file(path, chunk=1 << 20, progress=None) -> str:
     import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -89,6 +90,8 @@ def _sha256_file(path, chunk=1 << 20) -> str:
             if not b:
                 break
             h.update(b)
+            if progress:
+                progress()
     return h.hexdigest()
 
 
@@ -256,7 +259,7 @@ def check_media(sheet: CueSheet, media_dir) -> tuple:
     return sheet.check_media(media_dir)
 
 
-def capability_report(sheet: CueSheet, app_version: str = "", media_dir=None, *, missing_media=None) -> tuple:
+def capability_report(sheet: CueSheet, app_version: str = "", media_dir=None) -> tuple:
     """返回 `(warnings: list[str], missing: list[str])`。
 
     **四条提示按顺序、文案原文**（规格书 §3.2，顺序也不能变）：
@@ -276,10 +279,8 @@ def capability_report(sheet: CueSheet, app_version: str = "", media_dir=None, *,
     unknown = [f for f in (sheet.requires_features or []) if f not in SUPPORTED_FEATURES]
     if unknown:
         warn.append("这张码表用到以下本版没有的能力，将被忽略：%s" % "、".join(sorted(unknown)))
-    miss = missing_media
-    if miss is None:
-        miss, _present = (check_media(sheet, media_dir) if media_dir is not None
-                          else ([m.name for m in sheet.media], {}))
+    miss, _present = (check_media(sheet, media_dir) if media_dir is not None
+                      else ([m.name for m in sheet.media], {}))
     if miss:
         warn.append("有 %d 个素材没找到。" % len(miss))
     return warn, miss
@@ -321,29 +322,39 @@ def load(path, media_dir=None) -> tuple:
     except Exception as e:                                    # noqa: BLE001
         raise ValueError("码表内容不是合法 JSON：%s" % e)
     sheet = sheet_from_file_dict(d)
-    embedded_media = extract_media(path, embed_dir) if embed_dir and os.path.isdir(embed_dir) else {}
     md = media_dir if media_dir is not None else (
         embed_dir if embed_dir and os.path.isdir(embed_dir) else None)
-    missing, present = check_media(sheet, md if md != embed_dir else None)
-    for media in sheet.media:
-        if media.name in embedded_media:
-            present[media.clip_id] = embedded_media[media.name]
-            if media.name in missing:
-                missing.remove(media.name)
+    missing, present = check_media(sheet, md)
     # load 阶段不知道 app_version（调用方持有），第 2 条告警由调用方再跑 capability_report。
-    warn, miss = capability_report(sheet, app_version="", media_dir=md, missing_media=missing)
+    warn, miss = capability_report(sheet, app_version="", media_dir=md)
     return sheet, {"warnings": warn, "missing_media": miss, "present_media": present,
                    "embedded": bool(embed_dir and os.path.isdir(embed_dir))}
 
 
-def extract_media(pkg_path, dest_dir):
-    """Extract current embedded members, retaining only verified cache hits."""
-    from .cue_media_cache import extract_cached
-    return extract_cached(pkg_path, dest_dir)
+def extract_media(pkg_path, dest_dir) -> dict:
+    """把包内 `media/` 解到 `dest_dir`，返回 `{basename: path}`。"""
+    out = {}
+    os.makedirs(dest_dir, exist_ok=True)
+    with zipfile.ZipFile(pkg_path) as z:
+        for n in z.namelist():
+            if not n.startswith(MEDIA_DIR + "/") or n.endswith("/"):
+                continue
+            base = os.path.basename(n)
+            if not base:
+                continue
+            dst = os.path.join(dest_dir, base)
+            with z.open(n) as src, open(dst, "wb") as f:
+                while True:
+                    b = src.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b)
+            out[base] = dst
+    return out
 
 
 def save(sheet: CueSheet, path, media_paths=None, embed=False,
-         app_version="", generator=None, thumbs=None, fp_packs=None) -> str:
+         app_version="", generator=None, thumbs=None, fp_packs=None, progress=None, stats=None) -> str:
     """写 `.ercue`。
 
     `media_paths`: `{clip_id: 磁盘路径}`，用于内嵌与 sha256 计算。
@@ -364,7 +375,7 @@ def save(sheet: CueSheet, path, media_paths=None, embed=False,
     """
     sheet.recompute_features()
     t = sheet_to_file_dict(sheet)
-    t["generator"] = dict(generator or {"tool": "EasyRealityCue", "version": app_version})
+    t["generator"] = dict(generator or {"tool": PRODUCT_NAME, "version": app_version})
     # ★★ 2026-10-18 修复：`min_app_version` 写的是**演出端最低版本**，以前错填了编排端
     #   自己的构建号 ⇒ 演出端拿它自己的构建号去比，永远差一格 ⇒ 每次导入都误报
     #   「这张码表要求 X 以上版本（当前 X-1）」（真实用户截图）。
@@ -377,30 +388,47 @@ def save(sheet: CueSheet, path, media_paths=None, embed=False,
     # ★ 2026-10-19 审计修复：先把 embedded 一律置 False，只有"文件确实在、且本次真的写进包"
     #   才置 True。旧写法只在文件存在时改它 ⇒ 文件丢失/旧包会把 model 里的 True 原样带出去，
     #   演出端据此以为素材已内嵌（找不到文件也不报警）。
-    for _m in t["media"]:
-        _m["embedded"] = False
-    for m in t["media"]:
-        p = media_paths.get(m["clip_id"])
-        if p and os.path.isfile(p):
-            if not m.get("sha256"):
-                m["sha256"] = _sha256_file(p)
-            if not m.get("name"):
-                m["name"] = os.path.basename(p)
-            m["embedded"] = bool(embed)
-            m["_src"] = p                          # 仅本次写包用，不写进 json
-
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    # ★ 2026-11-18：先写临时文件再原子替换 —— 直接 `ZipFile(path,"w")` 会在
-    #   打开瞬间截断旧包；导出中途失败/磁盘满/进程崩溃 ⇒ 用户的旧码表也没了。
-    tmp_path = "%s.tmp.%d" % (path, os.getpid())
-    with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        if embed:
-            for m in t["media"]:
-                p = m.pop("_src", None)
-                if p and os.path.isfile(p):
-                    z.write(p, "%s/%s" % (MEDIA_DIR, m["name"]))
-        for m in t["media"]:
-            m.pop("_src", None)
+    import tempfile
+    import hashlib
+    from contextlib import ExitStack
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    with ExitStack() as stack:
+        fd, tmp_path = tempfile.mkstemp(dir=folder, suffix=".ercue.tmp")
+        os.close(fd)
+        stack.callback(lambda: os.path.exists(tmp_path) and os.remove(tmp_path))
+        z = stack.enter_context(zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6))
+        names = set()
+        for i, m in enumerate(t["media"]):
+            m["embedded"] = False
+            p = media_paths.get(m["clip_id"])
+            if not p or not os.path.isfile(p):
+                continue
+            name = m["name"] = m.get("name") or os.path.basename(p)
+            if name.casefold() in names:
+                raise ValueError("重复的素材文件名，请先重命名：" + name)
+            names.add(name.casefold())
+            def tick():
+                if progress:
+                    progress(i, len(t["media"]) + 1, name)
+            tick()
+            if embed:
+                digest = hashlib.sha256()
+                entry = zipfile.ZipInfo(MEDIA_DIR + "/" + name)
+                entry.compress_type = zipfile.ZIP_STORED
+                size = os.path.getsize(p)
+                entry.file_size = size
+                with open(p, "rb") as src, z.open(entry, "w", force_zip64=size >= zipfile.ZIP64_LIMIT) as dst:
+                    for block in iter(lambda: src.read(1024 * 1024), b""):
+                        digest.update(block)
+                        dst.write(block)
+                        tick()
+                m["sha256"] = digest.hexdigest()
+                m["embedded"] = True
+            else:
+                m["sha256"] = _sha256_file(p, progress=tick)
+        if progress:
+            progress(len(t["media"]), len(t["media"]) + 1, JSON_NAME)
         z.writestr(JSON_NAME, json.dumps(t, ensure_ascii=False, indent=1))
         # ★ 缩略图（可选，向后兼容的新增）：`thumbs/<clip_id>.png`。
         #   ⚠ 分隔符硬编码 `/`（绝不用 os.sep —— Windows 会写成 `\`，演出端解不出来）。
@@ -422,14 +450,12 @@ def save(sheet: CueSheet, path, media_paths=None, embed=False,
             if not name:
                 continue
             z.writestr(name, bytes(blob))
-    try:
+        z.close()
+        if progress:
+            progress(1, 1, os.path.basename(path))
         os.replace(tmp_path, path)
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
+        if stats is not None:
+            stats["embedded"] = sum(bool(m["embedded"]) for m in t["media"])
     return path
 
 

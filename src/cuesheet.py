@@ -6,9 +6,9 @@
 
 核心约定（别改）：
   · **逐曲码表**：一首歌一份编排（`TrackEntry`），不做"整场一条长轴"。
-  · **位置主坐标是"拍"**（`CueItem.at_beats`），`at_sec` 只是冗余备份。
-    变速不改变拍/相位，只改变秒 —— 所以存拍天然免疫变速。
-    ⇒ 演出端与位置源（指纹给的歌内秒 → 拍）**同一坐标系**，不再二次换算。
+  · 读包时按字段是否存在决定起止时间。优先读取 at_sec 和 end_sec，再按曲目 BPM
+    换算为运行时拍坐标。0 秒是合法起点，end_sec 为 None 表示没有固定终点。
+    缺少对应秒字段的旧包才读取 at_beats 或 end_beats。演出时按拍比较位置。
   · **`.ercue` = zip 容器**：`cuesheet.json`（必需）+ `media/`（可选内嵌素材）
     + `thumbs/`（可选缩略图，`thumbs/<clip_id>.png`，老包没有 ⇒ 当"无缩略图"）。
     ⚠ `thumbs/` 是**向后兼容的可选新增**：缺它不报错、不影响导入与播放，
@@ -157,7 +157,7 @@ class CueItem:
     item_id: str = ""
     clip_id: str = ""                 # 指向 sheet.media
     at_beats: float = 0.0             # ★ 主坐标：相对曲首的拍数（不减任何 anchor）
-    at_sec: float = 0.0               # 冗余（读包时按 at_beats 重算，与 Cue 端一致）
+    at_sec: float = 0.0               # 读包时优先取秒；旧包缺此键才由拍换算
     end_beats: float | None = None    # None = 直到本层下一个 item / 曲终
     src_in_sec: float = 0.0           # ★ 只取素材的一段：入点（秒）
     src_out_sec: float | None = None  # 出点；None = 到素材末尾；到点冻结最后一帧
@@ -510,7 +510,7 @@ class CueSheet:
 # 序列化（文件形态 = 拍主坐标）
 # ==========================================================================
 def _item_to_dict(it, bpm=0.0):
-    """文件 item（拍主坐标）。`at_sec` 按主坐标重算 ⇒ 与 Cue 端写出的冗余值同值。"""
+    """AVJ 序列化运行时对象时，由拍坐标生成写入包中的起始秒数。"""
     return {
         "item_id": it.item_id, "clip_id": it.clip_id,
         "at_beats": _f(it.at_beats),
@@ -768,12 +768,13 @@ def _read_json_text(path):
                 raw = z.read(cands[0]).decode("utf-8", "replace")
             else:
                 raw = z.read(JSON_NAME).decode("utf-8", "replace")
-        return raw, path + ".media"
+        return raw, path + ".media", any(
+                n.startswith("media/") and not n.endswith("/") for n in names)
     with open(path, encoding="utf-8") as f:
-        return f.read(), None
+        return f.read(), None, False
 
 
-def load(path, media_dir=None, meta_only=False, *, media_overrides=None):
+def load(path, media_dir=None, meta_only=False, *, media_overrides=None, resolve_embedded=True):
     """读 `.ercue`（也接受裸 `cuesheet.json`）。
 
     返回 (sheet, info)：
@@ -789,7 +790,7 @@ def load(path, media_dir=None, meta_only=False, *, media_overrides=None):
     """
     if not path or not os.path.isfile(path):
         raise ValueError("找不到文件：%s" % path)
-    raw, embed_dir = _read_json_text(path)
+    raw, embed_dir, has_media = _read_json_text(path)
     try:
         d = json.loads(raw)
     except Exception as e:                                       # noqa: BLE001
@@ -799,8 +800,10 @@ def load(path, media_dir=None, meta_only=False, *, media_overrides=None):
         # ★ 缩略图**完全不碰**：本路径要求零增量 IO（启动/索引都走它），
         #   连 zip 名单都不再读一次；`sheet.thumbs` 保持 `{}`（= 没有缩略图）。
         return sheet, {"warnings": [], "missing_media": [], "present_media": {},
-                       "embedded": bool(embed_dir and os.path.isdir(embed_dir))}
-    embedded_media = extract_media(path, embed_dir) if embed_dir and os.path.isdir(embed_dir) else {}
+                       "embedded": has_media}
+    # Resolve identically on first bind and restart. The browser only needs
+    # thumbnails and composition data, never the full video payload.
+    embedded_media = extract_media(path, embed_dir) if has_media and resolve_embedded else {}
     # ★ 可选：包内 `thumbs/<clip_id>.png` ⇒ `<包路径>.thumbs/`（幂等，见 extract_thumbs）。
     #   任何异常（权限/坏包/磁盘满）都只意味着"没有缩略图"：`{}`，**绝不抛**。
     #   ⚠ 只有 zip 包才有内嵌目录这一约定；裸 `cuesheet.json` ⇒ 无缩略图。
@@ -832,7 +835,7 @@ def load(path, media_dir=None, meta_only=False, *, media_overrides=None):
                     missing.remove(media.name)
     warn, miss = capability_report(sheet, missing_media=missing)
     return sheet, {"warnings": warn, "missing_media": miss, "present_media": present,
-                   "embedded": bool(embed_dir and os.path.isdir(embed_dir))}
+                   "embedded": has_media}
 
 
 def extract_media(pkg_path, dest_dir):

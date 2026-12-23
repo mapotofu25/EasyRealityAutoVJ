@@ -185,7 +185,8 @@ def test_bpm_missing_is_not_fatal_and_wording():
         print("  ✓ 缺 BPM 仍能导出成功（identity.bpm 存 0.0）")
         # 面板文案也不能再吓唬人
         tip = win.track_panel.sp_bpm.toolTip()
-        assert "不影响演出" in tip and "不会对拍" not in tip, tip
+        assert "留 0 也能导出和演出" in tip and "按小节查看和对齐" in tip, tip
+        assert "不会对拍" not in tip, tip
         # ★ 用户可见的 Qt 文案里**不能残留 Markdown 星号**（QLabel/tooltip 只认 HTML，
         #   会原样显示 `**`——上一轮说明文字就踩过这个坑）
         assert "**" not in tip, ("BPM tooltip 里有字面 Markdown 星号", tip)

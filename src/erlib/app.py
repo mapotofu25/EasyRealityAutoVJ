@@ -17,6 +17,7 @@ r"""erlib 界面 —— 「选曲库文件夹 → 扫描 → 勾选 → 导出 `
 指纹 2.4 s/首 ⇒ 1452 首要一小时，绝不能卡界面。
 """
 
+from diagnostic_privacy import open_log, protect_console
 import os
 import sys
 import time
@@ -41,7 +42,7 @@ from erlib.wavecol import WaveDelegate, cover_pixmap, pack_wave                #
 from erlib.scanner import AUDIO_EXT, Scanner                        # noqa: E402
 
 WORK_NAME = "erlib_scan.eravjlib"
-APP_TITLE = "ERLIB曲库分析"
+APP_TITLE = "Easy Reality Library"
 # ★ 2026-12-04：对外版本通道 1.5 正式版（内置 6 类乐句类型模型）。只加在主窗标题上，
 #   `APP_TITLE` 保持原样 —— 弹窗文案与黑盒脚本的窗口查找都按它匹配。
 # ★ 2026-12-07：与 AutoVJ 同步为 1.5 fix2。
@@ -394,7 +395,7 @@ class ErlibWindow(QMainWindow):
             if spare < self.MIN_COL_W:
                 # 窗口太窄：按比例压缩固定列（**不写回** _user_w，拉宽能恢复）
                 # ⚠ 必须**迭代**：每列都有 MIN 下限，按比例压一次后可能仍超出
-                #   （实测 700 宽窗口压完还差 111px ⇒ 冒横向滚动条、后面的列被推出视口）。
+                #
                 scale = max(0.25, (vw - 2 - self.MIN_COL_W) / float(max(1, tot)))
                 for _ in range(24):
                     tot = 0
@@ -1004,7 +1005,7 @@ class ErlibWindow(QMainWindow):
                 "打开工作库失败：%s\n\n"
                 "工作库路径：%s\n\n"
                 "常见原因：\n"
-                "· 另一个 ERLIB 窗口（或上次没退干净的进程）正占用它\n"
+                "· 另一个 Easy Reality Library 窗口（或上次没退干净的进程）正占用它\n"
                 "· 安全软件拦截了数据库文件\n"
                 "· 文件损坏（可先把上面这个文件改名备份，软件会重建空库）\n\n"
                 "诊断日志：%s" % (e, self.work, _BOOT.get("path") or "(未写)"))
@@ -1293,7 +1294,7 @@ class ErlibWindow(QMainWindow):
             return
         p, _ = QFileDialog.getSaveFileName(
             self, "导出分析包", "我的曲库.eravjlib",
-            "erlib 分析包 (*.eravjlib)")
+            "Easy Reality Library 分析包 (*.eravjlib)")
         if not p:
             return
         # ★ 2026-10-19 审计修复：**这里先挡一次**，给即时反馈。
@@ -1342,6 +1343,7 @@ class ErlibWindow(QMainWindow):
 
 
 def main():
+    protect_console()
     # ★ 2026-11-05：启动日志。打包后的 exe 出现「进程活着但不出窗口」，
     #   而源码运行正常 —— 必需有日志才知道卡在 QApplication 之前还是之后。
     # ★ 2026-11-12：支持 `ERLIB_BOOT_LOG` 覆盖路径（测试时指到工作区）；
@@ -1350,7 +1352,7 @@ def main():
     _bpath = os.environ.get("ERLIB_BOOT_LOG") or storage_join(str(data_root()), "erlib_boot.log")
     try:
         os.makedirs(os.path.dirname(os.path.abspath(_bpath)), exist_ok=True)
-        _blog = open(_bpath, "w", encoding="utf-8")
+        _blog = open_log(_bpath, "w", encoding="utf-8")
 
         def _log(msg):
             try:
@@ -1373,34 +1375,44 @@ def main():
     data_root().mkdir(parents=True, exist_ok=True)
     data_lock = QLockFile(str(data_root() / "erlib.lock"))
     if not data_lock.tryLock(0):
-        QMessageBox.warning(None, APP_TITLE, "已有另一个 ERLIB 或数据管理窗口正在使用该数据目录。")
+        QMessageBox.warning(None, APP_TITLE, "已有另一个 Easy Reality Library 或数据管理窗口正在使用该数据目录。")
         return 1
-    from startup_data import prepare_data
+    from startup_data import prepare_data, accept_data, rollback_data
     try:
         prepare_data(app)
     except Exception as exc:
         QMessageBox.critical(None, APP_TITLE, str(exc))
         return 1
-    app.setApplicationName(APP_TITLE)
-    _log("QApplication OK  platform=%s" % app.platformName())
-    # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，
-    #   绝不影响启动（打包后从 _MEIPASS/assets 取，源码运行从项目根 assets/ 取）。
+    accepted = False
     try:
-        from PySide6.QtGui import QIcon
-        import appicon
-        _icon = appicon.icon_path("erlib")
-        if _icon:
-            app.setWindowIcon(QIcon(_icon))
-        _log("icon OK %s" % bool(_icon))
-    except Exception as e:                                       # noqa: BLE001
-        _log("icon 跳过: %s" % e)
-    _log("准备构造 ErlibWindow")
-    w = ErlibWindow()
-    _log("ErlibWindow 构造完成 %dx%d  minW=%d"
-         % (w.width(), w.height(), w.minimumWidth()))
-    _log("work=%s  exists=%s"
-         % (getattr(w, "work", "?"), os.path.isfile(getattr(w, "work", ""))))
-    w.show()
+        app.setApplicationName(APP_TITLE)
+        _log("QApplication OK  platform=%s" % app.platformName())
+        # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，
+        #   绝不影响启动（打包后从 _MEIPASS/assets 取，源码运行从项目根 assets/ 取）。
+        try:
+            from PySide6.QtGui import QIcon
+            import appicon
+            _icon = appicon.icon_path("erlib")
+            if _icon:
+                app.setWindowIcon(QIcon(_icon))
+            _log("icon OK %s" % bool(_icon))
+        except Exception as e:                                       # noqa: BLE001
+            _log("icon 跳过: %s" % e)
+        _log("准备构造 ErlibWindow")
+        w = ErlibWindow()
+        _log("ErlibWindow 构造完成 %dx%d  minW=%d"
+             % (w.width(), w.height(), w.minimumWidth()))
+        _log("work=%s  exists=%s"
+             % (getattr(w, "work", "?"), os.path.isfile(getattr(w, "work", ""))))
+        w.show()
+        accept_data()
+        accepted = True
+    finally:
+        if not accepted:
+            try:
+                rollback_data()
+            except Exception as exc:
+                QMessageBox.critical(None, APP_TITLE, str(exc))
     app.processEvents()
     _log("show 完成  visible=%s  geometry=%s"
          % (w.isVisible(), w.geometry()))

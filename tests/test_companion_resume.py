@@ -139,3 +139,17 @@ def test_music_resume_preserves_manual_settings_and_fingerprints(tmp_path):
         assert unpack_hashes(metadata.components["fingerprints.bin"]) == hashes
     finally:
         resumed.stop()
+
+
+def test_queue_reads_do_not_require_write_lock(tmp_path):
+    from contextlib import closing
+    from companion_queue import CompanionQueue
+    queue = CompanionQueue(tmp_path / "journal.sqlite")
+    key = ("video", "a.mov")
+    queue.update({key: ({"score": 0}, {}, "first")})
+    with closing(queue.connect()) as db:
+        db.execute("BEGIN IMMEDIATE")
+        assert queue.load()[key][2] == "first"
+        db.rollback()
+    queue.acknowledge(key, "first")
+    assert queue.load() == {}

@@ -159,7 +159,6 @@ class MusicDetailDialog(SongDetailDialogBase):
                 gm.pop("bpm_manual", None)
             else:
                 gm["bpm_manual"] = float(bpm)
-            gm.pop("segments", None)
             rec["grid_manual"] = gm
             rec["sections"] = [dict(x) for x in got]
             rec["sections_raw"] = [dict(x) for x in raw]
@@ -189,6 +188,10 @@ class MusicDetailDialog(SongDetailDialogBase):
             if not isinstance(rec, dict):
                 rec = {}
                 meta[self.path] = rec
+            # An explicit clear is a manual decision too. Copy the grid so
+            # existing engine readers see one coherent replacement.
+            grid = rec.get("grid")
+            rec["grid"] = dict(grid if isinstance(grid, dict) else {}, build_origin="manual")
             if lst:
                 rec["build_ups"] = [dict(x) for x in lst]
                 if len(lst) == 1:
@@ -202,7 +205,8 @@ class MusicDetailDialog(SongDetailDialogBase):
             self._meta = rec
             return True
         except Exception as e:                                   # noqa: BLE001
-            QMessageBox.warning(self, "Build Up", "保存失败：%s" % e)
+            from i18n import T
+            QMessageBox.warning(self, T("Build Up 演出"), "保存失败：%s" % e)
             return False
 
     def _after_build_up_saved(self):

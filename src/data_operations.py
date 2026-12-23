@@ -15,14 +15,7 @@ from data_migration import _database_backup
 from data_schema import join_state, split_state
 from project_transfer import remap
 from state_store import StateStore
-
-
-def generation_path(root, relative):
-    root = Path(root).resolve()
-    path = (root / relative).resolve()
-    if not path.is_relative_to(root / "data/v2") or not path.is_dir():
-        raise ValueError("Invalid data generation")
-    return path
+from startup_upgrade import generation_path, validate_generation
 
 
 def _copy_generation(source, target, *, cancelled=None, progress=None):
@@ -77,7 +70,7 @@ def commit_import(root, prepared, *, latest_state=None, progress=None, cancelled
                         db.execute("UPDATE songs SET cover_path=? WHERE song_id=?", (changes[cover], sid))
         store = StateStore(target)
         store.save(state)
-        if StateStore(target).load() != state:
+        if validate_generation(target) != state:
             raise ValueError("Imported state verification failed")
         next_layout = dict(layout, active=target.relative_to(root).as_posix(), previous=layout["active"])
         if cancelled and cancelled():
@@ -106,7 +99,7 @@ def restore_previous(root):
         if not previous:
             raise ValueError("No previous data generation is available")
         target = generation_path(root, previous)
-        StateStore(target).load()
+        validate_generation(target)
         restored = dict(layout, active=previous, previous=layout["active"])
         atomic_write_json(root / "layout.previous.json", layout)
         atomic_write_json(pointer, restored)

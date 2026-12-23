@@ -124,11 +124,10 @@ class DataManagementDialog(QDialog):
         self.result.setText(T("工程已保存。"))
 
     def save_as(self):
-        path, _ = QFileDialog.getSaveFileName(self, T("另存为工程…"), "", "EasyReality (*.eravjproject)")
+        path, _ = QFileDialog.getSaveFileName(self, T("另存为工程…"), "", "Easy Reality AutoVJ (*.eravjproject)")
         if not path:
             return
-        self.cfg.projects.save_as(self.cfg.data, Path(path))
-        self.cfg.save(force=True)
+        self.cfg.save_project_as(Path(path))
         self.refresh()
 
     def confirm_switch(self):
@@ -142,10 +141,10 @@ class DataManagementDialog(QDialog):
         QTimer.singleShot(0, self.window.close)
 
     def open_project(self):
-        path, _ = QFileDialog.getOpenFileName(self, T("打开工程…"), "", "EasyReality (*.eravjproject)")
+        path, _ = QFileDialog.getOpenFileName(self, T("打开工程…"), "", "Easy Reality AutoVJ (*.eravjproject)")
         if path:
             from project_store import read_project
-            read_project(path)
+            read_project(path, allow_legacy=True)
             if self.confirm_switch():
                 self.request({"kind": "open", "path": path})
 
@@ -154,7 +153,7 @@ class DataManagementDialog(QDialog):
             self.request({"kind": "open", "path": str(self.cfg.projects.default_path)})
 
     def new_project(self):
-        path, _ = QFileDialog.getSaveFileName(self, T("新建工程…"), "", "EasyReality (*.eravjproject)")
+        path, _ = QFileDialog.getSaveFileName(self, T("新建工程…"), "", "Easy Reality AutoVJ (*.eravjproject)")
         if path and self.confirm_switch():
             from config import DEFAULTS
             from data_schema import split_state
@@ -168,7 +167,7 @@ class DataManagementDialog(QDialog):
 
     def export_package(self, mode):
         from project_transfer import dependencies, export_package
-        output, _ = QFileDialog.getSaveFileName(self, T("导出工程包…"), "", "EasyReality (*.eravjpack)")
+        output, _ = QFileDialog.getSaveFileName(self, T("导出工程包…"), "", "Easy Reality AutoVJ (*.eravjpack)")
         if not output:
             return
         self.cfg.save(force=True)
@@ -192,7 +191,7 @@ class DataManagementDialog(QDialog):
 
     def import_package(self):
         from project_transfer import inspect_package, prepare_import
-        package, _ = QFileDialog.getOpenFileName(self, T("导入工程包…"), "", "EasyReality (*.eravjpack)")
+        package, _ = QFileDialog.getOpenFileName(self, T("导入工程包…"), "", "Easy Reality AutoVJ (*.eravjpack)")
         if not package:
             return
         manifest = inspect_package(package)
@@ -302,7 +301,7 @@ def open_data_management(window):
         ensure_idle(window)
         lock = QLockFile(str(data_root() / "erlib.lock"))
         if not lock.tryLock(0):
-            raise ValueError(T("请先关闭 ERLIB 曲库工具，再管理数据。"))
+            raise ValueError(T("请先关闭 Easy Reality Library，再管理数据。"))
         try:
             DataManagementDialog(window).exec()
         finally:

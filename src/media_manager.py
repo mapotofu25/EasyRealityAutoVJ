@@ -100,6 +100,108 @@ def _qimage_owned(arr, w, h, qfmt):
     return img
 
 
+_SOFT_CACHE = {}
+_SOFT_CACHE_ORDER = []
+_SOFT_CACHE_BUILDING = set()
+_SOFT_CACHE_BYTES = [0]
+_SOFT_CACHE_MAX_BYTES = 2100 * 1024 * 1024
+_SOFT_CACHE_LOCK = threading.Lock()
+_SOFT_CACHE_BUILD_LOCK = threading.Lock()
+_SOFT_CACHE_MAX_FRAMES = 240
+
+
+def _soft_cache_key(path, max_w, max_h, qfmt):
+    return (os.path.normcase(str(path)), int(max_w or 0), int(max_h or 0), str(qfmt))
+
+
+def _soft_cache_lookup(path, max_w, max_h, qfmt):
+    key = _soft_cache_key(path, max_w, max_h, qfmt)
+    with _SOFT_CACHE_LOCK:
+        frames = _SOFT_CACHE.get(key)
+        if frames is not None and key in _SOFT_CACHE_ORDER:
+            _SOFT_CACHE_ORDER.remove(key)
+            _SOFT_CACHE_ORDER.append(key)
+        return frames
+
+
+def _soft_cache_start(path, max_w, max_h, qfmt, out_alpha):
+    # Prefetching 1080p frames on a background thread contended with the
+    # engine's frame copies during playback; the single-pass PyAV path is
+    # light enough without it.
+    return
+    key = _soft_cache_key(path, max_w, max_h, qfmt)
+    with _SOFT_CACHE_LOCK:
+        if key in _SOFT_CACHE or key in _SOFT_CACHE_BUILDING:
+            return
+        _SOFT_CACHE_BUILDING.add(key)
+    threading.Thread(target=_soft_cache_build,
+                     args=(key, str(path), int(max_w or 0), int(max_h or 0),
+                           qfmt, bool(out_alpha)),
+                     daemon=True, name="autovj-softcache").start()
+
+
+def _soft_cache_build(key, path, max_w, max_h, qfmt, out_alpha):
+    frames = []
+    total = 0
+    try:
+        with _SOFT_CACHE_BUILD_LOCK:
+            with _SOFT_CACHE_LOCK:
+                if key in _SOFT_CACHE:
+                    return
+            try:
+                cap = cv2.VideoCapture(path)
+                if not cap.isOpened():
+                    return
+                try:
+                    count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    dur = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
+                    dur = count / fps if count > 0 else 0.0
+                    if count <= 0 or count > _SOFT_CACHE_MAX_FRAMES or dur > 12.0:
+                        return
+                    while len(frames) < _SOFT_CACHE_MAX_FRAMES:
+                        ok, bgr = cap.read()
+                        if not ok or bgr is None:
+                            break
+                        h, w = bgr.shape[:2]
+                        if max_w and max_h:
+                            s = min(max_w / float(w), max_h / float(h))
+                            if s < 1.0:
+                                bgr = cv2.resize(bgr, (max(1, int(w * s)), max(1, int(h * s))),
+                                                 interpolation=_RESIZE_INTERP)
+                                h, w = bgr.shape[:2]
+                        bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
+                        img = _qimage_owned(bgra, w, h, qfmt)
+                        if out_alpha:
+                            img = premultiply_for_compose(img)
+                        frames.append(img)
+                        total += int(w) * int(h) * 4
+                finally:
+                    try:
+                        cap.release()
+                    except Exception:                          # noqa: BLE001
+                        pass
+            except Exception:                                  # noqa: BLE001
+                return
+            n = len(frames)
+            if n < 2:
+                return
+            with _SOFT_CACHE_LOCK:
+                while (_SOFT_CACHE_ORDER
+                       and _SOFT_CACHE_BYTES[0] + total > _SOFT_CACHE_MAX_BYTES):
+                    old = _SOFT_CACHE_ORDER.pop(0)
+                    old_frames = _SOFT_CACHE.pop(old, None)
+                    if old_frames:
+                        _SOFT_CACHE_BYTES[0] -= int(old_frames[0].width()) * int(old_frames[0].height()) * 4 * len(old_frames)
+                if total <= _SOFT_CACHE_MAX_BYTES:
+                    _SOFT_CACHE[key] = frames
+                    _SOFT_CACHE_ORDER.append(key)
+                    _SOFT_CACHE_BYTES[0] += total
+    finally:
+        with _SOFT_CACHE_LOCK:
+            _SOFT_CACHE_BUILDING.discard(key)
+
+
 def premultiply_for_compose(img):
     """把「直通 alpha」的 ARGB32 帧转成预乘格式；其它格式原样返回。
 
@@ -529,7 +631,8 @@ class MediaItem:
         self._has_alpha = None               # 视频 alpha 探测缓存（None=未探测，避免每次切换重复打开文件）
         self._codec = None                   # 视频编码名缓存（后台普查填；决定能否走 GPU 解码）
         self._is_dxv = None                  # 是否 DXV（同上）
-        # ★ 2026-11-12：引用导入的代理路径（copy/move 模式覆盖原路径，此值为 None）
+        # 显式引用与当前代理分开记录。代理丢失时也不能覆盖引用的原片。
+        self._reference_only = False
         self.proxy_path = None
 
     def playback_path(self):
@@ -540,27 +643,26 @@ class MediaItem:
     def all_tags(self):
         """生效标签 = (自动 + 手动) - 被取消的自动，去重（显示/筛选用）
 
-        ★★ 2026-10-30（用户「怎么会有低动态又频闪的素材呢」）：
-          频闪是**整帧亮暗交替**，画面内容其实没怎么动 ⇒ 帧差中位很低 ⇒
-          老扫描会同时打上「低动态 + 频闪」（库里现有 25 个），tooltip 里还写着
-          动态分 0.85，自相矛盾。而换池（`_is_hi`）和打分（`score_of`）一直
-          把频闪当高动态用 ⇒ **读标签时统一归一化**：有频闪就去掉低/中动态、
-          补「高动态」。这样老库不用重扫，显示和筛选也不会再出现矛盾组合。
+        频闪独立于画面动态分。演出禁闪由选材阶段执行。
         """
-        dis = set(self.disabled_tags or [])
+        # Compare values, not list identities: the tag editor also mutates
+        # lists in place. Return a private list to every caller.
+        key = (tuple(self.tags), tuple(self.manual_tags), tuple(self.disabled_tags or ()))
+        cached = getattr(self, "_effective_tags", None)
+        if cached is not None and cached[0] == key:
+            return list(cached[1])
+        dis = set(key[2])
         seen, out = set(), []
-        for t in list(self.tags) + list(self.manual_tags):
+        automatic = key[0]
+        if key[1]:
+            from tags_def import DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH
+            motion = {DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH}
+            if (set(key[1]) - dis) & motion:
+                automatic = tuple(t for t in automatic if t not in motion)
+        for t in automatic + key[1]:
             if t and t not in dis and t not in seen:
                 seen.add(t); out.append(t)
-        try:
-            from tags_def import (DYNAMIC_FLICKER, DYNAMIC_HIGH,
-                                  DYNAMIC_LOW, DYNAMIC_MID)
-            if DYNAMIC_FLICKER in seen:
-                out = [t for t in out if t not in (DYNAMIC_LOW, DYNAMIC_MID)]
-                if DYNAMIC_HIGH not in out:
-                    out.append(DYNAMIC_HIGH)
-        except Exception:                                          # noqa: BLE001
-            pass
+        self._effective_tags = (key, tuple(out))
         return out
 
     def _thumb_path(self, ext=None):
@@ -1081,6 +1183,14 @@ class _DecoderHealth:
                                      max(0.1, float(self.speed)))
 
 
+def _source_fps(value, cue=False):
+    """Cued playback follows source timestamps, even below the normal VJ floor."""
+    fps = float(value or 0)
+    if not 0 < fps < float("inf"):
+        return 30.0 if cue else 10.0
+    return max(1.0 if cue else 10.0, fps)
+
+
 class _Pacer:
     """解码线程的**绝对时间表**节拍器：长期平均速率精确等于 `1/(interval/speed)`。
 
@@ -1133,7 +1243,8 @@ class VideoPlayer(_DecoderHealth):
     引擎侧本来就有「取不到就用上一帧」的兜底，所以画面不会黑、渲染也不会被堵住。
     """
 
-    def __init__(self, path):
+    def __init__(self, path, *, cue=False):
+        self._cue_timing = cue
         self.path = path
         self.cap = None        # 由解码线程打开
         self.fps = 30.0        # 打开容器后才拿到真实帧率
@@ -1213,7 +1324,7 @@ class VideoPlayer(_DecoderHealth):
             return None
         # 不读 CAP_PROP_FRAME_COUNT——它对某些容器(.mov/.mkv)会触发全文件扫描；
         # 本类循环播放用 POS_FRAMES 归零，用不到帧数。
-        self.fps = max(float(cap.get(cv2.CAP_PROP_FPS)), 10.0)
+        self.fps = _source_fps(cap.get(cv2.CAP_PROP_FPS), self._cue_timing)
         return cap
 
     def _loop(self):
@@ -1257,6 +1368,8 @@ class VideoPlayer(_DecoderHealth):
                     if not self._active:
                         if self._warm <= 0:
                             time.sleep(0.05)
+                            if self._cue_timing:
+                                pacer.reset()
                             continue
                         self._warm -= 1  # 预热：不活跃也只解这一帧，解完回到挂起
                     # ★ cue 定位：请求由**解码线程**消费（绝不在渲染线程等，见 seek() 说明）
@@ -1304,7 +1417,7 @@ class VideoPlayer(_DecoderHealth):
                         h, w, _ = rgb.shape
                         # ★ 2026-11-08：输出 BGRA/RGB32，而不是 RGB888。
                         #   QPainter 对 RGB888 源每帧都要在合成时做一次格式转换：
-                        #   实测 1080p 3 层 14.2ms vs RGB32 4.2ms（3.4 倍）。
+                        #
                         #   解码线程多做一次 BGR→BGRA（本来就要 BGR→RGB）几乎免费，
                         #   却把每帧的合成成本砍掉一大截。
                         if os.environ.get("AUTO_VJ_RGB888") == "1":
@@ -1427,7 +1540,8 @@ class AvAlphaPlayer(_DecoderHealth):
     构造立即返回，不做任何 I/O。
     """
 
-    def __init__(self, path, avmod, out_alpha=True):
+    def __init__(self, path, avmod, out_alpha=True, *, cue=False):
+        self._cue_timing = cue
         self.path = path
         self._av = avmod
         self.out_alpha = bool(out_alpha)
@@ -1460,7 +1574,7 @@ class AvAlphaPlayer(_DecoderHealth):
         c = self._av.open(self.path, metadata_errors="replace")
         st = c.streams.video[0]
         _cap_decode_threads(st)
-        self.fps = max(float(st.average_rate or 30.0), 10.0)
+        self.fps = _source_fps(st.average_rate or 30.0, self._cue_timing)
         return c, st
 
     def set_max_size(self, w, h):
@@ -1587,6 +1701,8 @@ class AvAlphaPlayer(_DecoderHealth):
                 if not self._active:
                     if self._warm <= 0:
                         time.sleep(0.05)
+                        if self._cue_timing:
+                            pacer.reset()
                         continue
                     self._warm -= 1      # 预热：不活跃也只解这一帧
                 # ★ cue 定位：PyAV seek 只落到关键帧 ⇒ 置 `_skip_until`，由下面"前向补齐"
@@ -1738,6 +1854,8 @@ def _probe_codec_async(item):
             finally:
                 c.close()
             item._is_dxv = (item._codec == "dxv")
+            if item._is_dxv:
+                item._codec_recheck = True
         except Exception:
             item._codec = ""          # 失败也落个值，别让它无限重试
             item._is_dxv = False
@@ -1754,17 +1872,28 @@ class CodecProbeWorker(QThread):
     之后每次切素材都是零成本判断（164 个素材约 2~4 秒）。
     """
     done = Signal(int)
+    progress = Signal(int, int)
 
-    def __init__(self, items):
+    def __init__(self, items, should_pause=None):
         super().__init__()
         self.items = list(items)
+        self.should_pause = should_pause
 
     def run(self):
         n = 0
-        for it in self.items:
+        total = len(self.items)
+        step = max(1, total // 100)
+        self.progress.emit(0, total)
+        for idx, it in enumerate(self.items, 1):
+            while self.should_pause is not None and self.should_pause():
+                if self.isInterruptionRequested():
+                    return
+                time.sleep(0.2)
             if self.isInterruptionRequested():
                 return
             if getattr(it, "_codec", None) is not None:
+                if idx % step == 0 or idx == total:
+                    self.progress.emit(idx, total)
                 continue
             try:
                 import av
@@ -1778,7 +1907,80 @@ class CodecProbeWorker(QThread):
             except Exception:
                 it._codec = ""
                 it._is_dxv = False
+            if idx % step == 0 or idx == total:
+                self.progress.emit(idx, total)
         self.done.emit(n)
+
+
+def codec_cache_path():
+    from app_paths import data_root
+    return storage_join(str(data_root()), "codec_cache.json")
+
+
+def load_codec_cache(library, path=None):
+    """Restore cached codec/is_dxv for files whose mtime+size still match."""
+    import json
+    p = path or codec_cache_path()
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            entries = json.load(fh)
+        results = entries.get("items") if isinstance(entries, dict) else None
+        if not isinstance(results, dict):
+            return 0
+    except Exception:
+        return 0
+    restored = 0
+    for item_path, item in (library or {}).items():
+        if getattr(item, "_codec", None) is not None:
+            continue
+        rec = results.get(item_path)
+        if not isinstance(rec, dict):
+            continue
+        try:
+            st = os.stat(item_path)
+            if int(rec.get("mtime_ns", -1)) != int(st.st_mtime_ns):
+                continue
+            if int(rec.get("size", -1)) != int(st.st_size):
+                continue
+            item._codec = str(rec.get("codec", ""))
+            item._is_dxv = bool(rec.get("is_dxv", False))
+            item._codec_recheck = False
+            restored += 1
+        except Exception:
+            continue
+    return restored
+
+
+def save_codec_cache(library, path=None):
+    """Persist probed codec metadata so the next launch skips rescanning."""
+    import json
+    p = path or codec_cache_path()
+    items = {}
+    for item_path, item in (library or {}).items():
+        codec = getattr(item, "_codec", None)
+        if codec is None:
+            continue
+        try:
+            st = os.stat(item_path)
+        except Exception:
+            continue
+        items[str(item_path)] = {
+            "mtime_ns": int(st.st_mtime_ns),
+            "size": int(st.st_size),
+            "codec": str(codec),
+            "is_dxv": bool(getattr(item, "_is_dxv", False)),
+        }
+    if not items:
+        return False
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "items": items}, fh, ensure_ascii=False)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
 
 
 def _png_to_jpg(png_path, jpg_path):
@@ -2054,7 +2256,8 @@ class GpuDxvPlayer(_DecoderHealth):
     也不会让本来就丢着 alpha 的素材突然变透明。
     """
 
-    def __init__(self, path, avmod, out_alpha=True):
+    def __init__(self, path, avmod, out_alpha=True, *, cue=False):
+        self._cue_timing = cue
         self.path = path
         self._av = avmod
         self.out_alpha = bool(out_alpha)
@@ -2100,6 +2303,13 @@ class GpuDxvPlayer(_DecoderHealth):
     def set_max_size(self, w, h):
         self._max_w = max(0, int(w))
         self._max_h = max(0, int(h))
+        try:
+            if (getattr(self, "_soft_cv", False) and self._max_w and self._max_h
+                    and not self._dead):
+                _soft_cache_start(self.path, self._max_w, self._max_h,
+                                  self._qfmt, bool(self.out_alpha))
+        except Exception:                                      # noqa: BLE001
+            pass
 
     def set_speed(self, s: float):
         self.speed = float(max(0.1, min(3.0, s)))
@@ -2167,7 +2377,7 @@ class GpuDxvPlayer(_DecoderHealth):
     def _open(self):
         c = self._av.open(self.path, metadata_errors="replace")
         st = c.streams.video[0]
-        self.fps = max(float(st.average_rate or 30.0), 10.0)
+        self.fps = _source_fps(st.average_rate or 30.0, self._cue_timing)
         self._src_w, self._src_h = int(st.width), int(st.height)
         if not self._try_gpu(c, st):
             _cap_decode_threads(st)        # 软解路径才需要限制解码线程数
@@ -2563,12 +2773,24 @@ class GpuDxvPlayer(_DecoderHealth):
                     try:
                         arr = frame.to_ndarray(format="bgra")
                     except Exception:                              # noqa: BLE001
-                        # 转换失败（PyAV 转不了的像素格式）**不算出帧**；连续失败就结束本趟，
-                        # 让 empty 累加、最终收工（绝不再无限空转）。
-                        conv_fail += 1
-                        if conv_fail >= 20:
-                            break
-                        continue
+                        try:
+                            w0, h0 = int(frame.width), int(frame.height)
+                            rw, rh = w0, h0
+                            if self._max_w and self._max_h:
+                                s = min(self._max_w / w0, self._max_h / h0)
+                                if s < 1.0:
+                                    rw, rh = max(1, int(w0 * s)), max(1, int(h0 * s))
+                            rf = frame.reformat(width=rw, height=rh, format="bgra")
+                            arr = rf.to_ndarray()
+                            if not bool(getattr(self, "out_alpha", True)):
+                                arr[:, :, 3] = 255
+                        except Exception:
+                            # 转换失败（PyAV 转不了的像素格式）**不算出帧**；连续失败就结束本趟，
+                            # 让 empty 累加、最终收工（绝不再无限空转）。
+                            conv_fail += 1
+                            if conv_fail >= 20:
+                                break
+                            continue
                     conv_fail = 0
                     h, w = arr.shape[:2]
                     if self._max_w and self._max_h:
@@ -2620,80 +2842,39 @@ class GpuDxvPlayer(_DecoderHealth):
         """
         empty = 0
         while not self._dead:
-            if self._cap is None:
-                try:
-                    cap = cv2.VideoCapture(self.path)
-                except Exception:                                  # noqa: BLE001
-                    cap = None
-                if cap is None or not cap.isOpened():
-                    try:
-                        if cap is not None:
-                            cap.release()
-                    except Exception:                              # noqa: BLE001
-                        pass
-                    self._ended = True
-                    self.gave_up_reason = "OpenCV 打不开容器"
-                    _log_decoder_giveup(self.path, self.gave_up_reason)
-                    return
-                self._cap = cap
-            got = 0
-            while not self._dead:
+            cached = _soft_cache_lookup(self.path, self._max_w, self._max_h, self._qfmt)
+            if cached:
+                n = len(cached)
+                idx = 0
                 req = self._seek_req
                 if req is not None:
                     self._seek_req = None
                     self._sample_reset = True
                     try:
-                        self._cap.set(cv2.CAP_PROP_POS_MSEC, float(req) * 1000.0)
-                        self._skip_until = float(req)
-                    except Exception:
-                        self._skip_until = None
-                try:
-                    ok, bgr = self._cap.read()
-                except Exception:                                  # noqa: BLE001
-                    ok, bgr = False, None
-                if not ok or bgr is None:
-                    break
-                h, w = bgr.shape[:2]
-                try:
-                    _ms = float(self._cap.get(cv2.CAP_PROP_POS_MSEC))
-                    pts = _ms / 1000.0 if _ms >= 0 else None
-                except Exception:
-                    pts = None
-                if (self._skip_until is not None and pts is not None
-                        and pts < self._skip_until - 1e-6):
-                    continue
-                if self._skip_until is not None and pts is not None:
-                    self._skip_until = None
-                if not self._should_present():
-                    yield None
-                    continue
-                if self._max_w and self._max_h:
-                    s = min(self._max_w / w, self._max_h / h)
-                    if s < 1.0:
-                        bgr = cv2.resize(bgr, (max(1, int(w * s)), max(1, int(h * s))),
-                                         interpolation=_RESIZE_INTERP)
-                        h, w = bgr.shape[:2]
-                # cv2 给的是 BGR；QImage 的 Format_ARGB32/RGB32 在内存里都是 BGRA 字节序 ⇒ 补 alpha
-                bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
-                got += 1
-                self._pts = pts
-                yield self._finish(_qimage_owned(bgra, w, h, self._qfmt))
-            if self._dead:
-                return
-            empty = 0 if got else empty + 1
-            if empty >= _SOFT_EMPTY_BACKOFF_AFTER:
-                time.sleep(min(0.2, 0.02 * empty))
-            if empty >= _SOFT_EMPTY_GIVEUP:
-                self._ended = True
-                self.gave_up_reason = "OpenCV 连续 %d 趟无帧" % empty
-                _log_decoder_giveup(self.path, self.gave_up_reason)
-                return
-            # 到片尾 ⇒ 回卷到片头（循环播放）
-            try:
-                self._sample_reset = True
-                self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            except Exception:                                      # noqa: BLE001
-                return
+                        idx = int(float(req) * float(self.fps)) % n
+                    except Exception:                              # noqa: BLE001
+                        idx = 0
+                pos = 0
+                while not self._dead and pos < n:
+                    if self._seek_req is not None:
+                        break
+                    if not self._should_present():
+                        idx = (idx + 1) % n
+                        pos += 1
+                        yield None
+                        continue
+                    self._pts = idx / max(1.0, float(self.fps))
+                    img = cached[idx]
+                    idx = (idx + 1) % n
+                    pos += 1
+                    yield img
+                continue
+            # Single-pass swscale into BGRA uses far less memory bandwidth than
+            # OpenCV's BGR decode + resize + cvtColor chain (which contended
+            # with the engine's frame copies and stalled output paints).
+            for img in self._soft_frames():
+                yield img
+            return
 
     def _loop(self):
         """解码线程主体。
@@ -2721,6 +2902,14 @@ class GpuDxvPlayer(_DecoderHealth):
                 continue
             if self._dead:                 # 打开期间就被关掉了
                 break
+            if (getattr(self, "_soft_cv", False) and self._max_w and self._max_h
+                    and not getattr(self, "_soft_cache_kick", False)):
+                self._soft_cache_kick = True
+                try:
+                    _soft_cache_start(self.path, self._max_w, self._max_h,
+                                      self._qfmt, bool(self.out_alpha))
+                except Exception:                              # noqa: BLE001
+                    pass
             interval = 1.0 / self.fps
             self._sample_reset = True
             # ★ 绝对时间表节拍器（见 `_Pacer`）—— 旧写法每轮白丢 ~1.7% 速率
@@ -2740,6 +2929,8 @@ class GpuDxvPlayer(_DecoderHealth):
                 if not self._active:
                     if self._warm <= 0:
                         time.sleep(0.05)
+                        if self._cue_timing:
+                            pacer.reset()
                         continue
                     self._warm -= 1        # 预热：不活跃也只解这一帧
                 t0 = time.perf_counter()
@@ -2861,38 +3052,66 @@ def create_video_player(item, cue=False):
         if dxv is None:
             _probe_codec_async(item)
         elif dxv:
-            return GpuDxvPlayer(_pp, avmod, out_alpha=bool(has))
+            return GpuDxvPlayer(_pp, avmod, out_alpha=bool(has), cue=cue)
     if has and avmod is not None:
-        return AvAlphaPlayer(_pp, avmod)          # 构造不再阻塞（容器在解码线程开）
-    return VideoPlayer(_pp)
+        return AvAlphaPlayer(_pp, avmod, cue=cue)          # 构造不再阻塞（容器在解码线程开）
+    return VideoPlayer(_pp, cue=cue)
 
 
 class GifPlayer:
     """GIF 循环播放（QImageReader 逐帧）"""
 
-    # ★ 2026-10-22：标记"这是自走时钟的动画播放器"——
-    #   码表路径靠它判断"不要因为 src_ended 就冻结在缓存帧"（GIF 必须一直动）。
+    # 普通图层自走，码表图层按编排时间直接取缓存帧。
     is_gif = True
 
-    def __init__(self, path):
-        from PySide6.QtGui import QImageReader
+    def __init__(self, path, async_load=False):
         self.path = path
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
         self.frames = []
         self.delays = []
-        while reader.canRead():
-            img = reader.read()
-            if img.isNull():
-                break
-            # ★ 2026-11-25：GIF 帧在加载时预乘一次（渲染线程只画预乘源图）。
-            self.frames.append(premultiply_for_compose(img))
-            d = reader.nextImageDelay()
-            self.delays.append(max(d, 30) / 1000.0)
-            if len(self.frames) > 300:
-                break
-        self.total = sum(self.delays) if self.delays else 1.0
+        self._cue_starts = []
+        self._cue_duration = 0.0
+        self.total = 1.0
         self.speed = 1.0
+        self._t0 = time.perf_counter()
+        self._dead = False
+        if async_load:
+            # Decoding hundreds of GIF frames must not run on the engine tick.
+            threading.Thread(target=self._load_frames, daemon=True,
+                             name="autovj-gif").start()
+        else:
+            self._load_frames()
+
+    def _load_frames(self):
+        from PySide6.QtGui import QImageReader
+        frames = []
+        delays = []
+        starts = []
+        duration = 0.0
+        try:
+            reader = QImageReader(self.path)
+            reader.setAutoTransform(True)
+            while reader.canRead() and not self._dead:
+                img = reader.read()
+                if img.isNull():
+                    break
+                # ★ 2026-11-25：GIF 帧在加载时预乘一次（渲染线程只画预乘源图）。
+                frames.append(premultiply_for_compose(img))
+                d = reader.nextImageDelay()
+                # Keep original GIF timestamps for cues, including 20 ms frames.
+                starts.append(duration)
+                duration += (d if d > 0 else 100) / 1000.0
+                delays.append(max(d, 30) / 1000.0)
+                if len(frames) > 300:
+                    break
+        except Exception:                                          # noqa: BLE001
+            pass
+        if self._dead:
+            return
+        self.frames = frames
+        self.delays = delays
+        self._cue_starts = starts
+        self._cue_duration = duration
+        self.total = sum(delays) if delays else 1.0
         self._t0 = time.perf_counter()
 
     def set_speed(self, s: float):
@@ -2908,9 +3127,16 @@ class GifPlayer:
         except Exception:                                        # noqa: BLE001
             pass
 
-    # ★ 2026-11-18：GIF 也提供 position/seek —— 码表 policy 只有看到
-    #   `position()` 才会执行“落地 seek / 变速对齐”；之前 GIF 直接跳过整段
-    #   ⇒ 编排里的 `speed`、`src_in_sec`、片段内定位全部失效。
+    def cue_frame_at(self, seconds):
+        """Read a cached GIF frame without moving the ordinary layer playback clock."""
+        from bisect import bisect_right
+        if not self.frames:
+            return QImage()
+        pos = seconds % self._cue_duration
+        if self._cue_duration - pos < 1e-9:
+            pos = 0.0
+        return self.frames[bisect_right(self._cue_starts, pos + 1e-6) - 1]
+
     def position(self) -> float:
         if not self.frames:
             return 0.0
@@ -2947,7 +3173,7 @@ class GifPlayer:
         return self.frames[0]
 
     def close(self):
-        pass
+        self._dead = True
 
 
 class ImagePlayer:
@@ -3005,7 +3231,7 @@ def make_player(item: MediaItem, cue=False):
     if item.kind == "video":
         return create_video_player(item, cue=cue)
     if item.kind == "gif":
-        return GifPlayer(item.path)
+        return GifPlayer(item.path, async_load=True)
     return ImagePlayer(item.path)
 
 

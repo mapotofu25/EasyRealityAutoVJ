@@ -61,7 +61,17 @@ def test_music_detail_edit_save_and_revert(qtbot, tmp_path, config_factory, answ
     dlg = music_detail.MusicDetailDialog(cfg, song_path, info_text=info)
     qtbot.addWidget(dlg)
 
-    assert hasattr(dlg, "btn_build")
+    from i18n import T
+    assert dlg.btn_build.text() == T("标记 Build Up 演出")
+    assert dlg.lbl_build.text() == T("Build Up 演出：未标记")
+    dlg.wave.set_build_ups({"start": 4., "beats": 32})
+    dlg._update_build_label()
+    assert T("Build Up 演出") in dlg.lbl_build.text() and "32" in dlg.lbl_build.text()
+    dlg.wave.set_build_ups([{"start": 4.}, {"start": 32.}])
+    dlg._update_build_label()
+    assert T("Build Up 演出") in dlg.lbl_build.text() and "0:32.0" in dlg.lbl_build.text()
+    dlg.wave.set_build_ups(None)
+    dlg._update_build_label()
     assert dlg._dirty is False
     assert dlg._effective_manual() is None
 
@@ -152,3 +162,69 @@ def test_song_detail_base_isolation_and_build_scripts():
     for build_script in ("tools/build_exe.py", "tools/build_erlib_exe.py"):
         txt = (repo / build_script).read_text(encoding="utf-8")
         assert "song_detail_base" in txt, f"{build_script} missing hidden-import song_detail_base"
+
+
+def test_preview_volume_is_local_and_shared_across_songs(qtbot, tmp_path, config_factory, monkeypatch):
+    import app_paths
+    import audio_playback
+    from PySide6.QtCore import QSettings
+    monkeypatch.setattr(app_paths, "data_root", lambda: tmp_path)
+    monkeypatch.setattr(audio_playback, "_probe_output_device", lambda sr: True)
+    cfg = config_factory()
+    for name, expected, update in [("a", 20, 0), ("b", 0, 34), ("c", 34, 100)]:
+        dlg = music_detail.MusicDetailDialog(cfg, str(tmp_path / (name + ".flac")))
+        qtbot.addWidget(dlg)
+        assert dlg.preview_volume.value() == expected
+        player = dlg._ensure_player()
+        assert player._volume == expected / 100
+        dlg.preview_volume.setValue(update)
+        assert player._volume == update / 100
+        assert dlg.volume_label.text() == str(update) + "%"
+        assert not dlg._dirty
+        dlg.close()
+    prefs = QSettings(str(tmp_path / "audition.ini"), QSettings.Format.IniFormat)
+    assert int(prefs.value("volume_percent")) == 100
+    prefs.setValue("volume_percent", "invalid")
+    dlg = music_detail.MusicDetailDialog(cfg, str(tmp_path / "d.flac"))
+    qtbot.addWidget(dlg)
+    assert dlg.preview_volume.value() == 20
+    dlg.close()
+
+
+def test_preview_sink_scales_only_output_and_can_mute(tmp_path):
+    import threading
+    import numpy as np
+    import soundfile as sf
+    from audio_playback import AudioPlayer
+    path = tmp_path / "preview.wav"
+    sf.write(path, np.full((44100, 2), .5, dtype=np.float32), 44100)
+    blocks = []
+    done = threading.Event()
+
+    class Sink:
+        def write(self, block):
+            blocks.append(block.copy())
+            if len(blocks) == 1:
+                player.set_volume(0)
+            elif len(blocks) == 2:
+                player.set_volume(100)
+            elif len(blocks) == 3:
+                done.set()
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    player = AudioPlayer(sink_factory=lambda sr, ch: Sink(), device_probe=lambda sr: True)
+    try:
+        assert player.load(str(path), wait=True)
+        assert player.play(0)
+        assert done.wait(3)
+        np.testing.assert_allclose(blocks[0], .1)
+        assert not blocks[1].any()
+        np.testing.assert_allclose(blocks[2][-1], .5)
+        np.testing.assert_allclose(player._track.samples(), .5)
+    finally:
+        player.close()

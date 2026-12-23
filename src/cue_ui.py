@@ -302,7 +302,7 @@ class CueSheetDialog(QDialog):
 
         self.lbl_error = QLabel("", self)
         self.lbl_error.setWordWrap(True)
-        self.lbl_error.setStyleSheet("color:#c62828;")
+        self.lbl_error.setStyleSheet("color:#b05a5a;")
         root.addWidget(self.lbl_error)
 
         bb = QDialogButtonBox(QDialogButtonBox.Close, self)
@@ -519,12 +519,6 @@ class CueSheetDialog(QDialog):
         self.media_paths = dict(info.get("present_media") or {})
         self.missing = list(info.get("missing_media") or [])
 
-        # ★★ 包内有内嵌 media/ ⇒ **先解压**（`<包路径>.media/`，幂等），再谈"缺不缺"。
-        #   这一步此前**从未被调用**（`grep extract_media src/cue_ui.py` = 0）⇒
-        #   内嵌素材的包导入后 `missing_media` = 全部 ⇒ 用户看到的是"有 4 个素材没找到"，
-        #   也就是"导入说没有文件"。设计 §2.2 明确要求这一步。
-        self._extract_embedded(self.pkg, sheet)
-
         # 缺素材：先按上次目录找；找不到再让用户指定
         if self.missing:
             c = cue_cfg(self.cfg) if self.cfg is not None else {}
@@ -633,20 +627,6 @@ class CueSheetDialog(QDialog):
             else:
                 self._error(T("已装载码表，但没有绑定曲目 ⇒ 图层不接管（请选一首曲目）。"))
         return ok
-
-    def _extract_embedded(self, pkg, sheet):
-        if sheet is None:
-            return
-        try:
-            found = _extract_embedded_media(pkg, sheet)
-        except Exception as exc:
-            self._error(Tf("解压包内素材失败：{}", exc))
-            return
-        for cid, path in found.items():
-            self.media_paths.setdefault(cid, path)
-        available = {m.name for m in sheet.media if self.media_paths.get(m.clip_id)}
-        self.missing = [name for name in self.missing if name not in available]
-        self.lbl_error.setText("")
 
     def _now_playing_query(self):
         """`now_playing_query(self.engine)` 的薄封装（见模块级同名函数的说明）。"""
@@ -928,16 +908,6 @@ def open_cuesheet_dialog(owner):
 # ==========================================================================
 # 导入 / 换表 / 卸下 —— **唯一实现**（第 4 页签 + 图层头下拉共用）
 # ==========================================================================
-def _extract_embedded_media(pkg, sheet):
-    """Resolve embedded media after validating the package member cache."""
-    import zipfile
-    if not zipfile.is_zipfile(pkg):
-        return {}
-    found = cuesheet.extract_media(pkg, str(pkg) + ".media")
-    return {m.clip_id: found[m.name] for m in (getattr(sheet, "media", None) or [])
-            if m.name in found}
-
-
 def sheet_display_name(status, pkg=""):
     """码表在界面上显示的名字 —— **文件名优先**，包内 `title` 只在没有路径时兜底。
 
@@ -1015,14 +985,6 @@ def load_and_bind(owner, path, layer, parent=None, ask_media_dir=True, ask_track
         return False, "导入失败：%s\n%s" % (os.path.basename(str(path)), e)
 
     media_paths = dict(info.get("present_media") or {})
-    # 内嵌素材：先解压（否则内嵌包会报"全部缺素材"）
-    if info.get("missing_media"):
-        try:
-            embedded = _extract_embedded_media(path, sheet)
-        except Exception as exc:
-            return False, Tf("解压包内素材失败：{}", exc)
-        for cid, pth in embedded.items():
-            media_paths.setdefault(cid, pth)
     # 还缺：按上次素材目录找，找不到就让用户指定一次（与对话框一致）
     missing = [str(m.name) for m in (getattr(sheet, "media", None) or [])
                if m.name and not media_paths.get(m.clip_id)]

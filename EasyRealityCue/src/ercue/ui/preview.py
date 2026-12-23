@@ -162,7 +162,7 @@ class PreviewCanvas(QWidget):
         self._t.setSingleShot(True)           # ★ 单次触发：处理完再挂下一拍，绝不重入/堆积
         # ★ 帧率修复：QTimer 默认 `Qt.CoarseTimer`，在 Windows 上会被量化到系统精度
         #   （15.625ms）⇒ 自校正用的 20~33ms 延迟会被抬到 ~31/47ms，重合成节奏不稳。
-        #   改 `Qt.PreciseTimer` 让每一拍真正落在标称间隔上（实测 33ms Coarse=21.0Hz → Precise=30.0Hz）。
+        #
         self._t.setTimerType(Qt.PreciseTimer)
         self._t.setInterval(self._interval_ms)
         self._t.timeout.connect(self._tick)
@@ -192,14 +192,15 @@ class PreviewCanvas(QWidget):
 
     # ------------------------------------------------------------------
     def set_runtime(self, rt, bpm=None):
-        # ★ A7：换了曲目/素材映射 ⇒ 先关掉池里全部解码器（不泄漏句柄；下次取帧按需懒开）。
-        #   `set_runtime` 只在"用户操作/换轨"时调用（**不在每拍**），故这里释放代价可忽略。
-        try:
+        previous = self.runtime
+        same_source = (previous is not None and rt is not None
+                       and getattr(previous, "track", None) is getattr(rt, "track", None)
+                       and getattr(previous, "sheet", None) is getattr(rt, "sheet", None)
+                       and getattr(previous, "media_paths", None) == getattr(rt, "media_paths", None))
+        if not same_source:
             self.src.release(None)
-        except Exception:                              # noqa: BLE001
-            log.exception("换曲目时释放预览解码器失败")
+            self._img = None
         self.runtime = rt
-        self._img = None                     # ★ P0-1：换了运行时 ⇒ 旧帧作废，绝不显示上一张码表的画面
         # ★ T06：运行时带着它那张码表 ⇒ **以码表比例为准**（换码表/导入/新建都自动跟随）。
         #   拿不到就用上一次 `set_ratio()` 的值，再没有就 16:9。
         try:
@@ -212,6 +213,7 @@ class PreviewCanvas(QWidget):
         if bpm is not None:
             self.bpm = float(bpm or 0.0)
         self._lane_of = {}
+        self._wheel_t.stop()
         self._override = None                # 换运行时 ⇒ 丢弃未提交的拖拽补丁
         self._crop_drag = None               # ★ T04：换运行时 ⇒ 放弃进行中的裁切拖动
         self._src_size = {}                  # ★ T04：换运行时可换素材路径 ⇒ 尺寸缓存作废
@@ -239,11 +241,18 @@ class PreviewCanvas(QWidget):
         w, h = self._ratio
         return (w, h) if (w > 0 and h > 0) else (1920, 1080)
 
+    def flush_wheel(self):
+        """结束本轮缩放。先停计时器，避免提交信号同步刷新选中项时重复提交。"""
+        if self._wheel_t.isActive():
+            self._wheel_t.stop()
+            self._commit_override()
+
     def set_selection(self, lyr_id, item_id):
         """告诉画布"当前选中哪个片段"（需求 8）：**只有选中时**才允许拖拽变换。"""
         sel = (str(lyr_id or ""), str(item_id or ""))
         if sel == self._sel:
             return
+        self.flush_wheel()
         self._sel = sel
         self._override = None                         # 换选中 ⇒ 丢弃旧补丁
         self._drag = None
@@ -730,6 +739,7 @@ class PreviewCanvas(QWidget):
 
     # ---- 鼠标 / 滚轮 ----
     def mousePressEvent(self, e):
+        self.flush_wheel()
         self._drag = None
         self._crop_drag = None
         if e.button() != Qt.LeftButton:
@@ -847,6 +857,9 @@ class PreviewCanvas(QWidget):
         _ly, it = self._selected_item()
         if it is None:
             return                                     # 未选中 = 只读，不吃滚轮
+        if self._drag is not None or self._crop_drag is not None:
+            e.accept()  # 拖动中的临时变换只能在松手时提交。
+            return
         steps = e.angleDelta().y() / 120.0
         if not steps:
             return

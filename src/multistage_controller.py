@@ -577,7 +577,7 @@ class MultiStageController:
         _mw._blocks_split_user_set = True
         _mw._record_block_ratios()
         # ★ 关键：块被 `setFixedHeight` 钉死后，QSplitter 的 maximumHeight 会跟着变成
-        #   "子块高之和"（实测 386）⇒ 之后无论块区多大，splitter 都不再长、`setSizes`
+        #
         #   永远被夹回下限。所以拖拽一开始就要**把 splitter 自己也解锁**。
         for vs in (getattr(_mw, "_blocks_vsplit_left", None),
                    getattr(_mw, "_blocks_vsplit_right", None)):
@@ -1181,6 +1181,12 @@ class MultiStageController:
             _set_right_frame_style(rf, "")
             _mw._stage_right.setEnabled(True)
             _mw.lbl_multi_scope.hide()
+            _mw.btn_follow_global.hide()
+            _mw.settings._sections["演出行为"].show()
+            _mw.settings.mode_combo.setEnabled(True)
+            _mw.settings.chk_beat_grid.setEnabled(True)
+            _mw.settings.chk_beat_grid.show()
+            _mw.settings.bpm_sync.show()
             try:
                 _mw.screen_setup_box.setVisible(False)
             except Exception:                                  # noqa: BLE001
@@ -1263,7 +1269,7 @@ class MultiStageController:
             from PySide6.QtCore import QTimer
             t = QTimer(spin)
             t.setSingleShot(True)
-            # ★ 2026-11-10（QA 10 连跑实测 1/10 落在 "0.1" 中间态）：400ms→700ms，
+            #
             #   每次输入都重置计时，并在提交前拦掉"还在输入"的文本形态。
             t.setInterval(700)
 
@@ -1634,11 +1640,11 @@ class MultiStageController:
                 wdg = getattr(pv, name, None)
                 if wdg is None:
                     continue
-                try:
-                    wdg.setParent(box)
-                except Exception:                              # noqa: BLE001
-                    pass
-                lay.addWidget(wdg)
+                wdg.setParent(box)
+                wdg.hide()
+            from stage_toolbar import view_button
+            _mw.btn_stage_view = view_button(_mw, box)
+            lay.addWidget(_mw.btn_stage_view)
             _mw.preview_toggles = box
             _mw._build_preview_overlay()
         except Exception as e:                                 # noqa: BLE001
@@ -1717,6 +1723,14 @@ class MultiStageController:
             act.triggered.connect(lambda _c=False: _mw._single_cfg_delete())
             _mw.single_cfg_menu.setMenu(menu)
             lay.addWidget(_mw.single_cfg_menu)
+            from stage_toolbar import config_picker, enter_multi
+            config_picker(_mw.single_cfg_menu, _mw.single_cfg_combo, _mw)
+            selector = _mw.single_mode_combo = ArrowComboBox()
+            selector.addItem("单屏输出", "stage")
+            selector.addItem("多屏多路输出", "multi")
+            selector.addItem("多屏单路输出", "single")
+            selector.activated.connect(lambda i: enter_multi(_mw, selector, i))
+            lay.addWidget(selector)
             _mw.preview_toolbar = bar
             _mw._single_cfg_loading = False
             _mw._refresh_single_cfg_combo()
@@ -1750,6 +1764,8 @@ class MultiStageController:
                     combo.addItem(c.get("name") or c.get("id"), c.get("id"))
                 idx = combo.findData(active)
                 combo.setCurrentIndex(max(0, idx))
+                from stage_toolbar import config_title
+                config_title(_mw.single_cfg_menu, combo)
                 combo.blockSignals(False)
             finally:
                 combo.blockSignals(False)
@@ -2048,6 +2064,15 @@ class MultiStageController:
             return
         cfg = st.active_config()
         _mw._refresh_output_name_labels()      # V6：名字标签跟着屏名走
+        current = _om.screen_by_id(cfg, st.selected_id) or _om.main_screen(cfg) or {}
+        kind = current.get("type", "main")
+        _mw.btn_follow_global.setVisible(kind == "independent" and bool(current.get("params")))
+        _mw.settings._sections["演出行为"].setVisible(kind not in ("split", "copy"))
+        # Beat clock and playback speed are shared by all outputs.
+        _mw.settings.chk_beat_grid.setVisible(kind == "main")
+        _mw.settings.bpm_sync.setVisible(kind == "main")
+        _mw.settings.mode_combo.setEnabled(kind not in ("split", "copy"))
+        _mw.settings.chk_beat_grid.setEnabled(kind == "main")
         # ★ BUG-D：选中屏变了 ⇒ 把右侧面板回填成该屏的**生效值**
         #   （以前只有单路切屏会调，多路下面板永远显示上一次全局值）
         try:
@@ -2073,21 +2098,12 @@ class MultiStageController:
                 except Exception:                              # noqa: BLE001
                     _css = ""
                 _set_right_frame_style(rf, _css)
-                # ★ BUG-D 波2：**切分屏没有自己的素材流** ⇒「演出行为」四项置灰
-                #   （节奏/灵敏度/节拍网格），并给一行说明；「画面效果」保持可用。
+                # ★ BUG-D 波2：**切分屏没有自己的素材流** ⇒「演出行为」置灰
+                #   （节奏/节拍网格），并给一行说明；「画面效果」保持可用。
                 #   ⚠ 选回 main/independent 必须恢复可用 —— 这里用 else 无条件恢复。
                 try:
                     _is_split = str((_cur or {}).get("type") or "") == "split"
-                    for _w in (getattr(_mw.settings, "mode_combo", None),
-                               getattr(_mw.settings, "sens", None),
-                               getattr(_mw.settings, "chk_beat_grid", None)):
-                        if _w is not None:
-                            _w.setEnabled(not _is_split)
                     _tip = ("切分屏的画面来自源屏，切换节奏请在源屏上调" if _is_split else "")
-                    for _w in (getattr(_mw.settings, "mode_combo", None),
-                               getattr(_mw.settings, "sens", None)):
-                        if _w is not None:
-                            _w.setToolTip(_tip or "")
                     _hint = getattr(_mw, "lbl_split_switch_hint", None)
                     if _hint is not None:
                         _hint.setText(_tip)
@@ -2131,9 +2147,9 @@ class MultiStageController:
                     _base = Tf("单路 · 当前屏幕：{}（Kv / 演出行为 / 画面效果只作用于这块屏；"
                                "性能与输出设置是全局的）", _sname)
                 if _n_ov > 0:
-                    lbl.setText(_base + Tf("　·　当前 {} 块屏使用独立画面参数", _n_ov))
-                else:
-                    lbl.setText(_base)
+                    _base += Tf("　·　当前 {} 块屏使用独立画面参数", _n_ov)
+                from stage_toolbar import screen_title
+                screen_title(lbl, _cur, _base)
                 # ★ U7 第二步：单路下参数按屏 ⇒ 面板必须**回填当前屏的生效值**
                 try:
                     from PySide6.QtCore import QTimer as _QT3
@@ -2224,6 +2240,9 @@ class MultiStageController:
                 lbl.setText("以下设置作用于当前屏幕「%s」" % (s.get("name") or "主屏幕"))
             if box is not None:
                 box.setVisible(False)
+
+        from stage_toolbar import screen_title
+        screen_title(lbl, s, lbl.text())
 
     def _host_top_bar(self, on):
         """把多屏控制条搬进页签行 / 搬回输出页（用户第 1 条）。

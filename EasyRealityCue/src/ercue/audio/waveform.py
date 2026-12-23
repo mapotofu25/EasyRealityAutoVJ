@@ -188,7 +188,7 @@ def _call(progress, v) -> None:
         pass
 
 
-def _decode_mono16k(path, progress=None):
+def _decode_mono16k(path, progress=None, cancelled=None):
     """PyAV 解码 + 重采样为**单声道 16 kHz float32 一维数组**；失败返回 None。"""
     path = str(path or "")
     if not path or not os.path.isfile(path):
@@ -216,6 +216,8 @@ def _decode_mono16k(path, progress=None):
             chunks = []
             got = 0
             for frame in c.decode(st):
+                if cancelled is not None and cancelled():
+                    return None
                 for fr in res.resample(frame):
                     a = fr.to_ndarray()                   # fltp mono → (1, N)
                     if a.ndim == 2 and a.shape[0] == 1:
@@ -252,7 +254,7 @@ def _plan_columns(n: int, columns, sr: int):
     return win, ncol
 
 
-def _band_energy_columns(mono, sr: int, win: int, ncol: int, progress=None):
+def _band_energy_columns(mono, sr: int, win: int, ncol: int, progress=None, cancelled=None):
     """每列三频段能量。分块 FFT 带通（见模块 docstring 之 3）。返回 3 个 float64 数组。"""
     x = mono.astype(np.float64, copy=False)
     total = win * ncol
@@ -263,6 +265,8 @@ def _band_energy_columns(mono, sr: int, win: int, ncol: int, progress=None):
     n_chunks = max(1, (ncol + chunk_cols - 1) // chunk_cols)
     ci = 0
     for c0 in range(0, ncol, chunk_cols):
+        if cancelled is not None and cancelled():
+            return None
         c1 = min(ncol, c0 + chunk_cols)
         s0, s1 = c0 * win, c1 * win
         a0, a1 = max(0, s0 - ov), min(total, s1 + ov)     # 带上下文的块
@@ -350,7 +354,7 @@ def _colors(e_low, e_mid, e_high, gamma: float = GAMMA, ref_pct: float = COLOR_R
 # ==========================================================================
 # 公开 API
 # ==========================================================================
-def compute(path, columns=None, progress=None):
+def compute(path, columns=None, progress=None, cancelled=None):
     """从音频文件算出整轨波形数据。失败返回 None（**绝不抛到调用方**）。
 
     参数：
@@ -360,7 +364,7 @@ def compute(path, columns=None, progress=None):
                   本函数**在调用方线程内同步执行**，线程调度由 UI 负责。
     """
     _call(progress, 0.0)
-    mono = _decode_mono16k(path, progress)
+    mono = _decode_mono16k(path, progress, cancelled)
     if mono is None or mono.size == 0:
         return None
     sr = ANALYSIS_SR
@@ -368,7 +372,10 @@ def compute(path, columns=None, progress=None):
     duration = n / float(sr)                                # ★ 真实时长
     win, ncol = _plan_columns(n, columns, sr)
     _call(progress, 0.50)
-    e_low, e_mid, e_high = _band_energy_columns(mono, sr, win, ncol, progress)
+    bands = _band_energy_columns(mono, sr, win, ncol, progress, cancelled)
+    if bands is None:
+        return None
+    e_low, e_mid, e_high = bands
     _call(progress, 0.92)
     amp = _amp_columns(mono, win, ncol)
     r, g, b = _colors(e_low, e_mid, e_high)
@@ -413,7 +420,7 @@ def _load_cache(path: str, want_columns=None):
 
 
 def load_or_compute(audio_path, columns=None, progress=None,
-                    use_cache=True, force=False):
+                    use_cache=True, force=False, cancelled=None):
     """先查缓存；命中直接返回（**不再解码**），否则 `compute` 并写缓存。
 
     `use_cache=False` 或 `force=True` 可强制重算。失败返回 None。
@@ -425,7 +432,7 @@ def load_or_compute(audio_path, columns=None, progress=None,
         if cached is not None:
             _call(progress, 1.0)
             return cached
-    data = compute(ap, columns=columns, progress=progress)
+    data = compute(ap, columns=columns, progress=progress, cancelled=cancelled)
     if data is not None and cp:
         _save_cache(cp, data)
     return data

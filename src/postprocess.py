@@ -220,6 +220,58 @@ def fx_deform(bgr, strength, spectrum, seed):
     return out
 
 
+def fx_zoom_blur(bgr, strength):
+    """Average four zoomed views and the original, centered on the image."""
+    if strength <= 0:
+        return bgr
+    h, w = bgr.shape[:2]
+    total = bgr.astype(np.uint16)
+    for i in range(1, 5):
+        dx, dy = int(w * strength * i / 40 + 0.5), int(h * strength * i / 40 + 0.5)
+        total += cv2.resize(bgr[dy:h-dy, dx:w-dx], (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.convertScaleAbs(total, alpha=0.2)
+
+
+_LENS_MAPS = {}
+
+
+def fx_lens_distortion(bgr, strength):
+    """Radial barrel distortion with the image center fixed."""
+    if strength <= 0:
+        return bgr
+    h, w = bgr.shape[:2]
+    # 换歌时随机 Filter 会每帧使用该效果；畸变映射只依赖 (w,h,强度)，缓存复用。
+    key = (w, h, round(float(strength), 4))
+    maps = _LENS_MAPS.get(key)
+    if maps is None:
+        camera = np.array([[w/2, 0, (w-1)/2], [0, h/2, (h-1)/2], [0, 0, 1]], np.float64)
+        coeffs = np.array([-0.15 * strength, 0.0, 0.0, 0.0])
+        maps = cv2.initUndistortRectifyMap(camera, coeffs, None, camera, (w, h), cv2.CV_16SC2)
+        if len(_LENS_MAPS) >= 12:
+            _LENS_MAPS.clear()
+        _LENS_MAPS[key] = maps
+    xy, frac = maps
+    return cv2.remap(bgr, xy, frac, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def fx_mirror(bgr, strength):
+    """Reflect the left side into the right side, preserving an odd center column."""
+    half = bgr.shape[1] // 2
+    if not half or strength <= 0:
+        return bgr
+    result = bgr.copy()
+    right = result[:, -half:]
+    cv2.addWeighted(right, 1.0-strength, cv2.flip(bgr[:, :half], 1), strength, 0, dst=right)
+    return result
+
+
+def fx_monochrome(bgr, strength):
+    if strength <= 0:
+        return bgr
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    return cv2.addWeighted(bgr, 1.0-strength, cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), strength, 0)
+
+
 _FX = {
     "chromatic": fx_chromatic,
     "bloom": fx_bloom,
@@ -231,7 +283,11 @@ _FX = {
     "grain": fx_grain,
     "pixelate": fx_pixelate,
     "spectrum": fx_spectrum,
+    "mirror": fx_mirror,
     "deform": fx_deform,
+    "zoom_blur": fx_zoom_blur,
+    "lens_distortion": fx_lens_distortion,
+    "monochrome": fx_monochrome,
 }
 
 
@@ -327,7 +383,8 @@ def _level01(e):
 
 
 def postfx_effects_bgr(canvas, bgr, postfx_cfg, seed=0, mods=None, spectrum=None,
-                       reset_trails=False, effects_override=None, trail_key=None):
+                       reset_trails=False, effects_override=None, trail_key=None,
+                       filter_override=None):
     """在**已有的 BGR 缓冲**上跑后处理特效链。返回 `(bgr, changed)`。
 
     ★ 2026-10-28（性能，用户实测 5800X 30%）：从 `apply_postfx` 拆出来，目的是让
@@ -341,9 +398,7 @@ def postfx_effects_bgr(canvas, bgr, postfx_cfg, seed=0, mods=None, spectrum=None
     """
     if reset_trails:
         fx_trails(None, 0.0, reset=True, key=trail_key)
-    if not postfx_cfg or not postfx_cfg.get("enabled", True):
-        return bgr, False
-    active = effect_strengths(postfx_cfg, mods, effects_override)
+    active = effect_strengths(postfx_cfg, mods, effects_override, filter_override)
     if not active:
         return bgr, False
     if bgr is None:
@@ -366,19 +421,28 @@ def postfx_effects_bgr(canvas, bgr, postfx_cfg, seed=0, mods=None, spectrum=None
     return bgr, True
 
 
-def effect_strengths(postfx_cfg, mods=None, effects_override=None):
+def effect_strengths(postfx_cfg, mods=None, effects_override=None, filter_override=None):
     """The ordered, normalized pixel operations shared by CPU and GPU backends."""
-    if not postfx_cfg or not postfx_cfg.get("enabled", True):
+    if not postfx_cfg:
         return []
-    effects = effects_override if effects_override is not None else (postfx_cfg.get("effects") or {})
+    stored = postfx_cfg.get("effects") or {}
+    effects = effects_override if effects_override is not None else stored
+    if not postfx_cfg.get("enabled", True):
+        effects, filter_override = {}, None
     mods = mods or {}
     result = []
     for name, effect in effects.items():
-        if name not in _FX or not effect.get("on"):
+        if name == "spectrum" or name not in _FX or not effect.get("on"):
             continue
         strength = _level01(effect) * max(0.0, min(1.0, mods.get(name, 1.0)))
         if strength > 0:
             result.append((name, strength))
+    if filter_override is not None:
+        from dj_filter import apply_override
+        result = apply_override(result, filter_override)
+    overlay = stored.get("spectrum") or {}
+    if overlay.get("on") and _level01(overlay) > 0:
+        result.append(("spectrum", _level01(overlay)))
     return result
 
 

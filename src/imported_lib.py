@@ -49,7 +49,7 @@ _SCHEMA = (
     " fp_id TEXT DEFAULT '', file_md5 TEXT DEFAULT '',"
     " sections_auto INTEGER DEFAULT 1,"
     # ★ 2026-11-26：ERLIB 手动 Build Up（{start,beats}）随包导入。
-    " build_up TEXT DEFAULT '')",
+    " build_up TEXT DEFAULT '', scan_version TEXT DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS idx_imp_name ON songs(file_name)",
     # ★ 2026-10-27 曲库识别增强：导入歌的波形（zlib 压缩 JSON BLOB）。
     "CREATE TABLE IF NOT EXISTS waveforms ("
@@ -106,7 +106,8 @@ def _migrate(conn):
                        ("fp_id", " fp_id TEXT DEFAULT ''"),
                        ("file_md5", " file_md5 TEXT DEFAULT ''"),
                        ("sections_auto", " sections_auto INTEGER DEFAULT 1"),
-                       ("build_up", " build_up TEXT DEFAULT ''")):
+                       ("build_up", " build_up TEXT DEFAULT ''"),
+                       ("scan_version", " scan_version TEXT DEFAULT ''")):
         if _col in cols:
             continue
         try:
@@ -137,6 +138,40 @@ def open_meta(base_dir):
     conn.commit()
     _migrate(conn)
     return conn
+
+
+def cue_aliases(base_dir, songs):
+    """Map embedded cue IDs to playable imports, keeping cue hashes as fallback."""
+    db = storage_join(base_dir, "fingerprints.db")
+    if not songs or not os.path.isfile(db) or not os.path.isfile(meta_db_path(base_dir)):
+        return {}
+    from contextlib import closing
+    by_fp, by_md5 = {}, {}
+    with closing(open_meta(base_dir)) as meta:
+        for sid, fp, md5 in meta.execute(
+                "SELECT song_id, fp_id, file_md5 FROM songs ORDER BY song_id"):
+            if fp:
+                by_fp.setdefault(fp, sid)
+            if md5 and len(md5) == 32:
+                by_md5.setdefault(md5.lower(), sid)
+    aliases = {}
+    with closing(sqlite3.connect(db, timeout=0.25)) as hashes:
+        for fp, rec in list(songs.items()):
+            if not isinstance(rec, dict):
+                continue
+            sid = by_fp.get(fp)
+            if sid is None:
+                sid = by_md5.get(str(rec.get("file_md5") or "").lower())
+            if sid is None:
+                continue
+            try:
+                cue_id = int(rec["song_id"])
+            except (TypeError, ValueError, KeyError):
+                continue
+            if sid != cue_id and hashes.execute(
+                    "SELECT 1 FROM fingerprints WHERE song_id=? LIMIT 1", (sid,)).fetchone():
+                aliases[cue_id] = sid
+    return aliases
 
 
 def count(base_dir):
@@ -192,8 +227,8 @@ def add_song(conn, sid, meta, cover_path="", pack="", manual=None, waveform=None
         " song_id, file_name, file_size, duration, artist, title, rel_path,"
         " genres, styles, source, level, ai_zh, grid, cover_path, imported_at,"
         " pack, manual, sections, sections_raw, fp_id, file_md5, sections_auto,"
-        " build_up)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " build_up, scan_version)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (int(sid), m.get("file_name", ""), int(m.get("file_size") or 0),
          float(m.get("duration") or 0.0), m.get("artist", ""),
          m.get("title", ""), m.get("rel_path", ""),
@@ -202,7 +237,7 @@ def add_song(conn, sid, meta, cover_path="", pack="", manual=None, waveform=None
          cover_path or "", time.time(), str(pack or ""),
          _j(manual_val), _j(m.get("sections")), _j(m.get("sections_raw")),
          str(m.get("fp_id") or ""), str(m.get("file_md5") or ""),
-         int(m.get("sections_auto", 1) or 0), _j(m.get("build_up"))))
+         int(m.get("sections_auto", 1) or 0), _j(m.get("build_up")), str(m.get("scan_version") or "")))
     # 这首歌已经正式导入 ⇒ 之前“跳过重复”时暂存的文件名标记可以删掉，
     # 避免同一个文件以后又用旧包里的 Build Up 覆盖新数据。
     try:
@@ -266,14 +301,21 @@ def lookup_file_names(base_dir):
     return out
 
 
-def lookup_grids(base_dir):
-    """`{sid: grid}` —— 给 `engine.set_song_grids()` 用。
+def trusted_grid(grid, beat_len, anchor, conf, user_marked):
+    """本地曲库与分析包使用同一套接管条件。旧 local 和 DJ2106 都可能是 grid_ver=9。"""
+    import math
+    if not (0.2 < beat_len < 1.5 and math.isfinite(anchor)):
+        return False
+    if user_marked:
+        return True
+    source = grid.get("src")
+    return (math.isfinite(conf) and conf >= 0.6
+            and (source in ("vdj", "bt")
+                 or (source == "local" and grid.get("section_model") == "DJ2106")))
 
-    ⚠ 过滤条件必须与 ui_main 里本机曲库那条**完全一致**（同一套门槛），
-      否则导入的歌会比本机扫的歌"更容易被网格接管"，出现行为不一致：
-        · 只认可信来源 `vdj` / `bt`（local 小节头不可信）
-        · `conf >= 0.6` 且 `beat_len ∈ (0.2, 1.5)`
-    """
+
+def lookup_grids(base_dir):
+    """提供经过 trusted_grid 验证的 {sid: grid} 供 engine.set_song_grids 使用。"""
     out = {}
     try:
         if not os.path.isfile(meta_db_path(base_dir)):
@@ -304,18 +346,13 @@ def lookup_grids(base_dir):
                         g = _bg.effective_grid(g, manual, {}) or g
                     except Exception:                        # noqa: BLE001
                         pass
-                if not user_marked:
-                    if g.get("src") not in ("vdj", "bt"):
-                        continue
                 try:
                     bl = float(g.get("beat_len") or 0.0)
                     anchor = float(g.get("anchor"))
                     conf = float(g.get("conf") or 0.0)
                 except Exception:                                # noqa: BLE001
                     continue
-                if (not user_marked) and conf < 0.6:
-                    continue
-                if not (0.2 < bl < 1.5):
+                if not trusted_grid(g, bl, anchor, conf, user_marked):
                     continue
                 out[int(sid)] = {"bpm": g.get("bpm"), "beat_len": bl,
                                  "anchor": anchor, "conf": conf,
@@ -323,7 +360,7 @@ def lookup_grids(base_dir):
                                  "segments": list(g.get("segments") or []),
                                  "anchors": list(g.get("anchors") or []),
                                  "flip": 0.0, "manual": manual,
-                                 "build_up": build_up}
+                                 "build_origin": g.get("build_origin"), "build_up": build_up}
         finally:
             c.close()
     except Exception:                                            # noqa: BLE001
@@ -333,6 +370,22 @@ def lookup_grids(base_dir):
 
 # ★ 2026-10-30 用户「大砍刀」：`lookup_genres()`（给 engine.set_song_genres 用）随
 #   曲风识别一并删除。包里的 genres 列保留不动（老包照常导入，只是不再读）。
+
+
+def save_live_markers(base_dir, sid, items):
+    """Update only the selected imported song, without touching its original pack."""
+    from contextlib import closing
+    from pathlib import Path
+
+    uri = Path(meta_db_path(base_dir)).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=.05)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT grid FROM songs WHERE song_id=?", (sid,)).fetchone()
+        if not row or not isinstance(grid := _p(row[0]), dict):
+            raise ValueError("Missing imported song grid")
+        grid["build_origin"] = "manual"
+        db.execute("UPDATE songs SET grid=?, build_up=? WHERE song_id=?",
+                   (_j(grid), _j(items), sid))
 
 
 def lookup_build_ups(base_dir):
@@ -373,6 +426,20 @@ def lookup_build_ups(base_dir):
     except Exception:                                            # noqa: BLE001
         pass
     return by_sid, by_name
+
+
+def performance_marker_count(path, record, by_sid, by_name):
+    """Use the same marker precedence for the scan summary and library badge."""
+    from build_up_timing import markers
+    local = markers(record)
+    if local or ((record or {}).get("grid") or {}).get("build_origin") == "manual":
+        return len(local)
+    try:
+        sid = int((record or {}).get("song_id") or 0)
+    except (TypeError, ValueError, OverflowError):
+        sid = 0
+    name = os.path.basename(str(path)).lower()
+    return len(markers({"build_up": by_sid.get(sid) or by_name.get(name)}))
 
 
 def lookup_sections(base_dir):

@@ -332,7 +332,8 @@ class WaveformWorker(QThread):
                     self.progressed.emit(_job, float(frac))
 
             try:
-                data = wf.load_or_compute(job, progress=_prog)
+                data = wf.load_or_compute(job, progress=_prog,
+                                          cancelled=lambda: not self._is_current(seq))
             except Exception:                              # noqa: BLE001
                 log.exception("计算波形失败: %s", job)
                 data = None
@@ -1147,12 +1148,12 @@ class CueTimeline(QWidget):
                 if k % 8 == 0 and show_phrase:
                     p.setPen(QColor(theme.c("mark_phrase")))
                     p.drawLine(QPointF(x, theme.RULER_H - 8), QPointF(x, theme.RULER_H))
-                    p.drawText(int(x) - 3, 22, "\u25c6")
+                    p.drawRect(int(x) - 1, 19, 2, 2)
                 elif show_bar:
                     p.setPen(QPen(grid.darker(120), 1))
                     p.drawLine(QPointF(x, theme.RULER_H - 6), QPointF(x, theme.RULER_H))
                     p.setPen(QColor(theme.c("mark_bar")))
-                    p.drawText(int(x) - 2, 22, "\u25cf")
+                    p.drawLine(int(x), 20, int(x), 23)
         p.setPen(QPen(grid, 1))
         p.drawLine(0, theme.RULER_H, W, theme.RULER_H)
 
@@ -1321,7 +1322,7 @@ class CueTimeline(QWidget):
             if ghost_dx:                                     # ★ 第六轮：副本预演（丢失样式按正常块画）
                 self._paint_dup_ghost(p, x0 + ghost_dx, x1 + ghost_dx, row_rect, col)
             return
-        p.setBrush(col.lighter(140) if sel else col)
+        p.setBrush(col.darker(145) if sel else col.darker(165))
         p.setPen(QPen(QColor("#ffffff") if sel else col.darker(150), 2 if sel else 1))
         p.drawRoundedRect(rect, 3, 3)
         # ★ 需求 11：素材音轨波形（**独立新绘制路径**，画在片段块内；受开关控制）
@@ -1639,17 +1640,12 @@ class CueTimeline(QWidget):
     def keyPressEvent(self, e):
         """★ 需求 3 / #18：`Esc` 退出剪辑态 + 再制态（其余键交回基类）。"""
         if e.key() == Qt.Key_Escape:
-            changed = False
-            if self._dup_mode:
-                # ★ 第六轮：取消复制 —— 清掉副本预演（原件回到按下位置），不发副本
+            changed = self._dup_mode or any(g is not None for g in (
+                self._drag, self._trim, self._resize, self._blank, self._box))
+            if changed:
+                # 取消手势本身，避免退出剪辑态后松开左键仍提交位移。
                 self._cancel_gesture()
                 self._dup_mode = False
-                changed = True
-            if self._box is not None or self._blank is not None:
-                # ★ 第九轮：Esc 取消在途框选
-                self._blank = None
-                self._box = None
-                changed = True
             if self.sel_multi:
                 # ★ 第九轮②：Esc 清多选 ⇒ 回到单选（锚点）⇒ 面板恢复可编辑
                 self.sel_multi.clear()

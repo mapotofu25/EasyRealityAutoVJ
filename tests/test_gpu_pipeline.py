@@ -92,6 +92,17 @@ def test_blackout_still_suppresses_build_up_flash(stage):
     assert np.all(actual[:, :, 3] == 255)
 
 
+def test_raw_readback_matches_qimage(stage):
+    img = image(sample(64, 48))
+    sc = scene(img)
+    normal = pixels(stage.compose(sc))
+    raw = stage.compose(sc, raw=True)
+    assert isinstance(raw, tuple)
+    data, w, h = raw
+    arr = np.frombuffer(data, np.uint8).reshape(h, w, 4)
+    np.testing.assert_array_equal(arr, normal)
+
+
 @pytest.mark.parametrize('blend', ['lighten', 'darken', 'multiply'])
 @pytest.mark.parametrize('opacity', [0.0, 0.37, 1.0])
 def test_alpha_blend_matches_qpainter(stage, blend, opacity):
@@ -199,6 +210,70 @@ def test_preview_targets_are_reused_and_bounded(stage):
     assert stage._preview_fbos[(320,180)].glo == first
     stage.read_image(64,32)
     assert len(stage._preview_fbos) == 2
+
+
+@pytest.mark.parametrize("scale", [1, 2])
+def test_mapping_alpha_retains_black_and_partial_coverage_in_output_and_preview(stage, scale):
+    import mapping_render
+    # All three black regions look identical on their own. Only alpha can
+    # distinguish a hole, a translucent shadow and an opaque black graphic.
+    top = np.zeros((32, 64, 4), np.uint8)
+    top[:, 16:32, 3] = 128
+    top[:, 32:48, 3] = 255
+    top[:, 48:] = (0, 0, 128, 128)
+    plan = scene(image(top), mapping_alpha=True, out_w=64*scale, out_h=32*scale)
+    plan["alpha"] = False  # physical output itself is opaque
+    frame = stage.compose(plan)
+    for img in (frame, stage.read_image(32, 16)):
+        assert img.format() == QImage.Format_ARGB32_Premultiplied
+        w, h = img.width(), img.height()
+        samples = np.arange(1, 8, 2) * w // 8
+        np.testing.assert_array_equal(pixels(img)[h//2, samples], top[16, 8::16])
+        canvas = image(np.full((h, w, 4), (200, 0, 0, 255), np.uint8))
+        placement = mapping_render.Placement(
+            "overlay", (0, 0, w, h), "normal", 100, (0, 0, 0, 0), 0, False, False)
+        mapping_render.compose(canvas, [placement], {"overlay": img})
+        np.testing.assert_allclose(pixels(canvas)[h//2, samples],
+            [(200, 0, 0, 255), (100, 0, 0, 255), (0, 0, 0, 255), (100, 0, 128, 255)], atol=1)
+    # Reused FBOs must switch back to an opaque clear for independent routes.
+    plan["mapping_alpha"] = False
+    assert np.all(pixels(stage.compose(plan))[:, :, 3] == 255)
+
+
+@pytest.mark.parametrize("treatment", ["lut", "postfx"])
+def test_mapping_preview_is_premultiplied_after_lift_or_spatial_fx(stage, treatment):
+    top = np.zeros((32, 64, 4), np.uint8)
+    top[:, 24:32] = (0, 32, 0, 32)
+    top[:, 32:] = (255, 255, 255, 255)
+    plan = scene(image(top), mapping_alpha=True)
+    if treatment == "lut":
+        lut = np.full((1, 256, 4), 192, np.uint8)
+        plan["lut"] = QImage(lut.data, 256, 1, 1024, QImage.Format_RGBA8888).copy()
+    else:
+        plan["postfx"] = {"effects": [("chromatic", 1.0)]}
+    frame = stage.compose(plan)
+    np.testing.assert_array_equal(pixels(frame)[:, :, 3], top[:, :, 3])
+    for img in (frame, stage.read_image(32, 16)):
+        result = pixels(img)
+        assert np.all(result[:, :, :3] <= result[:, :, 3:])
+        assert np.all(result[:, :img.width()//4] == 0)
+
+
+@pytest.mark.parametrize("fmt", [QImage.Format_RGBA8888, QImage.Format_ARGB32])
+def test_mapping_resizes_straight_alpha_without_sampling_hidden_colors(stage, fmt):
+    from PySide6.QtGui import QColor
+    src = QImage(2, 1, fmt)
+    src.setPixelColor(0, 0, QColor(255, 0, 0, 0))
+    src.setPixelColor(1, 0, QColor(0, 0, 255, 255))
+    config = dict(w=64, h=32, layers=[dict(img=src, w=64, h=32, slot="edge")])
+    stage.compose(config)  # same texture slot as a preceding non-mapped scene
+    config["mapping_alpha"] = True
+    frame = stage.compose(config)
+    for result in (frame, stage.read_image(32, 16)):
+        bgra = pixels(result)
+        assert np.any((bgra[:, :, 3] > 0) & (bgra[:, :, 3] < 255))
+        assert not np.any(bgra[:, :, 2])
+        np.testing.assert_array_equal(bgra[:, :, 0], bgra[:, :, 3])
 
 
 def test_collection_accepts_alpha_lighten_and_reports_other_limits():

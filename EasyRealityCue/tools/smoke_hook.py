@@ -141,7 +141,7 @@ if os.environ.get("ERCUE_SMOKE") == "1":
             except Exception as e:                           # noqa: BLE001
                 errs.append("%s: %s: %s" % (name, type(e).__name__, e))
 
-        # 真带 alpha 的素材在全库里只有约 6.7%（实测 120 个里 8 个），抽样 20 个经常一个都抽不到。
+        #
         # 凑不够 3 个就继续往下扫（封顶 80 个，避免冒烟太慢）。
         if len(alpha_names) < 3:
             for name in movs[:80]:
@@ -207,6 +207,124 @@ if os.environ.get("ERCUE_SMOKE") == "1":
                          and alpha_png_ok >= 1 and seek_ok)
         return out
 
+    def _editor_roundtrip(win, mode):
+        """仅在独立的自检工作区内操作，分两次实际启动验证保存及恢复。"""
+        from PySide6.QtWidgets import QApplication
+        from ercue.model import session_store, ercue_io
+        from ercue.ui.window import PRODUCT_VERSION
+        from pathlib import Path
+        root = Path(_MEDIA).resolve()
+        if not _MEDIA or Path(session_store.base_dir()).resolve() != root / "workspace":
+            raise RuntimeError("需要单独的自检目录")
+        win._interactive = False
+        target = root / "smoke16.ercue"
+        if mode in ("gif", "gif-reopen"):
+            target = root / "gif-test.ercue"
+            if mode == "gif":
+                assert not target.exists() and not win._sheet().tracks
+                win.add_track("GIF preview", duration_sec=30, bpm=120)
+                cid = win.add_media_paths([str(root / "animation.gif")])[0]
+                it = win.add_cue(win._layers()[0].lyr_id, cid, 0)
+                assert it.end_sec >= 5
+                it.trans_in_sec = it.trans_out_sec = 0
+                assert win.export_sheet(str(target), force=True)
+                assert win.import_sheet(str(target))
+            assert win.session.backing_path == str(target)
+            samples = []
+            for sec in (.03, .15, .33, .45, 1.23, 1.35, 3.03, 3.15):
+                win._set_pos(sec)
+                win.preview._compose()
+                frame = win.preview._img
+                samples.append(frame.pixelColor(frame.width() // 2, frame.height() // 2).name())
+            assert samples == ["#ff0000", "#0000ff"] * 4, samples
+            win._set_pos(0)
+            win.toggle_play()
+            import time
+            end = time.monotonic() + 1.3
+            changes = []
+            while time.monotonic() < end:
+                QApplication.processEvents()
+                frame = win.preview._img
+                if frame is not None and win._pos > .3:
+                    color = frame.pixelColor(frame.width() // 2, frame.height() // 2).name()
+                    if not changes or changes[-1] != color:
+                        changes.append(color)
+                time.sleep(.01)
+            win._stop_play()
+            assert len(changes) >= 3, changes
+            assert win._flush_autosave()
+            return dict(mode=mode, version=PRODUCT_VERSION, samples=samples, changes=changes)
+        if mode == "edit":
+            assert not target.exists() and not win._sheet().tracks
+            assert win.guide_action.isVisible() and win.track_panel.btn_import.isVisible()
+            song = os.environ.get("ERCUE_SMOKE_SONG", "")
+            audio_path = root / (song or "smoke_audio.wav")
+            assert audio_path.resolve().parent == root
+            assert win.import_audio_as_new_track(str(audio_path))
+            win.undo()
+            assert not win._sheet().tracks
+            win.redo()
+            assert len(win._sheet().tracks) == 1
+            cid = win.add_media_paths([str(root / "smoke_video.mp4")])[0]
+            cue = win.add_cue(win._layers()[0].lyr_id, cid, 0)
+            if song:
+                # 完整曲目联测须等身份回执，避免强制导出时跳过指纹。
+                import time
+                end = time.monotonic() + 90
+                while win._id_scan is not None and time.monotonic() < end:
+                    QApplication.processEvents()
+                    time.sleep(.02)
+                identity = win._track().identity
+                assert identity.file_md5 and identity.fp_id
+                cue.end_sec = identity.duration_sec
+                cue.trans_in_sec = cue.trans_out_sec = 0
+            win.sld.setValue(250)
+            win.preview._compose()
+            assert abs(win._pos - 0.25) < .001 and win.preview._img is not None
+            assert win.export_sheet(str(target), force=True)
+            assert win.import_sheet(str(target))
+            win._set_pos(.25)
+            assert win._flush_autosave()
+        elif mode == "reopen":
+            assert win.session.backing_path == str(target) and abs(win._pos - .25) < .001
+        else:
+            raise ValueError(mode)
+        assert win._layers()[0].items and win._sheet().media
+        assert all(Path(p).is_file() for p in win.session.media_paths.values())
+        assert len(win.session.media_paths) == 1
+        QApplication.processEvents()
+        assert win.tabs.count() == 3
+        panel = win.track_panel
+        # 新版曲目信息默认收起，先展开再验证收起、重开的高度变化。
+        assert not panel.details.isVisible()
+        panel.info_toggle.click()
+        QApplication.processEvents()
+        assert panel.details.isVisible()
+        before = panel.lst.height()
+        for i in (0, 2):
+            win.tabs._secs[i].header.setChecked(False)
+        QApplication.processEvents()
+        win.tabs._rebalance()
+        QApplication.processEvents()
+        expanded = panel.lst.height()
+        assert expanded > before and expanded > 76, (before, expanded)
+        panel.info_toggle.click()
+        QApplication.processEvents()
+        folded = panel.lst.height()
+        assert folded > expanded and not panel.details.isVisible()
+        panel.info_toggle.click()
+        win.tabs.expand_all()
+        QApplication.processEvents()
+        assert panel.details.isVisible()
+        if win.inspector.isVisible():
+            win.inspector.click()
+            assert win.props_stack.isVisible()
+            win.inspector.click()
+        return dict(mode=mode, version=PRODUCT_VERSION, position=win._pos,
+                    list_heights=[before, expanded, folded],
+                    size=[win.width(), win.height()], scale=win.devicePixelRatioF(),
+                    tracks=len(win._sheet().tracks), clips=len(win._layers()[0].items))
+
     def _run_smoke(win):
         import types
         info = {"ok": True, "stage": _STAGE, "skipped": sorted(_SKIP)}
@@ -226,6 +344,12 @@ if os.environ.get("ERCUE_SMOKE") == "1":
                 info["sounddevice"] = getattr(sounddevice, "__version__", "?")
 
             info["main_window"] = win.__class__.__name__
+            info["title"] = win.windowTitle()
+            info["export_tip"] = win.btn_export.toolTip()
+            info["save_tip"] = win.save_state.toolTip()
+            mode = os.environ.get("ERCUE_SMOKE_EDITOR")
+            if mode:
+                info["editor"] = _editor_roundtrip(win, mode)
             info["has_timeline"] = bool(getattr(win, "timeline", None))
             info["has_preview"] = bool(getattr(win, "preview", None))
             info["has_audio"] = bool(getattr(win, "audio", None))
@@ -239,6 +363,7 @@ if os.environ.get("ERCUE_SMOKE") == "1":
             try:
                 from PySide6.QtWidgets import QApplication as _QApp
                 _a = _QApp.instance()
+                info["display_name"] = _a.applicationDisplayName()
                 info["qt_application_version"] = (_a.applicationVersion() if _a else "")
             except Exception as _e:                          # noqa: BLE001
                 info["qt_application_version"] = "ERR: %s" % _e

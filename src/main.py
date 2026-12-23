@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Easy Reality AutoVJ 软件入口"""
+from diagnostic_privacy import open_log, protect_console
 from app_paths import storage_join
 import sys
 import os
@@ -47,7 +48,7 @@ def _install_crash_log():
       Windows 事件日志只给了 `EasyRealityAutoVJ.exe` + `shiboken6.abi3.dll` +
       `0xc0000005`（访问冲突），没有 Python 栈 ⇒ 完全看不出是哪一行。
       `faulthandler.enable(file=...)` 会在**崩溃那一刻**把当时所有线程的 Python 栈
-      写进 `crash.log`；`sys.excepthook` 把未被捕获的 Python 异常写进 `error.log`
+      经非阻塞管道尽力写入脱敏摘要 `crash.log`，进程立即终止时可能丢失最后几行；`sys.excepthook` 把未被捕获的 Python 异常写进 `error.log`
       （打包成 --windowed 后 stderr 不可见，等于白丢）。
     失败绝不影响启动（连目录都建不了就直接放弃）。
     """
@@ -57,15 +58,13 @@ def _install_crash_log():
         import traceback
         d = config.app_base_dir()
         os.makedirs(d, exist_ok=True)
-        _CRASH_FP = open(storage_join(d, "crash.log"), "a", buffering=1,
-                         encoding="utf-8", errors="replace")
-        _CRASH_FP.write("\n===== %s 启动 pid=%d =====\n"
-                        % (time.strftime("%Y-%m-%d %H:%M:%S"), os.getpid()))
+        from diagnostic_export import fault_pipe
+        _CRASH_FP = fault_pipe(storage_join(d, "crash.log"))
         faulthandler.enable(file=_CRASH_FP, all_threads=True)
 
         def _hook(tp, val, tb):
             try:
-                with open(storage_join(d, "error.log"), "a", encoding="utf-8",
+                with open_log(storage_join(d, "error.log"), "a", encoding="utf-8",
                           errors="replace") as f:
                     f.write("\n===== %s =====\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
                     traceback.print_exception(tp, val, tb, file=f)
@@ -134,7 +133,7 @@ def _log_startup(rows):
         old.append("[%s] %s   版本=%s   exe=%s"
                    % (time.strftime("%Y-%m-%d %H:%M:%S"), "   ".join(rows),
                       _vk or "?", sys.executable))
-        with open(path, "w", encoding="utf-8") as f:
+        with open_log(path, "w", encoding="utf-8") as f:
             f.write("\n".join(old[-30:]) + "\n")
     except Exception:
         pass
@@ -142,6 +141,7 @@ def _log_startup(rows):
 
 def main():
     global config
+    protect_console()
     t_all = time.perf_counter()
     # ★ 2026-11-11（现场：主线程 150~600ms 停顿）：GIL 默认 5ms 切换一次。
     #   10 层 QPainter + 解码线程每帧大量短 Python/C 调用时，GUI 要等 5ms 的整数倍
@@ -187,111 +187,119 @@ def main():
             QMessageBox.information(None, "Easy Reality AutoVJ", T("请先关闭正在运行的旧版本，再迁移数据。"))
             return
     try:
-        from startup_data import prepare_data
+        from startup_data import prepare_data, accept_data, rollback_data
         suite_lock = QLockFile(str(data_root() / "erlib.lock"))
         if not suite_lock.tryLock(0):
-            raise ValueError(T("请先关闭 ERLIB 曲库工具，再管理数据。"))
-        try:
-            prepare_data(app, legacy_lock_held=True)
-        finally:
-            suite_lock.unlock()
+            raise ValueError(T("请先关闭 Easy Reality Library，再管理数据。"))
+        upgraded = prepare_data(app, legacy_lock_held=True)
     except Exception as exc:
         QMessageBox.critical(None, "Easy Reality AutoVJ", Tf("数据迁移失败，原始数据已保留。\n{}", exc))
         raise SystemExit(1)
-    import config
-    import theme
-    _install_crash_log()
-
-    # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，
-    #   绝不影响启动（打包后从 _MEIPASS/assets 取，源码运行从项目根 assets/ 取）。
+    accepted = False
     try:
-        from PySide6.QtGui import QIcon
-        import appicon
-        _icon = appicon.icon_path("autovj")
-        if _icon:
-            app.setWindowIcon(QIcon(_icon))
-    except Exception:
-        pass
+        import config
+        import theme
+        _install_crash_log()
 
-    # 主题（亮/暗），读用户上次选择
-    t = time.perf_counter()
-    from state_store import StateStore
-    from project_lifecycle import recover_active_project
-    startup_store = StateStore(Path(config.app_base_dir()))
-    try:
-        cfg = recover_active_project(startup_store, startup_store.load())
-    except InterruptedError:
-        return
-    except Exception as exc:
-        QMessageBox.critical(None, T("工程不可用"), str(exc))
-        return
-    cfg.setdefault("theme", config.DEFAULTS["theme"])
-    theme.apply(app, cfg["theme"])
-    mark("配置", t)
-
-    from i18n import set_lang
-    from media_storage_ui import prepare_startup_library
-    set_lang(cfg.get("lang") or "zh")
-    if not prepare_startup_library(startup_store, cfg):
-        return
-
-    # 预热 PyAV：第一次 import av 要 ~65ms，如果等到切到 alpha 素材时再导入，
-    # 那一下就会卡在渲染线程上（切换卡顿）。启动时先付掉这个钱。
-    t = time.perf_counter()
-    try:
-        import av  # noqa: F401
-    except Exception:
-        pass
-    mark("PyAV", t)
-
-    # 启动画面：先让用户看到东西，再去做重活
-    t = time.perf_counter()
-    splash = None
-    try:
-        from PySide6.QtWidgets import QSplashScreen
-        splash = QSplashScreen(_make_splash(cfg["theme"]))
-        splash.setWindowFlag(Qt.WindowStaysOnTopHint, True)
-        splash.show()
-        app.processEvents()          # 强制先画出来，否则会被后面的构造阻塞
-    except Exception:
-        splash = None
-    mark("启动画面", t)
-
-    # 获得数据根独占后回收本机过期临时副本；占用中的素材仍由清理器跳过。
-    t = time.perf_counter()
-    try:
-        from media_manager import cleanup_stale_ascii_copies
-        # ★ TTL 24h → 6h：崩溃残留最多占盘 6 小时；`.tmp<pid>` 只要 pid 已死会立刻删。
-        _rm, _lk, _keep = cleanup_stale_ascii_copies(ttl_hours=6.0)
-    except Exception:
-        pass
-    mark("临时副本清理", t)
-
-    # 启动阶段任何异常都不能「悄悄退出」：写日志 + 弹窗，否则用户只看到
-    # 「任务管理器里有进程，但没有窗口，过一会儿自己关了」。
-    t = time.perf_counter()
-    try:
-        from ui_main import MainWindow
-        win = MainWindow()
-    except Exception:
-        import traceback
-        log = storage_join(config.app_base_dir(), "startup_error.log")
+        # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，
+        #   绝不影响启动（打包后从 _MEIPASS/assets 取，源码运行从项目根 assets/ 取）。
         try:
-            with open(log, "a", encoding="utf-8") as f:
-                f.write("[%s]\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
-                                        traceback.format_exc()))
+            from PySide6.QtGui import QIcon
+            import appicon
+            _icon = appicon.icon_path("autovj")
+            if _icon:
+                app.setWindowIcon(QIcon(_icon))
         except Exception:
-            log = "(日志写入失败)"
-        if splash is not None:
-            splash.close()
-        QMessageBox.critical(
-            None, "启动失败",
-            Tf("软件启动时出错，窗口无法打开。\n错误日志：{}\n数据备份：{}",
-               log, data_root() / "backups"))
-        sys.exit(1)
-    mark("主窗口", t)
+            pass
 
-    win.show()
+        # 主题（亮/暗），读用户上次选择
+        t = time.perf_counter()
+        from state_store import StateStore
+        from project_lifecycle import recover_active_project
+        startup_store = StateStore(Path(config.app_base_dir()))
+        try:
+            cfg = recover_active_project(startup_store, startup_store.load())
+        except InterruptedError:
+            return
+        except Exception as exc:
+            QMessageBox.critical(None, T("工程不可用"), str(exc))
+            return
+        cfg.setdefault("theme", config.DEFAULTS["theme"])
+        theme.apply(app, cfg["theme"])
+        mark("配置", t)
+
+        from i18n import set_lang
+        from media_storage_ui import prepare_startup_library
+        set_lang(cfg.get("lang") or "zh")
+        if not prepare_startup_library(startup_store, cfg):
+            return
+
+        # 预热 PyAV：第一次 import av 要 ~65ms，如果等到切到 alpha 素材时再导入，
+        # 那一下就会卡在渲染线程上（切换卡顿）。启动时先付掉这个钱。
+        t = time.perf_counter()
+        try:
+            import av  # noqa: F401
+        except Exception:
+            pass
+        mark("PyAV", t)
+
+        # 启动画面：先让用户看到东西，再去做重活
+        t = time.perf_counter()
+        splash = None
+        try:
+            from PySide6.QtWidgets import QSplashScreen
+            splash = QSplashScreen(_make_splash(cfg["theme"]))
+            splash.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+            splash.show()
+            app.processEvents()          # 强制先画出来，否则会被后面的构造阻塞
+        except Exception:
+            splash = None
+        mark("启动画面", t)
+
+        # 获得数据根独占后回收本机过期临时副本；占用中的素材仍由清理器跳过。
+        t = time.perf_counter()
+        try:
+            from media_manager import cleanup_stale_ascii_copies
+            # ★ TTL 24h → 6h：崩溃残留最多占盘 6 小时；`.tmp<pid>` 只要 pid 已死会立刻删。
+            _rm, _lk, _keep = cleanup_stale_ascii_copies(ttl_hours=6.0)
+        except Exception:
+            pass
+        mark("临时副本清理", t)
+
+        # 启动阶段任何异常都不能「悄悄退出」：写日志 + 弹窗，否则用户只看到
+        # 「任务管理器里有进程，但没有窗口，过一会儿自己关了」。
+        t = time.perf_counter()
+        try:
+            from ui_main import MainWindow
+            win = MainWindow()
+        except Exception:
+            import traceback
+            log = storage_join(config.app_base_dir(), "startup_error.log")
+            try:
+                with open_log(log, "a", encoding="utf-8") as f:
+                    f.write("[%s]\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"),
+                                            traceback.format_exc()))
+            except Exception:
+                log = "(日志写入失败)"
+            if splash is not None:
+                splash.close()
+            QMessageBox.critical(
+                None, "启动失败",
+                Tf("软件启动时出错，窗口无法打开。\n错误日志：{}\n数据备份：{}",
+                   log, data_root() / "backups"))
+            sys.exit(1)
+        mark("主窗口", t)
+
+        win.show()
+        accept_data()
+        accepted = True
+    finally:
+        if not accepted:
+            try:
+                rollback_data()
+            except Exception as exc:
+                QMessageBox.critical(None, "Easy Reality AutoVJ", str(exc))
+        suite_lock.unlock()
     if splash is not None:
         splash.finish(win)
 
@@ -313,7 +321,7 @@ def main():
                        or str(os.environ.get("AUTOVJ_AUTO_START", "")).strip() in ("1", "true", "yes"))
     except Exception:                                             # noqa: BLE001
         _auto_start = False
-    if _auto_start:
+    if _auto_start and not upgraded:
         def _do_auto_start():
             try:
                 # 真正的入口是 `MainWindow.toggle_run()`（没有 btn_start 这种东西，
@@ -341,7 +349,7 @@ def main():
                       in ("1", "true", "yes"))
     except Exception:                                             # noqa: BLE001
         _apply_out = False
-    if _apply_out:
+    if _apply_out and not upgraded:
         from PySide6.QtCore import QTimer as _QT3
 
         def _do_apply_output():
@@ -353,7 +361,7 @@ def main():
                 pass
         _QT3.singleShot(1800, _do_apply_output)
 
-    if _open_out:
+    if _open_out and not upgraded:
         def _do_open_out_window():
             try:
                 ow = getattr(win, "out_win", None)
@@ -373,6 +381,12 @@ def main():
         _QT.singleShot(0, _do_open_out_window)
     mark("合计", t_all)
     _log_startup(marks)
+    try:
+        from scan_versions import schedule
+        schedule(win)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("Startup scan audit unavailable", exc_info=True)
     code = app.exec()
     request = getattr(win, "_data_request", None)
     if request is not None:

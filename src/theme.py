@@ -12,62 +12,62 @@ _refreshers = []          # [(owner, callable)] 切换主题时调用重设 widg
 # 颜色变量（两套：冷炭深色舞台感 + 柔和浅色日间感）
 VARS = {
     "dark": {
-        "bg":            "#111317",   # 主窗口底色（深炭冷灰）
-        "panel":         "#171a21",   # 面板表面
-        "panel2":        "#1c2028",   # 次级列表 / 网格容器
-        "row":           "#0e1015",   # 输入槽 / 图层行深底
-        "head":          "#202530",   # 分区头部 / 表头
-        "btn":           "#1e222b",   # 普通按钮底色
-        "btn_hov":       "#282d39",
-        "border":        "#2c3342",
-        "text":          "#e7ecf4",
-        "muted":         "#8a94a6",
-        "sel":           "#193a5e",   # 选中/高亮底
-        "sel_bg":        "#237846",
-        "sel_text":      "#f4f8ff",   # 选中项文字色（⚠ 亮色主题必须换深色，否则白字浅蓝底读不出来）
-        "accent":        "#4c9eff",   # 强调色：勾选框选中 / 滑杆 / 进度等
-        "surface_bar":   "#161920",   # 顶部主控条容器
-        "card":          "#151820",   # 主界面模块化卡片底色
-        "card_border":   "#252c3a",   # 主卡片柔和描边
-        "pill_bg":       "#181c24",   # 状态胶囊 / 计数芯片
-        "accent_soft":   "#173252",   # 激活标签 / 选中开关底色
-        "accent_text":   "#9cd2ff",   # 激活标签文字色
-        "accent_border": "#2f6ea8",   # 激活标签描边色
-        "live":          "#257a49",   # 演出进行中主绿
-        "live_top":      "#2e9458",
-        "live_bot":      "#1e633b",
-        "live_border":   "#3bb06d",
-        "warn":          "#e0b050",
-        "danger":        "#e05a5a",
+        "bg":            "#0f0f0f",   # 主窗口底色（纯中性炭黑，不偏蓝）
+        "panel":         "#161616",   # 面板表面
+        "panel2":        "#1d1d1d",   # 次级列表 / 网格容器
+        "row":           "#111111",   # 输入槽 / 图层行深底
+        "head":          "#222222",   # 分区头部 / 表头
+        "btn":           "#1b1b1b",   # 普通按钮底色
+        "btn_hov":       "#252525",
+        "border":        "#2b2b2b",
+        "text":          "#ededed",
+        "muted":         "#9a9a9a",
+        "sel":           "#2a2d2d",   # 选中/高亮底（中性，不抢主色）
+        "sel_bg":        "#2f7d52",
+        "sel_text":      "#f7f7f7",
+        "accent":        "#c2c9c9",   # 唯一产品强调色：中性银灰
+        "surface_bar":   "#131313",   # 顶部主控条容器
+        "card":          "#141414",   # 主界面模块化卡片底色
+        "card_border":   "#242424",   # 主卡片柔和描边
+        "pill_bg":       "#191919",   # 状态胶囊 / 计数芯片
+        "accent_soft":   "#125b87",   # 激活标签 / 选中开关底色
+        "accent_text":   "#ffffff",   # 激活标签文字色
+        "accent_border": "#67cfff",   # 激活标签描边色
+        "live":          "#2f7d52",   # 演出进行中主绿（仅用于开始/运行态）
+        "live_top":      "#34875a",
+        "live_bot":      "#296b46",
+        "live_border":   "#4a9a6e",
+        "warn":          "#b08a4a",   # 语义色统一降饱和
+        "danger":        "#b05a5a",
     },
     "light": {
-        "bg":            "#eef1f5",
+        "bg":            "#f2f2f2",
         "panel":         "#ffffff",
-        "panel2":        "#e6eaf0",
-        "row":           "#f9fafc",
-        "head":          "#dfe5ee",
-        "btn":           "#e9edf3",
-        "btn_hov":       "#dce2ec",
-        "border":        "#c3ccd9",
-        "text":          "#1e2430",
-        "muted":         "#5e6878",
-        "sel":           "#cfe3f7",
+        "panel2":        "#e9e9e9",
+        "row":           "#fafafa",
+        "head":          "#e2e2e2",
+        "btn":           "#ebebeb",
+        "btn_hov":       "#dedede",
+        "border":        "#cccccc",
+        "text":          "#1d1d1d",
+        "muted":         "#646464",
+        "sel":           "#e2e6e6",
         "sel_bg":        "#2e7d32",
-        "sel_text":      "#141b24",
-        "accent":        "#2b7de0",
-        "surface_bar":   "#e5e9f0",
-        "card":          "#f7f9fc",
-        "card_border":   "#cfd7e3",
-        "pill_bg":       "#e4e9f1",
-        "accent_soft":   "#d6e7fa",
-        "accent_text":   "#134d8a",
-        "accent_border": "#4b8bd1",
+        "sel_text":      "#111111",
+        "accent":        "#5f6b6b",
+        "surface_bar":   "#e8e8e8",
+        "card":          "#fafafa",
+        "card_border":   "#dcdcdc",
+        "pill_bg":       "#e6e6e6",
+        "accent_soft":   "#c8e8ff",
+        "accent_text":   "#00385e",
+        "accent_border": "#0873b6",
         "live":          "#2e7d32",
         "live_top":      "#38963d",
         "live_bot":      "#236327",
         "live_border":   "#256628",
-        "warn":          "#b07310",
-        "danger":        "#c62828",
+        "warn":          "#8a6518",
+        "danger":        "#b23b3b",
     },
 }
 
@@ -129,8 +129,8 @@ def _palette(name):
     p.setColor(QPalette.ButtonText, c("text"))
     p.setColor(QPalette.ToolTipBase, c("head"))
     p.setColor(QPalette.ToolTipText, c("text"))
-    p.setColor(QPalette.Highlight, QColor("#2e7d32"))
-    p.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    p.setColor(QPalette.Highlight, c("sel"))
+    p.setColor(QPalette.HighlightedText, c("sel_text"))
     p.setColor(QPalette.PlaceholderText, c("muted"))
     for grp in (QPalette.Disabled,):
         p.setColor(grp, QPalette.WindowText, c("muted"))
@@ -181,7 +181,7 @@ QWidget {{ color: {v['text']}; }}
 QWidget[stageCard="true"], QFrame#stageRightFrame {{
     background: {v['card']};
     border: 1px solid {v['card_border']};
-    border-radius: 8px;
+    border-radius: 10px;
 }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
@@ -190,36 +190,38 @@ QMenuBar {{ background: {v['panel']}; color: {v['text']}; }}
 QMenuBar::item {{ padding: 3px 10px; }}
 QMenuBar::item:selected {{ background: {v['sel']}; }}
 QMenu {{ background: {v['panel']}; color: {v['text']};
-         border: 1px solid {v['border']}; border-radius: 6px; padding: 4px; }}
-QMenu::item {{ padding: 5px 26px 5px 22px; border-radius: 4px; }}
+         border: 1px solid {v['border']}; border-radius: 8px; padding: 5px; }}
+QMenu::item {{ padding: 6px 28px 6px 24px; border-radius: 5px; }}
 QMenu::item:selected {{ background: {v['sel']}; color: {v['sel_text']}; }}
 QMenu::item:disabled {{ color: {v['muted']}; }}
 QMenu::separator {{ height: 1px; background: {v['border']}; margin: 4px 8px; }}
 QMenu::indicator {{ width: 14px; height: 14px; }}
 
 QPushButton {{ background: {v['btn']}; color: {v['text']};
-               border: 1px solid {v['border']}; border-radius: 6px; padding: 4px 10px;
+               border: 1px solid {v['border']}; border-radius: 6px; padding: 4px 12px;
                min-height: 26px; }}
-QPushButton:hover {{ background: {v['btn_hov']}; border-color: {v['muted']}; }}
+QPushButton:hover {{ background: {v['btn_hov']}; border-color: {v['accent_border']}; }}
 QPushButton:pressed {{ background: {v['sel']}; }}
+QPushButton:checked {{ background: {v['accent_soft']}; color: {v['accent_text']};
+                       border-color: {v['accent_border']}; }}
 QPushButton:disabled {{ color: {v['muted']}; border-color: {v['border']}; }}
-QPushButton#blackoutToggle:checked {{ background: #a92e40; color: #ffffff;
+QPushButton#blackoutToggle:checked {{ background: #7d343d; color: #ffffff;
     border-color: {v['danger']}; font-weight: bold; }}
-QPushButton#freezeToggle:checked {{ background: #1c5c91; color: #ffffff;
-    border-color: {v['accent']}; font-weight: bold; }}
+QPushButton#freezeToggle:checked {{ background: {v['accent_soft']}; color: {v['accent_text']};
+    border-color: {v['accent_border']}; font-weight: bold; }}
 
 QComboBox {{ background: {v['btn']}; color: {v['text']};
              border: 1px solid {v['border']}; border-radius: 6px;
-             padding: 2px 22px 2px 8px; min-height: 24px; }}
-QComboBox:hover {{ border-color: {v['muted']}; }}
+             padding: 2px 22px 2px 8px; min-height: 26px; }}
+QComboBox:hover {{ border-color: {v['accent_border']}; }}
 QComboBox:focus {{ border-color: {v['accent']}; }}
 QComboBox QAbstractItemView {{ background: {v['panel']}; color: {v['text']};
-             border: 1px solid {v['border']}; border-radius: 5px; padding: 2px;
+             border: 1px solid {v['border']}; border-radius: 6px; padding: 3px;
              selection-background-color: {v['sel']}; selection-color: {v['sel_text']}; }}
 
 QLineEdit, QSpinBox, QDoubleSpinBox, QTimeEdit {{ background: {v['row']}; color: {v['text']};
              border: 1px solid {v['border']}; border-radius: 6px;
-             padding: 2px 8px; min-height: 24px; }}
+             padding: 2px 8px; min-height: 26px; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {v['accent']}; }}
 QSpinBox::up-button, QDoubleSpinBox::up-button,
 QSpinBox::down-button, QDoubleSpinBox::down-button {{ width: 15px; background: {v['btn']};
@@ -239,7 +241,7 @@ QCheckBox::indicator:hover, QRadioButton::indicator:hover {{ border-color: {v['a
    里层色块依旧比外轮廓小一圈（保留 2026-09-27 的设计意图）。 */
 QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
              width: 12px; height: 12px;
-             background: {v['accent']}; border: 3px solid {v['border']}; }}
+             background: {v['accent_border']}; border: 3px solid {v['border']}; }}
 QCheckBox::indicator:checked:hover, QRadioButton::indicator:checked:hover {{
              border-color: {v['accent']}; }}
 QRadioButton::indicator, QRadioButton::indicator:checked {{ border-radius: 8px; }}
@@ -251,14 +253,15 @@ QSlider::handle:horizontal {{ width: 12px; margin: -5px 0; border-radius: 6px;
 QSlider::handle:horizontal:hover {{ background: {v['text']}; }}
 
 QListWidget {{ background: {v['panel2']}; color: {v['text']};
-               border: 1px solid {v['border']}; border-radius: 5px; }}
-QListWidget::item {{ padding: 3px 4px; border-radius: 4px; }}
+               border: 1px solid {v['border']}; border-radius: 8px; }}
+QListWidget::item {{ padding: 4px 6px; border-radius: 5px; }}
 QListWidget::item:selected {{ background: {v['sel']}; color: {v['sel_text']}; }}
 QListWidget::item:hover {{ background: {v['btn_hov']}; }}
 
 QGroupBox {{ color: {v['text']}; background: {v['panel']}; border: 1px solid {v['border']};
-             border-radius: 6px; margin-top: 8px; padding-top: 6px; }}
-QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; color: {v['muted']}; font-weight: bold; }}
+             border-radius: 10px; margin-top: 10px; padding-top: 8px; }}
+QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 6px; color: {v['muted']}; font-weight: 600; }}
+QGroupBox#djFilterSection::title {{ color: {v['accent_border']}; font-weight: 700; }}
 
 QProgressBar {{ background: {v['panel2']}; border: none; border-radius: 4px; color: {v['text']}; text-align: center; }}
 QProgressBar::chunk {{ background: {v['accent']}; border-radius: 4px; }}
@@ -267,39 +270,43 @@ QToolTip {{ background: {v['head']}; color: {v['text']}; border: 1px solid {v['b
 
 QStatusBar {{ background: {v['surface_bar']}; border-top: 1px solid {v['border']}; }}
 QStatusBar::item {{ border: none; }}
+QStatusBar QLabel {{ color: {v['muted']}; }}
 
 QSplitter::handle {{ background: transparent; }}
 QSplitter::handle:horizontal {{ width: 5px; margin: 4px 1px; border-radius: 2px; }}
 QSplitter::handle:vertical {{ height: 5px; margin: 1px 4px; border-radius: 2px; }}
 QSplitter::handle:hover {{ background: {v['accent_border']}; }}
 
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 0; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {v['border']}; border-radius: 4px; min-height: 24px;
                                margin: 2px; }}
 QScrollBar::handle:vertical:hover {{ background: {v['muted']}; }}
-QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 0; }}
+QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 0; }}
 QScrollBar::handle:horizontal {{ background: {v['border']}; border-radius: 4px; min-width: 24px;
                                  margin: 2px; }}
 QScrollBar::handle:horizontal:hover {{ background: {v['muted']}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
-QTabWidget::pane {{ border: 1px solid {v['border']}; border-radius: 7px;
-                    background: {v['panel']}; top: -1px; padding: 4px; }}
-QTabBar {{ background: {v['row']}; border-radius: 6px; padding: 2px; }}
+QTabWidget::pane {{ border: 1px solid {v['border']}; border-radius: 10px;
+                    background: {v['panel']}; top: -1px; padding: 6px; }}
+QTabBar {{ background: transparent; padding: 0; }}
 QTabBar::tab {{ background: transparent; color: {v['muted']};
-                padding: 4px 12px; border: 1px solid transparent;
-                border-radius: 5px; margin: 2px; }}
-QTabBar::tab:hover {{ background: {v['btn_hov']}; color: {v['text']}; }}
-QTabBar::tab:selected {{ background: {v['accent_soft']}; color: {v['accent_text']};
-                         border-color: {v['accent_border']}; font-weight: bold; }}
+                padding: 7px 14px; border: none; border-bottom: 2px solid transparent;
+                margin: 0 2px; }}
+QTabBar::tab:hover {{ color: {v['text']}; border-bottom-color: {v['border']}; }}
+QTabBar::tab:selected {{ background: transparent; color: {v['text']};
+                         border-bottom-color: {v['accent']}; font-weight: 600; }}
 
 QTableWidget, QTreeWidget {{ background: {v['row']}; alternate-background-color: {v['panel']};
-                             border: 1px solid {v['border']}; border-radius: 6px;
-                             gridline-color: {v['border']}; }}
-QHeaderView::section {{ background: {v['head']}; color: {v['muted']}; font-weight: bold;
+                             border: 1px solid {v['border']}; border-radius: 8px;
+                             gridline-color: transparent; }}
+QTableWidget::item, QTreeWidget::item {{ padding: 4px 6px; }}
+QHeaderView {{ background: {v['head']}; }}
+QHeaderView::section {{ background: {v['head']}; color: {v['muted']}; font-weight: 600;
                         border: none; border-bottom: 1px solid {v['border']};
-                        border-right: 1px solid {v['border']}; padding: 5px 8px; }}
+                        padding: 6px 8px; }}
+QTableCornerButton::section {{ background: {v['head']}; border: none; }}
 QToolBox::tab {{ background: {v['head']}; color: {v['text']}; border: 1px solid {v['border']};
                  border-radius: 6px; padding: 4px 8px; }}
 """
@@ -325,12 +332,30 @@ def apply_titlebar(widget):
         pass
 
 
+def apply_font(app):
+    """统一现代无衬线字体栈；数字启用 tabular-nums（字体支持时生效）。"""
+    try:
+        from PySide6.QtGui import QFont
+        f = QFont()
+        f.setFamilies(["MiSans", "HarmonyOS Sans SC", "Noto Sans SC",
+                       "Microsoft YaHei UI", "Segoe UI"])
+        f.setPointSize(9)
+        try:
+            f.setFeature(QFont.Tag.fromString("tnum"), 1)
+        except Exception:                                      # noqa: BLE001
+            pass
+        app.setFont(f)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def apply(app, name=None):
     """应用主题（app 级 palette + QSS）并重设已注册的 widget 级样式。持久化由调用方负责。"""
     global _current
     if name not in VARS:
         name = "dark"
     _current = name
+    apply_font(app)
     app.setPalette(_palette(name))
     app.setStyleSheet(_qss(name))
     _run_refreshers()

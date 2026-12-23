@@ -8,8 +8,8 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 
-LOCAL_KEYS = frozenset({"lang", "theme", "audio", "perf", "hotkeys"})
-SHARED_KEYS = frozenset({"clip_tags", "clip_score", "clip_scanned", "clip_unverified", "dyn_tag_ver", "music_meta"})
+LOCAL_KEYS = frozenset({"dj_input", "release_center", "lang", "theme", "audio", "perf", "hotkeys"})
+SHARED_KEYS = frozenset({"dj_links", "clip_tags", "clip_score", "clip_scanned", "clip_scan_version", "clip_unverified", "dyn_tag_ver", "music_meta"})
 LOCAL_OUTPUT = frozenset({"screen", "geometry", "borderless", "always_top", "gpu_display",
                           "library_dir", "import_strategy"})
 PROJECT_UI = frozenset({"favorites", "active_favorite"})

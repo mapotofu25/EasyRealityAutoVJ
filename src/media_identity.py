@@ -95,8 +95,14 @@ class IdentityCache:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
                 raise ValueError(f"Unsupported media identity cache version: {version}")
-            db.execute("CREATE TABLE IF NOT EXISTS identities(path TEXT PRIMARY KEY,signature TEXT,sha256 TEXT)")
-            db.execute("PRAGMA user_version=1")
+            # Normal reads must not rewrite the schema header or contend with a writer.
+            if version == 0:
+                db.execute("BEGIN IMMEDIATE")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise ValueError(f"Unsupported media identity cache version: {version}")
+                db.execute("CREATE TABLE IF NOT EXISTS identities(path TEXT PRIMARY KEY,signature TEXT,sha256 TEXT)")
+                db.execute("PRAGMA user_version=1")
             db.execute("INSERT OR REPLACE INTO identities VALUES (?,?,?)",
                        (key, json.dumps(stamp, sort_keys=True), digest))
 

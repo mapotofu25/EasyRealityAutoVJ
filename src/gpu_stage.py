@@ -254,8 +254,7 @@ class SceneStage:
         fmt = img.format()
         if fmt in (QImage.Format_ARGB32_Premultiplied, QImage.Format_RGB32):
             pf = QOpenGLTexture.PixelFormat.BGRA
-        elif fmt in (QImage.Format_RGBA8888,
-                     QImage.Format_RGBA8888_Premultiplied):
+        elif fmt == QImage.Format_RGBA8888_Premultiplied:
             pf = QOpenGLTexture.PixelFormat.RGBA
         else:
             img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
@@ -473,7 +472,7 @@ class SceneStage:
             f.glDisable(_GL_DEPTH_TEST)
             f.glDisable(_GL_SCISSOR_TEST)
             f.glEnable(_GL_BLEND)
-            if bool(scene.get("alpha")):
+            if scene.get("alpha") or scene.get("mapping_alpha"):
                 f.glClearColor(0.0, 0.0, 0.0, 0.0)
             else:
                 f.glClearColor(0.0, 0.0, 0.0, 1.0)

@@ -33,13 +33,23 @@ from PySide6.QtWidgets import (
 
 from config import exe_dir
 from auto_pool import request_pool_refresh
+from media_service import change_media, record_proxy
+from proxy_policy import remember_import
+from media_scan_service import scan_scope
 from i18n import T, Tf, tr
 from media_manager import ThumbBackfillWorker, ThumbWorker
 from tags_def import COVERAGE_TAGS, DYNAMIC_TAGS
 from ui_workers import (
     DynTagScanThread,
+    LIB_CAT_ALL,
+    LIB_CAT_SCANNED,
+    LIB_CAT_EXCLUDED,
+    LIB_CAT_MISSING,
+    LIB_CAT_UNSCANNED,
+    LIB_CATEGORY_COUNT,
     MEDIA_FILTER,
-    is_scanned,
+    count_lib_categories,
+    passes_lib_category,
     passes_lib_filter,
     pick_unscanned,
 )
@@ -54,6 +64,7 @@ class MediaWorkflowController:
 
     def __init__(self, win):
         self.win = win
+        self._backfill_owns_bar = False
 
     def import_folder(self):
         win = self.win
@@ -106,13 +117,15 @@ class MediaWorkflowController:
                 if ld.get(k):
                     ld[k] = [mp(x) for x in ld[k]]
         for key in ("clip_adj", "clip_tags", "clip_tags_manual", "clip_tags_disabled",
-                    "clip_roles", "clip_excluded", "music_meta"):
+                    "clip_roles", "clip_excluded", "clip_scan_version", "music_meta"):
             d = win.cfg[key]
             if d:
                 win.cfg[key] = {mp(p): v for p, v in d.items()}
         if win.cfg["music_library"]:
             win.cfg["music_library"] = [mp(p) for p in win.cfg["music_library"]]
         if mapping:
+            from proxy_policy import remap_imports
+            remap_imports(win.cfg.data, mapping)
             win.cfg.save()
 
     def library_dir(self):
@@ -210,25 +223,9 @@ class MediaWorkflowController:
           ⇒ 条目消失 + 文件丢失 + 导入失败（数据丢失级 P0）。
           真要删文件必须显式传 `delete_file=True`，目前没有任何调用方这么做。"""
         win = self.win
-        it = win.library.pop(old_path, None)
+        it = win.library.get(old_path)
         if it is not None:
-            win.remove_from_all_layers(it)
-            # 自动图层兜底清理（与 remove_media 一致）
-            for i, lay in enumerate(win.engine.layers):
-                if not getattr(lay, "auto_mode", False):
-                    continue
-                if any(getattr(c, "path", None) == old_path for c in lay.clips):
-                    lay.ensure_clip_xforms()
-                    _keep = [(c, dict(lay.clip_xforms[_ji]))
-                             for _ji, c in enumerate(lay.clips)
-                             if getattr(c, "path", None) != old_path]
-                    lay.clips = [c for c, _xf in _keep]
-                    lay.clip_xforms = [xf for _c, xf in _keep]
-                    lay.auto_clips = list(lay.clips)
-                    if lay.cur >= len(lay.clips):
-                        lay.cur = -1
-                        lay.prev_idx = -1
-                    win._layers_call("sync_layer", i)
+            self._remove_entry(it, reimport=True)
         if not delete_file:                     # ★ 默认不删（见 docstring 说明）
             return
         lib = os.path.abspath(win.library_dir())
@@ -398,6 +395,7 @@ class MediaWorkflowController:
                 from companion_sync import apply_to_item
                 apply_to_item(win.cfg.data, it, analysis,
                               verified=getattr(it, "_portable_verified", True))
+            remember_import(win.cfg.data, it)
             win.library[it.path] = it
             fresh.append(it)
         win._import_new.extend(fresh)
@@ -411,6 +409,10 @@ class MediaWorkflowController:
         win._populate_grid(win.grid, win.lbl_lib_count,
                             updated_paths={item.path for item in items})
         win._lib_full_dirty = True
+        try:
+            self.refresh_lib_category_counts()
+        except Exception:                                          # noqa: BLE001
+            pass
 
     def _on_import_done(self, new_n, skip_n):
         win = self.win
@@ -490,12 +492,38 @@ class MediaWorkflowController:
         win.lbl_status.setText(Tf("导入出错：{}", msg))
         QMessageBox.warning(win, tr("import_files"), Tf("导入出错：{}", msg))
 
-    def _on_thumb_progress(self, done, total):
+    def refresh_scan_pause(self):
+        # Paused workers stop emitting progress. Reuse the GUI status timer.
+        win = self.win
+        if getattr(win, "_closing", False):
+            return
+        codec = getattr(win, "codec_bar", None)
+        if codec is not None and not codec.isHidden():
+            self._format_scan_bar(codec)
+        if (self._backfill_owns_bar and not win.thumb_bar.isHidden()
+                and not self._foreground_media_work()):
+            self._format_scan_bar(win.thumb_bar, thumbnail=True)
+
+    def _format_scan_bar(self, bar, *, thumbnail=False):
+        running = getattr(getattr(self.win, "engine", None), "running", False)
+        paused = running and bar.value() < bar.maximum()
+        if thumbnail:
+            if paused and self._backfill_owns_bar:
+                text = Tf("缩略图 {}/{}（演出中，扫描暂停）", bar.value(), bar.maximum())
+            else:
+                text = Tf("缩略图 {}/{}（%p%）", bar.value(), bar.maximum())
+        else:
+            text = T("编码扫描 %v/%m（演出中，扫描暂停）") if paused else T("编码扫描 %v/%m")
+        if bar.format() != text:
+            bar.setFormat(text)
+
+    def _on_thumb_progress(self, done, total, *, backfill=False):
         if getattr(self.win, "_closing", False) or getattr(self.win, "_import_in_progress", False):
             return
         self.win.thumb_bar.setRange(0, max(1, total))
         self.win.thumb_bar.setValue(done)
-        self.win.thumb_bar.setFormat(Tf("缩略图 {}/{}（%p%）", done, total))
+        self._backfill_owns_bar = backfill
+        self._format_scan_bar(self.win.thumb_bar, thumbnail=True)
 
     def _thumbs_done(self):
         win = self.win
@@ -565,11 +593,64 @@ class MediaWorkflowController:
         w = getattr(win, "codec_probe", None)
         if w is not None and w.isRunning():
             return
-        pool = list(win.library.values())
+        pool = [it for it in win.library.values()
+                if getattr(it, "_codec", None) is None]
         if not pool:
             return
-        win.codec_probe = mm.CodecProbeWorker(pool)
-        win.codec_probe.start()
+        bar = getattr(win, "codec_bar", None)
+        if bar is not None:
+            bar.setRange(0, max(1, len(pool)))
+            bar.setValue(0)
+            self._format_scan_bar(bar)
+            bar.show()
+        worker = mm.CodecProbeWorker(
+            pool, should_pause=lambda: bool(getattr(win.engine, "running", False)))
+        win.codec_probe = worker
+        worker.progress.connect(win._on_codec_probe_progress)
+        worker.done.connect(win._on_codec_probe_done)
+        worker.finished.connect(win._on_codec_probe_finished)
+        worker.start()
+
+    def _hide_codec_bar(self):
+        bar = getattr(self.win, "codec_bar", None)
+        if bar is not None:
+            try:
+                bar.hide()
+            except Exception:                                  # noqa: BLE001
+                pass
+
+    def _on_codec_probe_progress(self, done, total):
+        win = self.win
+        if getattr(win, "_closing", False):
+            return
+        bar = getattr(win, "codec_bar", None)
+        if bar is None:
+            return
+        total = max(1, int(total or 0))
+        done = max(0, min(int(done or 0), total))
+        if bar.maximum() != total:
+            bar.setRange(0, total)
+        bar.setValue(done)
+        self._format_scan_bar(bar)
+
+    def _on_codec_probe_done(self, n):
+        win = self.win
+        self._hide_codec_bar()
+        try:
+            import media_manager as mm
+            mm.save_codec_cache(win.library)
+        except Exception:                                      # noqa: BLE001
+            pass
+        if getattr(win, "_closing", False):
+            return
+        if int(n or 0) > 0:
+            try:
+                win.statusBar().showMessage("编码扫描完成（新增 %d 个素材）" % int(n), 4000)
+            except Exception:                                  # noqa: BLE001
+                pass
+
+    def _on_codec_probe_finished(self):
+        self._hide_codec_bar()
 
     def _start_alpha_migration(self, tries=0):
         """全库重判一次「素材到底用没用到 alpha」，并把缩略图扩展名改成与结论一致。
@@ -643,9 +724,12 @@ class MediaWorkflowController:
                 or self._foreground_media_work()):
             return
         win.thumb_bar.show()
-        self._on_thumb_progress(done, total)
+        # Alpha migration shares this slot but has no pause gate.
+        alpha = getattr(win, "alpha_mig", None)
+        self._on_thumb_progress(done, total, backfill=alpha is None or win.sender() is not alpha)
 
     def _on_backfill_done(self, n):
+        self._backfill_owns_bar = False
         win = self.win
         if getattr(win, "_closing", False):
             return
@@ -670,9 +754,48 @@ class MediaWorkflowController:
         win = self.win
         win._sync_lib_controls()
 
+    def refresh_lib_category_counts(self):
+        """刷新「分类」五类的计数（两页下拉共用文案和数量）。
+
+        只在网格刷新/导入完成/扫描完成等路径调用；文件存在性走
+        `_exists_cached` 的 30 秒缓存，避免每次下拉展开或每帧都做磁盘扫描。
+        """
+        win = self.win
+        exists_fn = getattr(win, "_exists_cached", None)
+        try:
+            counts = count_lib_categories(getattr(win, "library", {}) or {}, exists_fn)
+        except Exception:                                          # noqa: BLE001
+            counts = (0,) * LIB_CATEGORY_COUNT
+        try:
+            win._lib_cat_counts = counts
+        except Exception:                                          # noqa: BLE001
+            pass
+        apply = getattr(win, "_apply_lib_category_counts", None)
+        if callable(apply):
+            try:
+                apply(counts)
+            except Exception:                                      # noqa: BLE001
+                pass
+        return counts
+
     def refresh_grid(self, icons_only=False, *, updated_paths=None):
         """刷新素材库网格（**两页共用**：演出台那份 + 全屏素材库那份）。"""
         win = self.win
+        # 旧脚本/旧工具可能直接写 dyn_filter=5/6（旧动态下拉的 已排除/未扫描）：
+        # 迁移到新的分类状态，保持旧调用语义。
+        try:
+            _df = int(getattr(win, "dyn_filter", 0) or 0)
+        except Exception:                                          # noqa: BLE001
+            _df = 0
+        if _df in (5, 6):
+            win.cat_filter = LIB_CAT_EXCLUDED if _df == 5 else LIB_CAT_UNSCANNED
+            win.dyn_filter = 0
+        elif _df < 0 or _df > 4:
+            win.dyn_filter = 0
+        try:
+            self.refresh_lib_category_counts()
+        except Exception:                                          # noqa: BLE001
+            pass
         pages = getattr(win, "pages", None)
         if pages is None or pages.currentIndex() == 0:
             win._populate_grid(win.grid, win.lbl_lib_count, icons_only, updated_paths=updated_paths)
@@ -706,11 +829,21 @@ class MediaWorkflowController:
             grid._press_item = None
         kw = (getattr(win, "lib_kw", "") or "").strip().lower()
         dynamic = int(getattr(win, "dyn_filter", 0) or 0)
+        category = int(getattr(win, "cat_filter", 0) or 0)
+        if dynamic in (5, 6):
+            # 直接调用 _populate_grid 的旧脚本/冒烟脚本兼容
+            category = LIB_CAT_EXCLUDED if dynamic == 5 else LIB_CAT_UNSCANNED
+            dynamic = 0
         role = int(win.role_filter or 0)
         favorite = getattr(win, "lib_favorite_paths", None)
         size = grid.iconSize()
 
         def visible(item):
+            exists = True
+            if category != LIB_CAT_ALL:
+                exists = bool(win._exists_cached(item.path))
+            if not passes_lib_category(item, category, exists=exists):
+                return False
             if not passes_lib_filter(item, dynamic):
                 return False
             has_roles = any(item.roles.values())
@@ -811,16 +944,21 @@ class MediaWorkflowController:
         from PySide6.QtGui import QColor
         # ★ 2026-12-01：走 30 秒缓存（`_item_text` 早就这么做了）。全量刷新时每行一次
         #   `os.path.exists` 会变成对 Y: 盘 600+ 次 stat，扫描期间每 8 项一次。
+        import theme
         if not win._exists_cached(it.path):
-            # 素材文件丢失：红色半透明遮盖 + 白字提示
-            li.setBackground(QColor(190, 45, 45, 150))
-            li.setForeground(QColor(255, 255, 255))
+            # 素材文件丢失：暗色主题红底白字，亮色主题浅红底深红字
+            if theme.current() == "light":
+                li.setBackground(QColor(242, 214, 214))
+                li.setForeground(QColor(120, 32, 40))
+            else:
+                li.setBackground(QColor(125, 52, 61, 220))
+                li.setForeground(QColor(255, 255, 255))
             return
         if getattr(it, "excluded", False):
             # 排除素材：整体变暗一眼区分。不设前景色（一旦设置，选中浅底上灰字会看不清）
             li.setBackground(QColor(40, 40, 40, 160))
             return
-        li.setForeground(QColor(255, 255, 255))   # 素材名白色
+        li.setForeground(QColor(theme.V("text")))   # 跟随主题，避免亮色主题下白字不可见
         c = None
         if it.roles.get("fg"): c = QColor(30, 80, 120, 90)
         elif it.roles.get("bg"): c = QColor(120, 90, 30, 90)
@@ -838,9 +976,32 @@ class MediaWorkflowController:
         ⚠ 选了某一档就**只显示这一档**（未扫描的素材不属于任何一档，会被排除）——
           这与旧的「标签筛选对未打标素材放行」不同：筛动态的目的就是找能用的，
           把未扫描的混进来会让"筛完还有一堆不认识的东西"。
+        兼容旧调用：5=已排除 / 6=未扫描映射到新的分类筛选（并清零动态档）。
         """
         win = self.win
-        win.dyn_filter = int(i or 0)
+        try:
+            idx = int(i or 0)
+        except Exception:                                          # noqa: BLE001
+            idx = 0
+        if idx == 5:
+            win.cat_filter = LIB_CAT_EXCLUDED
+            win.dyn_filter = 0
+        elif idx == 6:
+            win.cat_filter = LIB_CAT_UNSCANNED
+            win.dyn_filter = 0
+        else:
+            win.dyn_filter = max(0, min(4, idx))
+        win._sync_lib_controls()
+        win._schedule_library_refresh()
+
+    def set_cat_filter(self, i):
+        """按分类筛素材（0 全部 / 1 已扫描 / 2 排除扫描 / 3 未扫描 / 4 文件丢失）。"""
+        win = self.win
+        try:
+            idx = int(i or 0)
+        except Exception:                                          # noqa: BLE001
+            idx = 0
+        win.cat_filter = max(0, min(LIB_CATEGORY_COUNT - 1, idx))
         win._sync_lib_controls()
         win._schedule_library_refresh()
 
@@ -869,6 +1030,7 @@ class MediaWorkflowController:
             # 排除/恢复都重新走一次扫描：排除时只分析不打标，恢复时才重新打标。
             m.scanned = False
             win.cfg["clip_scanned"].pop(m.path, None)
+            win.cfg.data.get("clip_scan_version", {}).pop(m.path, None)
             if exclude:
                 m.tags = []
                 m.roles = {"fg": False, "bg": False}
@@ -913,16 +1075,7 @@ class MediaWorkflowController:
             QMessageBox.warning(win, T("打开文件所在位置"), str(e)[:200])
 
     def _scan_scope_items(self, paths=None, force=False):
-        # ★ 2026-11-25：excluded 视频也要进代理检测/转码（只影响打标/匹配）；
-        #   图片/GIF 永远不在此列。
-        win = self.win
-        items = [m for m in win.library.values() if m.kind == "video"]
-        if paths:
-            want = set(paths)
-            items = [m for m in items if m.path in want]
-        elif not force:
-            items = [m for m in items if not is_scanned(m)]
-        return items
+        return scan_scope(self.win.library, paths, force)
 
     def _ask_proxy_plan(self, plan):
         win = self.win
@@ -944,6 +1097,11 @@ class MediaWorkflowController:
         except Exception:                                      # noqa: BLE001
             pass
         lay.addWidget(head)
+
+        if any(j.get("uhd") for j in plan.get("jobs", ())):
+            info = QLabel("4K 转 1080p 后，复制或移动入库的文件会被覆盖，仅引用或正在使用的文件会另存代理。转码后文件可能更大，可分批选择或仅打标。")
+            info.setWordWrap(True)
+            lay.addWidget(info)
 
         def _locate_source(p):
             try:
@@ -1103,7 +1261,7 @@ class MediaWorkflowController:
             body.append("已跳过：")
             for why, n in sorted(skip.items(), key=lambda kv: -kv[1]):
                 body.append("  · %s：%d 个" % (why, n))
-        body.append("策略：素材库内文件转码后原子覆盖；库外文件代理放到 `素材库\\已转码`；"
+        body.append("策略：入库文件转码成功后覆盖，引用或占用中的文件另存代理到 `素材库\\已转码`；"
                     "最多 6 个文件并行；演出中自动暂停。")
         txt = QTextEdit()
         txt.setReadOnly(True)
@@ -1130,6 +1288,8 @@ class MediaWorkflowController:
         return getattr(dlg, "choice", "tag")
 
     def _on_proxy_plan(self, plan):
+        if getattr(self.win, "_closing", False):
+            return
         # ★ 2026-11-21：**绝不能在这里 `self._proxy_scan = None`**。
         #   `done` 是 ProxyScanWorker.run() 里 emit 的，此时 QThread 还在运行；
         #   Python 丢掉最后一个引用 ⇒ PySide 立刻析构 QThread ⇒ Qt
@@ -1166,6 +1326,8 @@ class MediaWorkflowController:
             win._start_tag_scan(paths, force, quiet, items)
 
     def _on_proxy_scan_failed(self, msg):
+        if getattr(self.win, "_closing", False):
+            return
         # 同上：不能清引用（QThread 仍在 run() 里）。
         win = self.win
         win.scan_bar.hide()
@@ -1215,17 +1377,7 @@ class MediaWorkflowController:
             win.statusBar().showMessage("转码失败：%s" % (meta or {}).get("error", ""), 6000)
             return
         try:
-            proxies = win.cfg.data.setdefault("proxy_paths", {})
-            pmeta = win.cfg.data.setdefault("proxy_meta", {})
-            if (meta or {}).get("overwrite"):
-                proxies.pop(src, None)
-            else:
-                proxies[src] = dst
-            pmeta[src] = {
-                "codec": meta.get("codec"),
-                "is_dxv": bool(meta.get("is_dxv")),
-                "has_alpha": bool(meta.get("has_alpha")),
-            }
+            record_proxy(win.cfg.data, win.library, src, dst, meta or {})
             m = win.library.get(src)
             if m is not None and (meta or {}).get("overwrite"):
                 try:
@@ -1243,6 +1395,8 @@ class MediaWorkflowController:
             win.statusBar().showMessage("转码继续", 3000)
 
     def _on_proxy_finished(self, ok, fail, last, req):
+        if getattr(self.win, "_closing", False):
+            return
         # ★ 2026-11-21：ProxyConvertWorker.finished 是自定义信号（run() 末尾 emit），
         #   此时线程仍在运行；在这里清空引用会析构 QThread ⇒ Qt abort。保持引用。
         win = self.win
@@ -1260,6 +1414,8 @@ class MediaWorkflowController:
         win._start_tag_scan(paths, force, quiet, items)
 
     def _start_tag_scan(self, paths, force, quiet, items):
+        if getattr(self.win, "_closing", False):
+            return
         win = self.win
         win._tag_scan = DynTagScanThread(win, paths, force=force)
         win._tag_scan.progress.connect(win._on_scan_progress)
@@ -1317,6 +1473,8 @@ class MediaWorkflowController:
         win._proxy_scan.start()
 
     def _on_scan_progress(self, done, total):
+        if getattr(self.win, "_closing", False):
+            return
         win = self.win
         if getattr(win, "_scan_quiet", False):
             return
@@ -1343,8 +1501,26 @@ class MediaWorkflowController:
             except Exception:                                  # noqa: BLE001
                 pass
 
-    def _on_scan_done(self):
+    def _show_scan_issues(self, worker, quiet=False):
+        if getattr(self.win, "_closing", False):
+            return
+        from scan_review import open_review, remember
         win = self.win
+        paths = remember(win, worker)
+        if worker is not None:
+            worker._issues_saved = True
+        if not paths:
+            return
+        if quiet or getattr(win.engine, "running", False):
+            win.statusBar().showMessage(Tf("发现 {} 个异常素材，可到素材库查看。", len(paths)), 12000)
+            return
+        open_review(win, paths)
+
+    def _on_scan_done(self):
+        if getattr(self.win, "_closing", False):
+            return
+        win = self.win
+        quiet = getattr(win, "_scan_quiet", False)
         if not getattr(win, "_scan_quiet", False):
             win.scan_bar.hide()
         win._scan_quiet = False
@@ -1360,6 +1536,8 @@ class MediaWorkflowController:
             except Exception:                                  # noqa: BLE001
                 logging.getLogger(__name__).debug(
                     "Hover preview recovery after scan failed", exc_info=True)
+
+        self._show_scan_issues(getattr(win, "_tag_scan", None), quiet)
 
     def _auto_scan_unscanned(self):
         """启动后**增量补扫**"未扫描"素材（只扫没标签的）。
@@ -1386,9 +1564,12 @@ class MediaWorkflowController:
             pass
 
     def _on_dyn_scan_done(self):
+        if getattr(self.win, "_closing", False):
+            return
         win = self.win
         request_pool_refresh(win)
         win.refresh_grid()
+        self._show_scan_issues(getattr(win, "_dyn_scan", None), quiet=True)
 
     def show_cache_info(self):
         win = self.win
@@ -1408,30 +1589,23 @@ class MediaWorkflowController:
         QMessageBox.information(win, T("缩略图缓存"),
                                 Tf("已清理 {} 个缓存文件，正在后台重新生成缩略图。", n))
 
+    def _remove_entry(self, item, *, reimport=False):
+        win = self.win
+        if win.library.get(item.path) is not item:
+            return
+        change = change_media(win.cfg.data, win.library, win.engine.layers, item,
+                              reimport=reimport)
+        win.save_layers()
+        for i in change.layer_indices:
+            win._layers_call("sync_layer", i)
+        if change.favorites_changed:
+            win._refresh_favorites_ui()
+        request_pool_refresh(win)
+
     def remove_media(self, item):
         """从素材库移除（同时从所有图层移除）"""
         win = self.win
-        win.remove_from_all_layers(item)
-        win.library.pop(item.path, None)
-        request_pool_refresh(win)
-        win.cfg["library"] = list(win.library.keys())
-        win.cfg.save()
-        # 自动图层兜底：清掉 clips 里已删除素材的残留（池子空了下次 tick 会重建）
-        for i, lay in enumerate(win.engine.layers):
-            if not getattr(lay, "auto_mode", False):
-                continue
-            if any(getattr(c, "path", None) == item.path for c in lay.clips):
-                lay.ensure_clip_xforms()
-                _keep = [(c, dict(lay.clip_xforms[_ji]))
-                         for _ji, c in enumerate(lay.clips)
-                         if getattr(c, "path", None) != item.path]
-                lay.clips = [c for c, _xf in _keep]
-                lay.clip_xforms = [xf for _c, xf in _keep]
-                lay.auto_clips = list(lay.clips)
-                if lay.cur >= len(lay.clips):
-                    lay.cur = -1
-                    lay.prev_idx = -1
-                win._layers_call("sync_layer", i)
+        self._remove_entry(item)
         win.refresh_grid()
         win._fill_tag_combo()
 

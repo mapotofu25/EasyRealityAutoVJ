@@ -63,7 +63,7 @@ def zip_name(date_key, seq):
     return "EasyRealityCue_%s.zip" % version_str(date_key, seq)
 
 
-PRODUCT_VERSION = "1.3 正式版"
+PRODUCT_VERSION = "1.6"
 
 
 def version_from_zip_name(name):

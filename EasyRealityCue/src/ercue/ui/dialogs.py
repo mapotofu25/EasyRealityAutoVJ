@@ -38,7 +38,7 @@ def report_text(report) -> str:
     if not lines:
         return "检查通过：没有发现缺素材 / 超长的问题。"
     if report.blocking:
-        lines.insert(0, "⚠ 发现会阻止导出的问题（缺素材）。")
+        lines.insert(0, "缺少素材会阻止导出。确认接受缺失画面后，可选择继续。")
     return "\n".join(lines)
 
 
@@ -89,7 +89,22 @@ class ExportCheckDialog(QDialog):
         self.setMinimumWidth(520)
         v = QVBoxLayout(self)
 
-        head = QLabel("导出前检查发现以下问题：")
+        sheet = parent.session.sheet if getattr(parent, "session", None) else None
+        if sheet:
+            ready = sum(bool(t.identity.fp_id) for t in sheet.tracks)
+            summary = QLabel("曲目 %d    ·    已有指纹 ID %d    ·    素材 %d" %
+                             (len(sheet.tracks), ready, len(sheet.media)))
+            summary.setStyleSheet("font-size:14px; font-weight:bold;")
+            v.addWidget(summary)
+            missing_bpm = sum((t.identity.bpm or 0) <= 0 for t in sheet.tracks)
+            if missing_bpm:
+                v.addWidget(QLabel("%d 首未设 BPM，仅影响小节对齐。" % missing_bpm))
+            for warning in getattr(parent, "last_import_warnings", []):
+                if "素材没找到" not in warning:
+                    label = QLabel(str(warning))
+                    label.setWordWrap(True)
+                    v.addWidget(label)
+        head = QLabel("兼容性与素材检查")
         head.setStyleSheet("font-weight:bold;")
         v.addWidget(head)
 
@@ -100,7 +115,7 @@ class ExportCheckDialog(QDialog):
             txt.setStyleSheet("color:%s;" % theme.c("missing"))
         v.addWidget(txt)
 
-        embed_hint = QLabel('素材将嵌入 .ercue 包。')
+        embed_hint = QLabel("仅打包可读取的素材。完整指纹将在写入前逐首检查。")
         embed_hint.setWordWrap(True)
         embed_hint.setStyleSheet("color:%s;" % theme.c("fg_dim"))
         v.addWidget(embed_hint)
@@ -112,7 +127,7 @@ class ExportCheckDialog(QDialog):
         v.addWidget(hint)
 
         bb = QDialogButtonBox()
-        self.btn_go = QPushButton("仍然导出")
+        self.btn_go = QPushButton("仍然导出" if report and report.blocking else "继续导出")
         self.btn_cancel = QPushButton("取消")
         bb.addButton(self.btn_go, QDialogButtonBox.AcceptRole)
         bb.addButton(self.btn_cancel, QDialogButtonBox.RejectRole)

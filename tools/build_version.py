@@ -4,7 +4,7 @@
 规则（用户 2026-09-23 定）：
     每生成一次新文件，当日序号 +1；当天第 5 次生成 → 05。
     版本号  2026.09.23.05
-    压缩包  EasyRealityAutoVJ_测试版092305.zip
+    压缩包  EasyRealityAutoVJ_<应用版本>_2026.09.23.05.zip
 
 实现：
     - 计数器落盘在项目根的 build_seq.json（{"2026-09-23": 5}），跨天自动从 01 重新开始。
@@ -19,6 +19,8 @@
 """
 import json
 import os
+import re
+import runpy
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -57,8 +59,10 @@ def version_str(date_key, seq):
 
 
 def zip_name(date_key, seq):
-    # ★ 2026-12-07：对外版本统一 1.5 fix2；文件用构建号区分，避免覆盖旧包。
-    return "EasyRealityAutoVJ_1.5fix2_%s.zip" % version_str(date_key, seq)
+    # 直接读取本次构建目录，避免同名模块或其他检出的版本号混入包名。
+    version = runpy.run_path(os.path.join(SRC, "version.py"))["APP_VERSION"]
+    label = re.sub(r'\s+|[<>:"/\\|?*]', '', version.replace("测试版", "-test"))
+    return "EasyRealityAutoVJ_%s_%s.zip" % (label, version_str(date_key, seq))
 
 
 # ---------------------------------------------------------------- 读写
@@ -171,4 +175,4 @@ if __name__ == "__main__":
     else:
         k, s, v = read_build_info()
         print("当前版本 %s（%s%s）" % (v, k, "" if s else " 未打包过"))
-        print("压缩包名 EasyRealityAutoVJ_测试版%s" % (zip_name(k, s)[len("EasyRealityAutoVJ_测试版"):] if s else "——"))
+        print("压缩包名 %s" % (zip_name(k, s) if s else "——"))

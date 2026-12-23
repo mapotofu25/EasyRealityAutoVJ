@@ -6,6 +6,7 @@
 """
 import ctypes
 import os
+import re
 
 from PySide6.QtCore import Qt, QTimer, QPoint, QObject, QEvent, QAbstractNativeEventFilter
 from PySide6.QtGui import QGuiApplication
@@ -26,10 +27,20 @@ from panels import CollapsibleSection, I18nDialog
 from settings_tabs import SettingsTabs
 
 
-# 素材库两个筛选下拉的悬浮说明（「已排除 / 未扫描」是扫描状态，不是动态档，容易误会）
+# 素材库「动态」「分类」两个下拉的悬浮说明。
+# 「已扫描 / 排除扫描 / 未扫描 / 文件丢失」是「分类」下拉里的独立选项，不再属于动态档。
 _FILTER_TIP = (
-    "「已排除」= 右键设过「排除自动匹配」的素材；\n"
-    "「未扫描」= 还没有任何标签（没跑过「扫描素材」）的素材。")
+    "按动态档位筛选：低动态 / 中动态 / 高动态 / 频闪。\n"
+    "「全部」= 不限动态档位；未扫描的素材没有动态标签，不会出现在 1~4 档里。")
+
+_LIB_CATEGORY_TIP = (
+    "按素材分类筛选：\n"
+    "「全部」= 库里所有素材；\n"
+    "「已扫描」= 已完成扫描分析的素材（不含排除扫描、未扫描、文件丢失）；\n"
+    "「排除扫描」= 右键设过「排除自动匹配」的素材；\n"
+    "「未扫描」= 还没有任何标签（没跑过「扫描素材」）的视频素材（图片/GIF 不扫描）；\n"
+    "「文件丢失」= 磁盘上找不到文件的素材。\n"
+    "分类按「文件丢失 → 排除扫描 → 已扫描 → 未扫描」互斥归类。")
 
 # 「清除分析数据」的确认文案 —— **提成模块级常量**，因为它是 i18n 的 key：
 #   中文原文即 key，与 `i18n_map.ZH2EN` 必须**逐字一致**，否则英文界面直接显示中文。
@@ -59,7 +70,8 @@ PP_GEAR_STYLE = ("QPushButton{padding:0;min-height:18px;max-height:18px;"
 POSTFX_CN = {
     "chromatic": "色差", "bloom": "辉光", "glitch": "故障位移", "exposure": "曝光脉冲",
     "saturation": "饱和度脉冲", "softfocus": "柔焦", "trails": "拖影", "grain": "颗粒",
-    "pixelate": "像素化", "spectrum": "径向频谱", "deform": "音频反应变形",
+    "pixelate": "像素化", "mirror": "左右镜像", "deform": "音频反应变形",
+    "zoom_blur": "径向模糊", "lens_distortion": "镜头扭曲", "monochrome": "黑白渐变",
 }
 
 
@@ -113,8 +125,126 @@ def cpu_percent():
     return max(0.0, min(100.0, (1 - di / dt) * 100))
 
 
+def _build_up_scope(main):
+    from build_up_fx import screen_scope
+    data = getattr(getattr(main, "cfg", None), "data", {})
+    selected = getattr(getattr(main, "output_studio", None), "selected_id", "")
+    return screen_scope(main.engine.layers, data, selected)
+
+
+class BuildUpLayersDialog(QDialog):
+    """Rebuild from the current layer stack each time the selector opens."""
+
+    def __init__(self, main, parent=None):
+        from build_up_fx import LOCKED_HINT, participates
+        super().__init__(parent)
+        self.main = main
+        screen, source, layers = _build_up_scope(main)
+        title = T("Build Up 应用图层")
+        if screen:
+            title += " · " + str(screen.get("name") or screen.get("id") or "")
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        layout = QVBoxLayout(self)
+        if source and source is not screen:
+            note = QLabel(Tf("跟随「{}」，勾选会同时修改来源屏的图层。",
+                             source.get("name") or source.get("id") or ""))
+            note.setTextFormat(Qt.PlainText)
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        hint = QLabel(T("默认只选自动匹配的前景和背景。勾选后立即生效。"))
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        content = QWidget()
+        rows = QVBoxLayout(content)
+        if not layers:
+            rows.addWidget(QLabel(T("当前屏幕没有可用图层。")))
+        for i, layer in enumerate(layers):
+            if getattr(layer, "is_cuesheet", False):
+                role = T("码表")
+            elif getattr(layer, "auto_mode", False):
+                role = T("前景") if layer.role == "fg" else T("背景")
+            else:
+                role = T("普通")
+            row = QWidget()
+            line = QHBoxLayout(row)
+            line.setContentsMargins(3, 4, 3, 4)
+            name = str(layer.name).replace("&", "&&")
+            check = QCheckBox(f"{i+1}   {name}  ·  {role}")
+            check.setObjectName(f"buildUpLayer{i}")
+            check.setChecked(participates(layer))
+            line.addWidget(check)
+            if getattr(layer, "lock_motion", False):
+                check.setEnabled(False)
+                check.setStyleSheet("QCheckBox:disabled {color:#888;}")
+                check.setAttribute(Qt.WA_TransparentForMouseEvents)
+                check.setToolTip(T(LOCKED_HINT))
+                row.setToolTip(check.toolTip())
+                label = QLabel(T("已锁定"))
+                label.setEnabled(False)
+                label.setAttribute(Qt.WA_TransparentForMouseEvents)
+                line.addWidget(label)
+            else:
+                check.toggled.connect(lambda on, target=layer: self._toggle(target, on))
+            rows.addWidget(row)
+        rows.addStretch()
+        scroll.setWidget(content)
+        layout.addWidget(scroll)
+        done = QPushButton(T("完成"))
+        done.clicked.connect(self.accept)
+        layout.addWidget(done)
+        self.resize(395, min(510, 185 + 42 * len(layers)))
+
+    def _toggle(self, layer, checked):
+        if not getattr(layer, "lock_motion", False) and layer in _build_up_scope(self.main)[2]:
+            layer.build_up_enabled = bool(checked)
+            self.main.save_layers(refresh_playing=False)
+
+
 class SettingsPanel(QWidget):
     """右侧设置：折叠分区（行为模式 / 效果 / 逐拍交替 / 输出）"""
+
+    def _sync_build_up_random(self):
+        from build_up_fx import RANDOM_OPTIONS, random_pool
+        pool = random_pool(self.main.cfg.data.get("build_up_random"))
+        self.build_up_random.setText(Tf("选择随机效果（{}/{}）", len(pool), len(RANDOM_OPTIONS)))
+        self.build_up_random.setVisible(self.build_up_effect.currentData() == "random")
+        enabled = self.build_up_switch.isChecked()
+        self.build_up_random.setEnabled(enabled)
+        self.build_up_effect.setEnabled(enabled)
+        self.build_up_strength.setEnabled(enabled)
+        self.build_up_layers.setEnabled(enabled)
+
+    def _open_build_up_random(self):
+        from build_up_picker import BuildUpPicker
+        dialog = BuildUpPicker(self.main.cfg, self)
+        dialog.accepted.connect(self._sync_build_up_random)
+        dialog.open()
+
+    def _toggle_build_up(self, enabled):
+        cfg = self.main.cfg
+        choice = self.build_up_effect.currentData()
+        cfg["build_up_last_effect"] = choice
+        cfg["build_up_effect"] = choice if enabled else "off"
+        self._sync_build_up_random()
+        cfg.request_save()
+
+    def _set_build_up_strength(self, index):
+        code = self.build_up_strength.itemData(index)
+        cfg = self.main.cfg
+        if code and cfg.data.get("build_up_strength") != code:
+            cfg["build_up_strength"] = code
+            cfg.request_save()
+
+    def _set_build_up_effect(self, index):
+        code = self.build_up_effect.itemData(index)
+        self._sync_build_up_random()
+        if code and self.build_up_switch.isChecked() and self.main.cfg.data.get("build_up_effect") != code:
+            self.main.cfg["build_up_effect"] = code
+            self.main.cfg.request_save()
 
     def __init__(self, main):
         super().__init__()
@@ -128,23 +258,14 @@ class SettingsPanel(QWidget):
         self._sections = {}
 
         # ---- Kv 主视觉图层（置顶分区；仅当存在 Kv 图层时显示）----
+        from PySide6.QtWidgets import QToolButton
+        from config import DEFAULTS
+
         pk = QWidget()
         gk = QGridLayout(pk)
-        gk.setVerticalSpacing(4)
-        gk.addWidget(QLabel("静音判定阈值"), 0, 0)
-        self.kv_db = QSlider(Qt.Horizontal)
-        self.kv_db.setRange(-600, -200)      # ×10 → -60.0 ~ -20.0 dB
-        self.kv_db.setValue(-500)
-        self.kv_db.setToolTip("电平低于该值视为静音；持续超过「静音触发延迟」后待机层切入")
-        self.kv_db_lbl = QLabel("-50.0 dB")
-        self.kv_db_lbl.setMinimumWidth(58)
-        self.kv_db_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        gk.addWidget(self.kv_db, 0, 1)
-        gk.addWidget(self.kv_db_lbl, 0, 2)
-        self.btn_noise_floor = QPushButton("自动检测底噪")
-        self.btn_noise_floor.setToolTip('监听 3 秒，将静音阈值设为底噪以上 3 dB。')
-        gk.addWidget(self.btn_noise_floor, 1, 1, 1, 2)
-        gk.addWidget(QLabel("静音触发延迟"), 2, 0)
+        gk.setVerticalSpacing(8)
+        gk.setColumnStretch(1, 1)
+        gk.addWidget(QLabel("静音多久显示 KV"), 0, 0)
         self.kv_silent = QSlider(Qt.Horizontal)
         self.kv_silent.setRange(0, 100)      # ×10 → 0.0 ~ 10.0 s
         self.kv_silent.setValue(20)
@@ -152,9 +273,9 @@ class SettingsPanel(QWidget):
         self.kv_silent_lbl = QLabel("2.0 s")
         self.kv_silent_lbl.setMinimumWidth(58)
         self.kv_silent_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        gk.addWidget(self.kv_silent, 2, 1)
-        gk.addWidget(self.kv_silent_lbl, 2, 2)
-        gk.addWidget(QLabel("声音恢复切出延迟"), 3, 0)
+        gk.addWidget(self.kv_silent, 0, 1)
+        gk.addWidget(self.kv_silent_lbl, 0, 2)
+        gk.addWidget(QLabel("有声多久隐藏 KV"), 1, 0)
         self.kv_resume = QSlider(Qt.Horizontal)
         self.kv_resume.setRange(1, 50)       # ×10 → 0.1 ~ 5.0 s
         self.kv_resume.setValue(25)
@@ -162,51 +283,75 @@ class SettingsPanel(QWidget):
         self.kv_resume_lbl = QLabel("2.5 s")
         self.kv_resume_lbl.setMinimumWidth(58)
         self.kv_resume_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        gk.addWidget(self.kv_resume, 3, 1)
-        gk.addWidget(self.kv_resume_lbl, 3, 2)
-        sep_in = QLabel('静音切入')
-        sep_in.setStyleSheet(f"color:{theme.V('accent_text')};font-weight:bold;")
-        gk.addWidget(sep_in, 4, 0, 1, 3)
-        gk.addWidget(QLabel("切入方式"), 5, 0)
-        self.kv_in_trans = ArrowComboBox()
-        self.kv_in_trans.addItems(["淡入（Fade）", "硬切（Cut）", "故障（Glitch）"])
-        gk.addWidget(self.kv_in_trans, 5, 1, 1, 2)
-        gk.addWidget(QLabel("切入时长"), 6, 0)
-        self.kv_in_dur = QSlider(Qt.Horizontal)
-        self.kv_in_dur.setRange(1, 50)       # ×10 → 0.1 ~ 5.0 s
-        self.kv_in_dur.setValue(15)
-        self.kv_in_dur_lbl = QLabel("1.5 s")
-        self.kv_in_dur_lbl.setMinimumWidth(58)
-        self.kv_in_dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        gk.addWidget(self.kv_in_dur, 6, 1)
-        gk.addWidget(self.kv_in_dur_lbl, 6, 2)
-        sep_out = QLabel('有声切出')
-        sep_out.setStyleSheet(f"color:{theme.V('accent_text')};font-weight:bold;")
-        gk.addWidget(sep_out, 7, 0, 1, 3)
-        gk.addWidget(QLabel("切出方式"), 8, 0)
-        self.kv_out_trans = ArrowComboBox()
-        self.kv_out_trans.addItems(["淡出（Fade）", "硬切（Cut）", "缩放（Zoom）"])
-        gk.addWidget(self.kv_out_trans, 8, 1, 1, 2)
-        gk.addWidget(QLabel("切出时长"), 9, 0)
-        self.kv_out_dur = QSlider(Qt.Horizontal)
-        self.kv_out_dur.setRange(1, 30)      # ×10 → 0.1 ~ 3.0 s
-        self.kv_out_dur.setValue(15)
-        self.kv_out_dur_lbl = QLabel("1.5 s")
-        self.kv_out_dur_lbl.setMinimumWidth(58)
-        self.kv_out_dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        gk.addWidget(self.kv_out_dur, 9, 1)
-        gk.addWidget(self.kv_out_dur_lbl, 9, 2)
-        gk.addWidget(QLabel('素材切换间隔'), 10, 0)
+        gk.addWidget(self.kv_resume, 1, 1)
+        gk.addWidget(self.kv_resume_lbl, 1, 2)
+        gk.addWidget(QLabel("素材轮换间隔"), 2, 0)
         self.kv_switch = QSlider(Qt.Horizontal)
-        self.kv_switch.setRange(0, 600)      # ×10 → 0.0 ~ 60.0 s
-        self.kv_switch.setValue(0)
+        self.kv_switch.setRange(0, 600)
         self.kv_switch.setToolTip("Kv 显示期间每隔多少秒换下一个素材；0 = 不轮换（保持当前素材）")
         self.kv_switch_lbl = QLabel("0.0 s")
         self.kv_switch_lbl.setMinimumWidth(58)
         self.kv_switch_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        gk.addWidget(self.kv_switch, 10, 1)
-        gk.addWidget(self.kv_switch_lbl, 10, 2)
-        gk.setRowStretch(12, 1)
+        gk.addWidget(self.kv_switch, 2, 1)
+        gk.addWidget(self.kv_switch_lbl, 2, 2)
+
+        # 折叠只影响可见性，切换屏幕时仍回填该屏的检测和过渡参数。
+        self.btn_kv_adv = QToolButton()
+        self.btn_kv_adv.setText("静音检测与过渡")
+        self.btn_kv_adv.setCheckable(True)
+        self.btn_kv_adv.setArrowType(Qt.RightArrow)
+        self.btn_kv_adv.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.btn_kv_adv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        gk.addWidget(self.btn_kv_adv, 3, 0, 1, 3)
+        self.kv_adv = QWidget()
+        self.kv_adv.hide()
+        gk.addWidget(self.kv_adv, 4, 0, 1, 3)
+        self.btn_kv_adv.toggled.connect(self.kv_adv.setVisible)
+        self.btn_kv_adv.toggled.connect(
+            lambda on: self.btn_kv_adv.setArrowType(Qt.DownArrow if on else Qt.RightArrow))
+        adv = QGridLayout(self.kv_adv)
+        adv.setContentsMargins(0, 0, 0, 0)
+        adv.setVerticalSpacing(8)
+        adv.setColumnStretch(1, 1)
+        adv.addWidget(QLabel("静音判定阈值"), 0, 0)
+        self.kv_db = QSlider(Qt.Horizontal)
+        self.kv_db.setRange(-600, -200)
+        self.kv_db.setValue(-500)
+        self.kv_db.setToolTip("低于这个音量时，开始计算静音时间。")
+        self.kv_db_lbl = QLabel("-50.0 dB")
+        self.kv_db_lbl.setMinimumWidth(58)
+        self.kv_db_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        adv.addWidget(self.kv_db, 0, 1)
+        adv.addWidget(self.kv_db_lbl, 0, 2)
+        self.btn_noise_floor = QPushButton("自动检测底噪")
+        self.btn_noise_floor.setToolTip('监听 3 秒，将静音阈值设为底噪以上 3 dB。')
+        adv.addWidget(self.btn_noise_floor, 1, 1, 1, 2)
+        adv.addWidget(QLabel("切入方式"), 2, 0)
+        self.kv_in_trans = ArrowComboBox()
+        self.kv_in_trans.addItems(["淡入（Fade）", "硬切（Cut）", "故障（Glitch）"])
+        adv.addWidget(self.kv_in_trans, 2, 1, 1, 2)
+        adv.addWidget(QLabel("切入时长"), 3, 0)
+        self.kv_in_dur = QSlider(Qt.Horizontal)
+        self.kv_in_dur.setRange(1, 50)       # ×10 → 0.1 ~ 5.0 s
+        self.kv_in_dur.setValue(round(DEFAULTS["kv"]["in_dur"] * 10))
+        self.kv_in_dur_lbl = QLabel("%.1f s" % DEFAULTS["kv"]["in_dur"])
+        self.kv_in_dur_lbl.setMinimumWidth(58)
+        self.kv_in_dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        adv.addWidget(self.kv_in_dur, 3, 1)
+        adv.addWidget(self.kv_in_dur_lbl, 3, 2)
+        adv.addWidget(QLabel("切出方式"), 4, 0)
+        self.kv_out_trans = ArrowComboBox()
+        self.kv_out_trans.addItems(["淡出（Fade）", "硬切（Cut）", "缩放（Zoom）"])
+        adv.addWidget(self.kv_out_trans, 4, 1, 1, 2)
+        adv.addWidget(QLabel("切出时长"), 5, 0)
+        self.kv_out_dur = QSlider(Qt.Horizontal)
+        self.kv_out_dur.setRange(1, 30)      # ×10 → 0.1 ~ 3.0 s
+        self.kv_out_dur.setValue(round(DEFAULTS["kv"]["out_dur"] * 10))
+        self.kv_out_dur_lbl = QLabel("%.1f s" % DEFAULTS["kv"]["out_dur"])
+        self.kv_out_dur_lbl.setMinimumWidth(58)
+        self.kv_out_dur_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        adv.addWidget(self.kv_out_dur, 5, 1)
+        adv.addWidget(self.kv_out_dur_lbl, 5, 2)
         pk.setToolTip("静音时切入，有声时切出；不参与自动选片。")
         self._add_section(box, "Kv 主视觉图层", pk)
         self._kv_noise_timer = None
@@ -222,20 +367,12 @@ class SettingsPanel(QWidget):
         self.mode_combo.addItems(['自动', "8 拍", "16 拍",
                                   "32 拍", "64 拍",
                                   '手动'])
-        # ★★★ 2026-11-06（用户：「演出行为这边的自动的悬浮的说明要改」）：
-        #   旧文案还写着"自动：按能量/瞬态自己挑常规切/快切"——那已经是**没有段落表时**的
-        #   兜底逻辑了。现在有段落表就跟着段落切，说明必须讲清"到底谁在决定什么时候换"。
-        self.mode_combo.setToolTip(
-            '自动：按能量段落切换素材池，段内最长 64 拍切换一次；无段落数据时按能量选择 16 拍或 8 拍。\n16 拍 / 8 拍：固定节奏，段落边界仍触发切换。\n手动：使用「下一素材」或「播放此素材」切换；KV 与码表不受影响。')
+        self.mode_combo.setToolTip(T("自动按音乐变化选择 16 拍或 32 拍。也可以指定拍数，或选手动自行切换。"))
         gm.addWidget(self.mode_combo, 0, 1)
         self.lbl_cur_mode = QLabel("当前节奏: -")
         self.lbl_cur_mode.setStyleSheet(f"color:{theme.V('accent_text')};")
         self.lbl_cur_mode.setWordWrap(True)
         gm.addWidget(self.lbl_cur_mode, 1, 0, 1, 2)
-        gm.addWidget(QLabel("灵敏度"), 2, 0)
-        self.sens = ArrowComboBox()
-        self.sens.addItems(["低", "中", "高"])
-        gm.addWidget(self.sens, 2, 1)
         gm.setRowStretch(6, 1)
         # 页面已建好，注册在下面统一做（见「设置面板重组」）
 
@@ -249,7 +386,7 @@ class SettingsPanel(QWidget):
         p_perf.setSizePolicy(QSizePolicy.Policy.Preferred,
                              QSizePolicy.Policy.Maximum)
         gp = QGridLayout(p_perf)
-        ga.addWidget(QLabel("画面振幅强度"), 0, 0)
+        ga.addWidget(QLabel("画面跟拍缩放"), 0, 0)
         self.intensity = ArrowComboBox()
         self.intensity.addItems([tr("intensity_off"), tr("intensity_low"),
                                  tr("intensity_mid"), tr("intensity_high"),
@@ -261,13 +398,15 @@ class SettingsPanel(QWidget):
         self.transition.addItems(["跟随模式", "淡入淡出", "硬切", "滑动", "缩放", "故障"])
         self.transition.setToolTip(T("跟随模式：常规=淡入淡出，逐拍=硬切"))
         ga.addWidget(self.transition, 1, 1)
-        self.energy_map = QCheckBox("能量映射")
-        self.bpm_sync = QCheckBox("BPM Sync 视频速度")
+        self.energy_map = QCheckBox("按音乐强弱选素材")
+        self.energy_map.setToolTip(T("自动选素材时，高潮优先选动感画面，舒缓时优先选平缓画面。"))
+        self.bpm_sync = QCheckBox("视频速度跟随音乐")
+        self.bpm_sync.setToolTip(T("音乐节奏越快，视频播放越快。不会改变音乐速度。"))
         ga.addWidget(self.energy_map, 2, 0, 1, 2)
         ga.addWidget(self.bpm_sync, 3, 0, 1, 2)
-        self.chk_beat_grid = QCheckBox("节拍网格（八拍乐句对齐）")
-        self.chk_beat_grid.setToolTip("认出曲库里的歌时，用离线算好的八拍网格驱动拍位：素材切换踩在八拍乐句头，变速播放也能对齐。关掉则完全回到原来的实时拍钟。")
-        gm.addWidget(self.chk_beat_grid, 3, 0, 1, 2)
+        self.chk_beat_grid = QCheckBox("切换画面对齐八拍")
+        self.chk_beat_grid.setToolTip(T("曲库有这首歌的节拍数据时，尽量在每组八拍的开头切换。没有数据时自动跟随实时节拍。"))
+        gm.addWidget(self.chk_beat_grid, 2, 0, 1, 2)
         # ★ 2026-10-30 用户：「去掉这个选项」（截图指向「八拍相位翻转」）——
         #   手动翻转是给"离线乐句相位判反"打的补丁，用户不想再靠它；
         #   相位问题改为**在日志里量出来**（见 engine `_auto_switch_tick` 的「拍位切换」行：
@@ -278,13 +417,25 @@ class SettingsPanel(QWidget):
         self.render_fps.addItems(["60", "30", "20"])
         self.render_fps.setToolTip("设置画面每秒合成次数；常规 25~30fps 素材推荐 30，高帧率素材或需要更高流畅度时可选 60")
         gp.addWidget(self.render_fps, 0, 1)
-        self.chk_gpu = QCheckBox("GPU 加速（DXV 硬件解压）")
-        self.chk_gpu.setToolTip("用显卡加速 DXV 解码与画面合成，降低 CPU 占用；解压失败或显卡不支持时自动回退软解，不影响播放")
+        self.chk_gpu = QCheckBox("GPU 加速（DXV 解码和部分后期效果）")
+        self.chk_gpu.setToolTip("用显卡解码 DXV 并加速部分后期效果。不支持时自动使用 CPU。DXV 解码在下次切换素材时生效。")
         gp.addWidget(self.chk_gpu, 1, 0, 1, 2)
-        self.chk_fps_follow = QCheckBox("跟随素材帧率（省 CPU，推荐）")
-        self.chk_fps_follow.setToolTip('渲染帧率不超过素材帧率；开启时也会限制手动选择的 60 FPS。')
-        gp.addWidget(self.chk_fps_follow, 2, 0, 1, 2)
-        ga.setRowStretch(4, 1)
+        visual = QGroupBox("音频可视化")
+        self.spectrum_group = visual
+        visual.setProperty("_i18nDynamic", True)
+        visual_row = QHBoxLayout(visual)
+        self.spectrum_on = QCheckBox("径向频谱")
+        self.spectrum_on.setToolTip("在画面中央显示随音乐跳动的圆环。需要音频输入，关闭后处理也能使用。")
+        self.spectrum_level = QSlider(Qt.Horizontal)
+        self.spectrum_level.setRange(0, 100)
+        self.spectrum_level.setValue(50)
+        self.spectrum_level.hide()
+        self.spectrum_on.toggled.connect(self.spectrum_level.setVisible)
+        self.spectrum_level.setToolTip("调整频谱的强度。设为 0 时不显示。")
+        visual_row.addWidget(self.spectrum_on)
+        visual_row.addWidget(self.spectrum_level, 1)
+        ga.addWidget(visual, 4, 0, 1, 2)
+        ga.setRowStretch(5, 1)
         # ★ 2026-11-11：不要给最后一行 stretch（会把 3 行内容撑开、行距变成一大片空白）。
         #   额外高度放到第 4 行（空行）上，内容始终贴顶。
         gp.setRowStretch(3, 0)
@@ -395,6 +546,7 @@ class SettingsPanel(QWidget):
         pf = QGridLayout(p4)
         pf.setVerticalSpacing(3)
         self.chk_postfx_on = QCheckBox("启用后处理")
+        self.chk_postfx_on.setToolTip("关闭后，自动效果、手动效果和 DJ Filter 都会停止。")
         pf.addWidget(self.chk_postfx_on, 0, 0)
         # ★ 2026-11-06（用户：「把模式那两个字挪到手动和自动开关的下拉选项旁边，
         #   不要放居中了」）：原来是 `QLabel("模式")` 单独占第 1 列、下拉占第 2 列，
@@ -406,7 +558,9 @@ class SettingsPanel(QWidget):
         _mode_row = QHBoxLayout()
         _mode_row.setContentsMargins(0, 0, 0, 0)
         _mode_row.setSpacing(6)
-        _mode_row.addWidget(QLabel("模式"))
+        mode_label = QLabel("模式")
+        mode_label.setToolTip(self.postfx_mode.toolTip())
+        _mode_row.addWidget(mode_label)
         _mode_row.addWidget(self.postfx_mode)
         _mode_row.addStretch(1)
         pf.addLayout(_mode_row, 0, 1, 1, 2)
@@ -415,19 +569,23 @@ class SettingsPanel(QWidget):
         self.postfx_auto_page = QWidget()
         pa = QGridLayout(self.postfx_auto_page)
         pa.setContentsMargins(0, 0, 0, 0)
-        pa.addWidget(QLabel("全局强度"), 0, 0)
+        strength_label = QLabel("全局强度")
+        pa.addWidget(strength_label, 0, 0)
         self.postfx_global = QSlider(Qt.Horizontal)
         self.postfx_global.setRange(0, 100)
         self.postfx_global.setToolTip('自动效果强度 = 全局强度（上限 60%）× 能量；能量低于 0.15 时休眠，达到 0.70 时满额。')
+        strength_label.setToolTip(self.postfx_global.toolTip())
         pa.addWidget(self.postfx_global, 0, 1)
         self.postfx_auto = QCheckBox("自动联动（随音乐触发）")
         self.postfx_auto.setToolTip("关掉则效果只随能量变化，不跟事件")
         pa.addWidget(self.postfx_auto, 1, 0, 1, 2)
-        pa.addWidget(QLabel("效果保持"), 2, 0)
+        hold_label = QLabel("效果保持")
+        pa.addWidget(hold_label, 2, 0)
         self.postfx_hold = ArrowComboBox()
         self.postfx_hold.addItems(["实时（跟随能量）", "8 拍", "16 拍", "32 拍", "64 拍"])
         self.postfx_hold.setToolTip(
             '每组自动效果保持的拍数；「实时」随能量立即变化，可能频繁切换。')
+        hold_label.setToolTip(self.postfx_hold.toolTip())
         pa.addWidget(self.postfx_hold, 2, 1)
         pf.addWidget(self.postfx_auto_page, 1, 0, 1, 3)
 
@@ -436,8 +594,8 @@ class SettingsPanel(QWidget):
         pm = QGridLayout(self.postfx_manual_page)
         pm.setContentsMargins(0, 0, 0, 0)
         pm.setVerticalSpacing(2)
-        self.postfx_checks = {}
-        self.postfx_sliders = {}
+        self.postfx_checks = {"spectrum": self.spectrum_on}
+        self.postfx_sliders = {"spectrum": self.spectrum_level}
         self.postfx_gears = {}
         POSTFX = [
             ("chromatic", "色差", "红/蓝通道左右分离，边缘泛紫边（复古镜头感）"),
@@ -449,8 +607,11 @@ class SettingsPanel(QWidget):
             ("trails", "拖影", "上一帧的残影叠上来，运动留下拖尾"),
             ("grain", "颗粒", "叠加噪点，胶片颗粒质感"),
             ("pixelate", "像素化", "马赛克方块（像素风）"),
-            ("spectrum", "径向频谱", "画面中心叠加 24 段环形频谱：低频橙红→高频青，随音乐跳动"),
+            ("mirror", "左右镜像", "把左侧画面翻转到右侧。强度越高，左右越对称。"),
             ("deform", "音频反应变形", "画面切成 24 条横带，每条按对应频段强度左右错位（低频错得最多，撕裂/扭动感）"),
+            ("zoom_blur", "径向模糊", "从画面中心向外拉伸运动轨迹"),
+            ("lens_distortion", "镜头扭曲", "弯曲边缘，保持画面中心稳定"),
+            ("monochrome", "黑白渐变", "逐渐去色，最大强度时为纯黑白"),
         ]
         for i, (key, label, desc) in enumerate(POSTFX):
             cb = QCheckBox(label)
@@ -482,12 +643,65 @@ class SettingsPanel(QWidget):
         # 实时强度回显：直接回答"到底有没有生效、现在是多强"
         self.lbl_postfx_state = QLabel("")
         self.lbl_postfx_state.setWordWrap(True)
-        self.lbl_postfx_state.setStyleSheet("color:#7ab;font-size:11px;")
+        self.lbl_postfx_state.setToolTip("显示当前生效的效果和实际强度。")
+        self.lbl_postfx_state.setStyleSheet("color:" + theme.V("muted") + ";font-size:11px;")
         pf.addWidget(self.lbl_postfx_state, 3, 0, 1, 3)
-        pf.setRowStretch(4, 1)
+        from dj_filter_widget import DjFilterWidget
+        self.dj_filter = DjFilterWidget(main, POSTFX_CN, {key: desc for key, _, desc in POSTFX})
+        pf.addWidget(self.dj_filter, 4, 0, 1, 3)
+        pf.setRowStretch(5, 1)
+        build_page = QWidget()
+        build_grid = QGridLayout(build_page)
+        build_grid.setColumnStretch(1, 1)
+        self.build_up_switch = QCheckBox(T("启用 Build Up 演出（所有屏幕）"))
+        self.build_up_switch.setObjectName("buildUpSwitch")
+        build_grid.addWidget(self.build_up_switch, 0, 0, 1, 2)
+        from build_up_fx import DEFAULT_EFFECT, OPTIONS, STRENGTHS, strength_code
+        from build_up_picker import EffectHover
+        self.build_up_effect = ArrowComboBox()
+        self.build_up_effect.setObjectName("buildUpEffect")
+        self.build_up_hover = EffectHover(self.build_up_effect, self.build_up_effect, cfg=main.cfg)
+        for code, label in OPTIONS:
+            self.build_up_effect.addItem(T(label), code)
+        current = main.cfg.data.get("build_up_effect", DEFAULT_EFFECT)
+        self.build_up_switch.setChecked(current != "off")
+        if current == "off":
+            current = main.cfg.data.get("build_up_last_effect", DEFAULT_EFFECT)
+        index = self.build_up_effect.findData(current)
+        self.build_up_effect.setCurrentIndex(index if index >= 0 else self.build_up_effect.findData(DEFAULT_EFFECT))
+        self.build_up_effect.setToolTip(T("按歌曲的 Build Up 演出标记触发。随机模式每段选一次，所有屏幕同步。"))
+        build_grid.addWidget(QLabel(T("Build Up 效果")), 1, 0)
+        build_grid.addWidget(self.build_up_effect, 1, 1)
+        self.build_up_strength = ArrowComboBox()
+        self.build_up_strength.setObjectName("buildUpStrength")
+        for code, label in STRENGTHS:
+            self.build_up_strength.addItem(T(label), code)
+        self.build_up_strength.setCurrentIndex(
+            self.build_up_strength.findData(strength_code(main.cfg.data)))
+        self.build_up_strength.setToolTip(T("所有屏幕共用。只改变 Build Up 效果强度，不改变拍数和图层选择。"))
+        self.build_up_strength.currentIndexChanged.connect(self._set_build_up_strength)
+        build_grid.addWidget(QLabel(T("演出强度")), 2, 0)
+        build_grid.addWidget(self.build_up_strength, 2, 1)
+        self.build_up_layers = QPushButton("应用图层")
+        self.build_up_layers.setObjectName("buildUpLayers")
+        self.build_up_layers.setToolTip(T("仅列出当前屏幕的图层。所有效果都只应用于勾选且未锁定的图层。"))
+        self.build_up_layers.clicked.connect(lambda: BuildUpLayersDialog(self.main, self).open())
+        build_grid.addWidget(self.build_up_layers, 4, 0, 1, 2)
+        self.build_up_effect.currentIndexChanged.connect(self._set_build_up_effect)
+        self.build_up_random = QPushButton()
+        self.build_up_random.setObjectName("buildUpRandom")
+        self.build_up_random.setProperty("_i18nDynamic", True)
+        self.build_up_random.clicked.connect(self._open_build_up_random)
+        build_grid.addWidget(self.build_up_random, 3, 0, 1, 2)
+        tip = QLabel(T("仅在有 Build Up 演出标记时触发。悬停效果名称可预览。"))
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:" + theme.V("muted") + ";font-size:11px;")
+        build_grid.addWidget(tip, 5, 0, 1, 2)
+        self.build_up_switch.toggled.connect(self._toggle_build_up)
+        self._sync_build_up_random()
         # 同上
 
-        # ---- 逐拍交替（独立折叠区，和画面效果同级；默认关闭） ----
+        # ---- 段落演出 / Drop（默认关闭） ----
         p3 = QWidget()
         gb = QGridLayout(p3)
         self.chk_beat_alt = QCheckBox("启用逐拍交替")
@@ -496,7 +710,7 @@ class SettingsPanel(QWidget):
         gb.addWidget(self.chk_beat_alt, 0, 0, 1, 2)
         self.lbl_beat_scope = QLabel("")
         self.lbl_beat_scope.setWordWrap(True)
-        self.lbl_beat_scope.setStyleSheet("color:#7ab;font-size:11px;")
+        self.lbl_beat_scope.setStyleSheet("color:" + theme.V("muted") + ";font-size:11px;")
         gb.addWidget(self.lbl_beat_scope, 5, 0, 1, 2)
         gb.addWidget(QLabel(tr("pick_mode")), 2, 0)
         self.beat_pick = ArrowComboBox()
@@ -514,20 +728,6 @@ class SettingsPanel(QWidget):
         gb.addWidget(self.beat_end, 4, 1)
         gb.setRowStretch(6, 1)
 
-        # ---- 能量校正：**整个标签页已删除**（2026-10-18 用户要求）----
-        #   界面不再提供入口；底层 energy_scale（伽马）照旧保留在
-        #   audio_engine.energy_scale，默认 1.0 = 不校正，需要时改 config.json 的
-        #   auto.energy_scale 即可（启动时由 MainWindow.__init__ 读入）。
-        # ================= 设置面板重组（2026-09-27）=================
-
-        # 7 个折叠分区 → **4 个**，按"用途"归组、顺序按使用流程：
-        #   · 「渲染帧率 / GPU 解码」原本混在「效果」里 —— 它们是**性能**项，独立成「性能」；
-        #   · 「节拍网格 / 相位翻转」原本是效果的一部分 —— 它决定**切换怎么跟音乐走**，归「演出行为」；
-        #   · 「逐拍交替参数」是行为模式的子模式 ⇒ 并入「演出行为」；
-        #   · 「颜色渲染 / 后处理 / 能量校正(原「实验性」)」都是画面处理 ⇒ 并入「画面效果」；
-        #   · ⚠「输出」**刻意不并进来**（用户明确要求：输出很重要）—— 它保持右下角**独立常显**面板，
-        #     不塞进折叠区（否则要多滚动 + 展开一次，反而更难找）。
-        # 控件对象与信号连线一律没动，只是换了所在的布局 ⇒ 行为与原来一致。
         def _wrap(*pages):
             """把多个页面拼成一个折叠分区的内容。"""
             w = QWidget()
@@ -538,32 +738,28 @@ class SettingsPanel(QWidget):
                 v.addWidget(pg)
             v.addStretch(1)
             return w
-        # ★ 2026-11-21（用户）：逐拍交替从「素材切换节奏」里独立出来，
-        #   做成和「画面效果」同级的独立折叠区；开关默认关闭。
-        #   「演出行为」只保留节奏/灵敏度/节拍网格。
+        def tabs(name, pages):
+            group = SettingsTabs()
+            group.setObjectName(name)
+            group.setDocumentMode(True)
+            group.tabBar().setDrawBase(False)
+            group.setStyleSheet("QTabWidget::pane{border:none;padding:0;top:0;}")
+            for page, label in pages:
+                group.addTab(page, label)
+            return group
+
         self._add_section(box, "演出行为", _wrap(p1))
-        # ★ 2026-09-27 用户反馈：四组画面相关设置**堆在同一个折叠区里反而更乱**（一屏 20+ 项），
-        #   改成**子标签页**：基础（振幅/过渡/能量映射/BPM Sync）/ 颜色渲染 / 后处理。
-        #   （原第 4 页「能量校正」已于 2026-10-18 整页删除。）
-        #   ⚠ 页面对象（p2/pc/p4）**原样复用**，只是换了个容器 ⇒ 控件对象与信号连线一条都没动。
-        self._fx_tabs = SettingsTabs()
-        self._fx_tabs.setObjectName("settingsEffectTabs")
-        self._fx_tabs.setDocumentMode(True)      # 扁平化，不再是「一坨嵌入式面板」
-        # ★ 用户反馈（2026-09-27）：标签上方多出一条横线 ⇒
-        #   ① `setDrawBase(False)` 去掉标签栏那条底线/基线；
-        #   ② 去掉 pane 边框（documentMode 下本来就不该有外框，否则在标签上下各画一道）。
-        #   只作用于这一个 QTabWidget，不影响素材库那几个标签页。
-        try:
-            self._fx_tabs.tabBar().setDrawBase(False)
-        except Exception:
-            pass
-        self._fx_tabs.setStyleSheet("QTabWidget::pane{border:none;padding:0;top:0;}")
-        self._fx_tabs.addTab(p2, "基础")
-        self._fx_tabs.addTab(pc, "颜色渲染")
-        self._fx_tabs.addTab(p4, "后处理")
+        self._fx_tabs = tabs("settingsEffectTabs", [(p2, "基础"), (pc, "颜色渲染"), (p4, "后处理")])
         self._add_section(box, "画面效果", self._fx_tabs)
-        # 逐拍交替：与「画面效果」同级的独立分区（默认关闭）
-        self._add_section(box, "逐拍交替（仅前景 · 仅 Drop）", p3)
+        self._section_tabs = tabs("settingsSectionTabs", [(build_page, "Build Up"), (p3, "Drop")])
+        # Preserve the old open section on first use without touching either effect switch.
+        states = main.cfg["ui"].get("sections", {}) or {}
+        old_build = states.get("Build Up 演出")
+        old_drop = states.get("逐拍交替（仅前景 · 仅 Drop）")
+        if old_drop and not old_build and "段落演出" not in states:
+            self._section_tabs.setCurrentIndex(1)
+        expanded = (old_build is None and old_drop is None) or bool(old_build or old_drop)
+        self._add_section(box, "段落演出", self._section_tabs, default=expanded)
         # ★ #3：性能是**全局**项（不跟屏走）⇒ 收进「屏幕设置」这个可展开分组里当子项
         self._add_section(box, "屏幕设置 · 性能（全局）", p_perf)
         # ★ V3：单路模式下「性能」要挪到右下角与输出设置合并成一块 ⇒ 记住容器与分区
@@ -594,11 +790,8 @@ class SettingsPanel(QWidget):
             lambda i: main.kv_cfg("out_trans", ["fade", "cut", "zoom"][i]))
         self.btn_noise_floor.clicked.connect(self._on_auto_noise_floor)
         self.mode_combo.currentIndexChanged.connect(main.set_mode_selection)
-        self.sens.currentIndexChanged.connect(lambda i: main.engine_cfg("mode", "sensitivity", i))
         self.intensity.currentIndexChanged.connect(main.set_intensity)
         self.render_fps.currentIndexChanged.connect(main.set_render_fps)
-        self.chk_fps_follow.stateChanged.connect(
-            lambda s: main.engine.set_fps_follow_source(bool(s)))
         self.chk_gpu.stateChanged.connect(main.set_gpu_decode)
         self.transition.currentIndexChanged.connect(main.set_transition)
         self.energy_map.stateChanged.connect(lambda s: main.engine_cfg("auto", "energy_map", bool(s)))
@@ -620,7 +813,8 @@ class SettingsPanel(QWidget):
                 lambda s, k=key: main.set_postfx(k, "on", bool(s)))
             self.postfx_sliders[key].valueChanged.connect(
                 lambda v, k=key: main.set_postfx(k, "level", int(v)))
-            self.postfx_gears[key].clicked.connect(lambda _c=False, k=key: main.open_postfx_detail(k))
+            if key in self.postfx_gears:
+                self.postfx_gears[key].clicked.connect(lambda _c=False, k=key: main.open_postfx_detail(k))
         self.postfx_hold.currentIndexChanged.connect(main.set_postfx_hold)
         # 颜色渲染
         self.chk_color_on.stateChanged.connect(lambda s: main.color_cfg("on", bool(s)))
@@ -670,6 +864,7 @@ class SettingsPanel(QWidget):
 
     def retranslate_palette(self):
         """语言切换：重建色卡按钮文本与提示（文本与 tooltip 都含色名，属动态文本）"""
+        self.dj_filter.reload_target()
         for pname, b in getattr(self, "color_btns", {}).items():
             b.setText(T(pname))
             b.setToolTip(Tf("锁定为「{}」（10 秒后自动回到自动变色）", T(pname)))
@@ -755,41 +950,40 @@ class SettingsPanel(QWidget):
                   getattr(self, "beat_end", None)):
             if w is not None:
                 w.setEnabled(on)
-        # 作用范围提示：单屏=全局；多屏=当前选中屏；该屏没有前景层时明确警告
-        lbl = getattr(self, "lbl_beat_scope", None)
-        if lbl is not None:
-            try:
-                sc = self.main._params_target_screen()
-            except Exception:                                  # noqa: BLE001
-                sc = None
-            color = "#7ab"
-            if sc is None:
-                txt = "作用范围：全局（普通演出台）"
+        target = getattr(self.main, "_params_target_screen", None)
+        sc = target() if callable(target) else None
+        mirror = (sc or {}).get("type") in ("copy", "split")
+        self.chk_beat_alt.setEnabled(not mirror)
+        if mirror:
+            for control in (self.beat_pick, self.beat_interval, self.beat_end):
+                control.setEnabled(False)
+        lbl = self.lbl_beat_scope
+        color = "#7ab"
+        if sc is None:
+            txt = T("作用范围：全局（普通演出台）")
+        else:
+            import output_model as om
+            from layer_policy import layer_source, routed_layer_ids, effect_target
+            plan = om.active_config(self.main.cfg.data)
+            source = layer_source(plan, sc)
+            name = (source or {}).get("name") or "-"
+            if mirror:
+                txt = Tf("跟随来源屏「{}」，请在来源屏设置 Drop 段交替。", name)
             else:
-                name = str(sc.get("name") or "-")
-                ids = {str(x) for x in (sc.get("layers") or [])}
-                n_fg = 0
-                try:
-                    for lay in (self.main.engine.layers or []):
-                        if (str(getattr(lay, "lid", "")) in ids
-                                and str(getattr(lay, "role", "bg")) == "fg"):
-                            n_fg += 1
-                except Exception:                              # noqa: BLE001
-                    n_fg = 0
-                _is_main = str(sc.get("type") or "") == "main"
-                if n_fg:
-                    if _is_main:
-                        txt = ("作用范围：主屏幕「%s」（单屏 / 多屏共用；"
-                               "该屏前景层 %d 个）" % (name, n_fg))
-                    else:
-                        txt = "作用范围：屏幕「%s」（该屏前景层 %d 个）" % (name, n_fg)
-                else:
+                layers = getattr(self.main.engine, "layers", ()) or ()
+                ids = set(routed_layer_ids(plan, sc, [lay.lid for lay in layers]))
+                count = sum(1 for lay in layers if lay.lid in ids and effect_target(lay)
+                            and not getattr(lay, "is_cuesheet", False)
+                            and getattr(lay, "auto_mode", False) and lay.role == "fg")
+                if not count:
                     color = "#ffb74d"
-                    txt = ("作用范围：%s屏幕「%s」—— 该屏没有前景层，"
-                           "逐拍交替不会生效；请切到有前景层的屏幕再设置"
-                           % ("主" if _is_main else "", name))
-            lbl.setText(txt)
-            lbl.setStyleSheet("color:%s;font-size:11px;" % color)
+                    txt = Tf("「{}」没有自动前景图层，Drop 段交替不会生效。", name)
+                elif sc.get("type") == "main":
+                    txt = Tf("主屏「{}」与单屏共用设置，自动前景图层 {} 个。", name, count)
+                else:
+                    txt = Tf("当前屏幕「{}」，自动前景图层 {} 个。", name, count)
+        lbl.setText(txt)
+        lbl.setStyleSheet("color:%s;font-size:11px;" % color)
 
     def _add_section(self, box, title, page, default=True):
         """独立折叠分区：可同时展开多个，状态记忆在配置里"""
@@ -910,7 +1104,7 @@ class OutputPanel(QWidget):
         self.lbl_ndi_name.setWordWrap(True)
         # ⚠ 垂直 policy 必须是 `Maximum`：`QGridLayout` 会把多余高度平均分给各行，
         #   默认 `Preferred` 允许增长 ⇒ 名字那一格被拉到 500+ px（文本飘在中间，
-        #   实测 760px 高的面板里 label 高 526px）。`Maximum` 表示"sizeHint 就是上限"，
+        #
         #   行变高时它只按自身文字高度占位。
         self.lbl_ndi_name.setSizePolicy(QSizePolicy.Policy.Preferred,
                                        QSizePolicy.Policy.Maximum)
@@ -926,7 +1120,7 @@ class OutputPanel(QWidget):
         #       · 放得下 → 复选框 (0,0) + 名字 (0,1) 并排一行；
         #       · 放不下 → 名字整体挪到 (1,0) 跨两列，**另起一行**（不是硬挤成两行）。
         #   为什么不用 QHBoxLayout：那样名字只能"折行"，窄窗口下会变成贴在右边
-        #   折成两三行的碎块（实测 360px 宽时 x=148、高 32px），既不像并排也不像另起一行。
+        #
         self._ndi_grid = QGridLayout()
         self._ndi_grid.setContentsMargins(0, 0, 0, 0)
         self._ndi_grid.setHorizontalSpacing(8)
@@ -1212,7 +1406,7 @@ class OutputPanel(QWidget):
         """刷新 NDI **完整接收名**提示：`<本机名> (<源名>)`。
 
         机器名取 `%COMPUTERNAME%` —— NDI 用的就是它（实测 `tools/_probe_ndi_name.py`：
-        源名 `EasyRealityAutoVJ` ⇒ 接收端 `6N4CZTM151UPP8Y (EasyRealityAutoVJ)`）。
+        源名 `EasyRealityAutoVJ` ⇒ 接收端 `VJ-PC (EasyRealityAutoVJ)`）。
         机器名取不到就只显示源名，绝不显示成 `(名)` 这种残缺串。
 
         ★★ V6（2026-11-09，用户第 8 条真根因）：源名**不再**是写死常量 ——
@@ -1244,9 +1438,9 @@ class OutputPanel(QWidget):
             txt = self.lbl_ndi_name.text() or ""
             need = self.lbl_ndi_name.fontMetrics().horizontalAdvance(txt)
             chk = max(0, self.chk_ndi.sizeHint().width())
-            # 面板宽 - 复选框 - 面板左右留白（实测 10 + 18）- 间距 8 - 安全余量 6
+            #
             # ⚠ 那 6px 不是多余的：`horizontalAdvance` 与实际绘制可能差 1~2px（不同
-            #   字体/DPI 缩放），贴着边界时末尾字符会被裁掉。实测 380px 宽时正好卡在
+            #
             #   "需要 212 / 可用 214"，看着就是字顶到右边缘。
             avail = self.width() - chk - 42
             if getattr(self, "_ndi_stacked", False):
@@ -1266,7 +1460,7 @@ class OutputPanel(QWidget):
                     room = avail
                 self._ndi_stacked = want
                 # ⚠ 行高自己钉死：`QGridLayout` 对 hasHeightForWidth 的 item 会退回
-                #   用 `sizeHint().height()`（实测 32px = 两行），于是并排时那一格
+                #
                 #   凭空多出一行高度、文本飘在中间。按"当前实际可用宽度"算才对。
                 hh = self.lbl_ndi_name.heightForWidth(max(40, int(room)))
                 if hh > 0:
@@ -1305,16 +1499,33 @@ class HotkeyDialog(I18nDialog):
     def __init__(self, main):
         super().__init__(main)
         self.setWindowTitle(tr("hotkeys"))
-        self.resize(560, 480)
+        self.resize(750, 700)
         self.main = main
         self._dirty = False          # 有未应用的改动
         lay = QVBoxLayout(self)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels([tr("settings"), tr("hotkeys"), tr("hotkey_scope"), tr("enabled")])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        from hotkey_capture import ShortcutTable
+        hint = QLabel(T("点击快捷键一栏，再按单键或组合键。Esc 取消本次录入，点击应用后生效。"))
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.table = ShortcutTable(main)
+        self.table.setHorizontalHeaderLabels([T("操作"), tr("hotkeys"), tr("hotkey_scope"), tr("enabled")])
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.table.setColumnWidth(2, 145)
+        self.table.setColumnWidth(3, 80)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(36)
         lay.addWidget(self.table)
+        self.help_text = QLabel(T("将鼠标移到操作名称上，可查看功能说明。"))
+        self.help_text.setWordWrap(True)
+        lay.addWidget(self.help_text)
+        self.table.setMouseTracking(True)
+        self.table.cellEntered.connect(self._explain)
+        self.table.currentCellChanged.connect(self._explain)
         row = QHBoxLayout()
-        b_reset = QPushButton(tr("reset_defaults"))
+        b_reset = QPushButton(T("恢复默认快捷键"))
         b_reset.clicked.connect(self._reset)
         b_apply = QPushButton(T("应用"))
         b_apply.setToolTip(T("把表格里的快捷键/范围/启用写进配置并立即生效"))
@@ -1324,6 +1535,9 @@ class HotkeyDialog(I18nDialog):
         # 走 close()（→ closeEvent）：与点窗口 X 同一条路径，保证"未应用就提示保存"都能触发
         b_close.clicked.connect(self.close)
         row.addWidget(b_reset)
+        self.clear_key = QPushButton(T("清除选中快捷键"))
+        self.clear_key.clicked.connect(self._clear_selected)
+        row.addWidget(self.clear_key)
         row.addStretch(1)
         row.addWidget(b_apply)
         row.addWidget(b_close)
@@ -1334,33 +1548,41 @@ class HotkeyDialog(I18nDialog):
     def showEvent(self, ev):
         # 表头与「设置」列标签是表格项文本，不在通用控件遍历的覆盖范围内，
         # 每次打开时按当前语言重建（表格是短命窗口，成本可忽略）。
-        self.table.setHorizontalHeaderLabels([tr("settings"), tr("hotkeys"),
+        self.table.setHorizontalHeaderLabels([T("操作"), tr("hotkeys"),
                                               tr("hotkey_scope"), tr("enabled")])
-        self._fill()
+        if not self._dirty:
+            self._fill()
         super().showEvent(ev)
+
+    def _clear_selected(self):
+        self.table.cancel()
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.item(row, 1).setText("")
+
+    def _explain(self, row, *_):
+        item = self.table.item(row, 0)
+        if item is not None:
+            self.help_text.setText(item.toolTip())
 
     def _fill(self):
         from config import DEFAULT_HOTKEYS
         cfg = self.main.cfg["hotkeys"]
         self.table.blockSignals(True)
         self.table.setRowCount(0)
-        for key, label in (("toggle_run", "开始/停止"), ("blackout", "黑场"), ("freeze", "冻结"),
-                           ("pause_auto", "暂停自动"), ("next_scene", "下一素材"),
-                           ("sync_beat", "同步到第一拍"),
-                           ("toggle_order_mode", "顺序/随机（逐拍交替）"),
-                           ("toggle_beat_mode", "逐拍交替开关"), ("intensity_up", "强度+"),
-                           ("intensity_down", "强度-"), ("manual_transition", "手动切换"),
-                           ("lock_clip", "锁定素材"), ("output_fullscreen", "输出全屏"),
-                           ("toggle_ui", "显示/隐藏界面"),
-                           ("color_bypass", "颜色 Bypass（原片/调色）"),
-                           ("panic_reset", "紧急恢复")):
+        from hotkey_capture import ACTIONS
+        for key, label, description in ACTIONS:
             it = cfg.get(key) or DEFAULT_HOTKEYS.get(key, {})
             r = self.table.rowCount()
             self.table.insertRow(r)
             self.table.setItem(r, 0, QTableWidgetItem(T(label)))
+            self.table.item(r, 0).setToolTip(T(description))
             self.table.setItem(r, 1, QTableWidgetItem(it.get("key", "")))
+            self.table.item(r, 1).setTextAlignment(Qt.AlignCenter)
+            self.table.item(r, 1).setToolTip(T("点击后按下快捷键，按 Esc 取消。"))
             sc = ArrowComboBox()
             sc.addItems([T("全局"), T("仅窗口")])
+            sc.setToolTip(T("全局在其他软件中也生效，可能占用 DJ 软件的按键。仅窗口只在本软件前台生效。"))
             sc.setCurrentIndex(0 if it.get("global") else 1)
             # 范围改动也要能被"应用"/脏检测看到
             sc.currentIndexChanged.connect(self._touch)
@@ -1407,7 +1629,12 @@ class HotkeyDialog(I18nDialog):
           用户可选**取消**（不写配置、不 `apply()`、不清脏标记）。旧流程是「先 save 再
           由 hotkeys.apply() 告知」，用户无法反悔。
         """
+        self.table.cancel()
         table = self._collect()
+        from hotkeys import canonical_hotkey
+        for spec in table.values():
+            if spec["key"]:
+                spec["key"] = canonical_hotkey(spec["key"]) or spec["key"]
 
         # ---- 写盘前：检测本次 table 内的重复键 ----
         # 只比**本次要写入的 table**（cfg 里的旧值马上要被这批值覆盖，比它没有意义）。
@@ -1422,14 +1649,14 @@ class HotkeyDialog(I18nDialog):
             _key_users.setdefault(_k, []).append(_name)
         _dups = [k for k, ns in _key_users.items() if len(ns) > 1]
         if _dups:
-            # 文案复用 D 组已加进 i18n 的冲突词条（标题 T("快捷键冲突") + 正文 Tf(...)）。
-            _ret = QMessageBox.question(
-                self, T( T("快捷键冲突")),
-                Tf("检测到 {} 组重复快捷键（{}）；只有先配置的那个会生效，"
-                   "请在快捷键设置里改成不同的键。", len(_dups), "、".join(_dups)),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)   # 默认按钮 = 否
-            if _ret != QMessageBox.Yes:
-                return          # ★ 取消：不写配置、不调 hotkeys.apply()、不改 self._dirty
+            labels = {self.table.item(r, 0).data(Qt.UserRole): self.table.item(r, 0).text()
+                      for r in range(self.table.rowCount())}
+            details = "\n".join(k + "  ·  " + " / ".join(labels[n] for n in _key_users[k])
+                                for k in _dups)
+            prompt = T("以下快捷键重复，只有一个操作会生效。仍然保存吗？")
+            if QMessageBox.question(self, T("快捷键冲突"), prompt + "\n" + details,
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return False
 
         hk = self.main.cfg["hotkeys"]
         for name, spec in table.items():
@@ -1467,8 +1694,11 @@ class HotkeyDialog(I18nDialog):
                                 Tf("这些全局快捷键没能注册（可能被其它程序占用）：\n{0}\n\n"
                                    "可以换成带 Ctrl/Alt 的组合键，或把范围改回「仅窗口」。", names))
 
+        return True
+
     def _apply_clicked(self):
-        self._apply()
+        if not self._apply():
+            return
         # 给个"已生效"的反馈（按钮禁用 0.6s 由 Qt 事件循环自然恢复）
         self.btn_apply.setEnabled(False)
         QTimer.singleShot(600, self._reenable_apply)
@@ -1491,20 +1721,24 @@ class HotkeyDialog(I18nDialog):
         box.exec()
         return box.clickedButton() is b_save
 
-    def closeEvent(self, ev):
-        if self._dirty:
-            try:
-                if self._confirm_save():
-                    self._apply()
-            except Exception:
-                pass
+    def reject(self):
+        if self.table.recording is not None:
+            self.table.cancel()
+            return
+        if self._dirty and self._confirm_save() and not self._apply():
+            return
         self._dirty = False
+        super().reject()
+
+    def closeEvent(self, ev):
+        self.table.cancel()
         super().closeEvent(ev)
 
     def _reset(self):
         """恢复默认：只把默认值填回表格（不立刻生效），点「应用」或关闭时确认后才写入。
         这样与其它改动一致的「先改表、后应用」语义，避免一半即时生效一半不生效。"""
         from config import DEFAULT_HOTKEYS
+        self.table.cancel()
         self.table.blockSignals(True)
         for r in range(self.table.rowCount()):
             key = self.table.item(r, 0).data(Qt.UserRole)
@@ -1550,6 +1784,10 @@ class AboutDialog(I18nDialog):
         scroll.setWidget(self.lbl_body)
         v.addWidget(scroll, 1)
 
+        center = getattr(main, "release_center", None)
+        if center is not None:
+            v.addLayout(center.about_controls(self))
+
         row = QHBoxLayout()
         self.btn_hk = QPushButton(tr("hotkeys"))
         self.btn_hk.clicked.connect(self._open_hotkeys)
@@ -1573,6 +1811,9 @@ class AboutDialog(I18nDialog):
     def _rebuild(self):
         import version
         from i18n import lang as _lang
+        center = getattr(self.main, "release_center", None)
+        if center is not None:
+            center._translate()
         en = (_lang() == "en")
 
         def pick(zh, en_s):
@@ -1596,7 +1837,7 @@ class AboutDialog(I18nDialog):
                 out.append(
                     f"<li style='margin-bottom:3px;'><b>{n}</b> — {pick(dz, de)}<br/>"
                     f"<span style='color:#888;font-size:12px;'>"
-                    f"<a href='{url}' style='color:#5aa9e6;'>{url.replace('https://', '')}</a>"
+                    f"<a href='{url}' style='color:#9fb3b3;'>{url.replace('https://', '')}</a>"
                     f" · {lic}</span></li>")
             return "".join(out)
 
@@ -1610,7 +1851,7 @@ class AboutDialog(I18nDialog):
             for it in items:
                 n, dz, de, url = (list(it) + ["", "", "", ""])[:4]
                 link = (f"<br/><span style='color:#888;font-size:12px;'>"
-                        f"<a href='{url}' style='color:#5aa9e6;'>"
+                        f"<a href='{url}' style='color:#9fb3b3;'>"
                         f"{url.replace('https://', '')}</a></span>") if url else ""
                 out.append(f"<li style='margin-bottom:3px;'><b>{n}</b> — {pick(dz, de)}{link}</li>")
             return "".join(out)
@@ -1626,17 +1867,25 @@ class AboutDialog(I18nDialog):
         _op, _cp = pick("（", "("), pick("）", ")")
         author = version.AUTHOR or pick("（待填）", "(to be filled)")
         contact = version.CONTACT or pick("（待填）", "(to be filled)")
-        # 测试群：有链接就渲染成可点文字（lbl_body 已开 openExternalLinks，
-        # 点一下直接拉起浏览器/QQ 加群）
+        _qq = re.search(r"QQ\s*(\d{5,15})", str(contact), re.I)
+        if _qq:
+            _qurl = "https://wpa.qq.com/msgrd?v=3&uin=%s&site=qq&menu=yes" % _qq.group(1)
+            contact = (f'{pick("QQ", "QQ")} <a href="{_qurl}" style="color:#9fb3b3;">'
+                       f'{_qq.group(1)}</a>')
+        # 测试群：群号/群名和「点击加入」都可直接点击打开加群链接。
         group_line = ""
         _gno = getattr(version, "GROUP_NO", "")
         if _gno:
             _gname = getattr(version, "GROUP_NAME", "") or ""
             _gurl = getattr(version, "GROUP_URL", "") or ""
-            _lnk = (f'　<a href="{_gurl}" style="color:#5aa9e6;">'
-                    f'{pick("点击加入", "Join")}</a>') if _gurl else ""
-            group_line = (f'<br/>{pick("测试群", "Test group")}{_sp}{_gname}'
-                          f'{_op}{pick("群号", "Group no.")} {_gno}{_cp}{_lnk}')
+            _gtxt = f'{_gname}{_op}{pick("群号", "Group no.")} {_gno}{_cp}'
+            if _gurl:
+                _glink = f'<a href="{_gurl}" style="color:#9fb3b3;">{_gtxt}</a>'
+                _lnk = (f'　<a href="{_gurl}" style="color:#9fb3b3;">'
+                        f'{pick("点击加入", "Join")}</a>')
+            else:
+                _glink, _lnk = _gtxt, ""
+            group_line = f'<br/>{pick("测试群", "Test group")}{_sp}{_glink}{_lnk}'
 
         # 1.0 正式版：只显示「版本 1.0」，不显示构建日期/当日序号
         _ver = getattr(version, "APP_VERSION", "dev")
@@ -1655,7 +1904,7 @@ class AboutDialog(I18nDialog):
         proj_line = ""
         if proj_url:
             proj_line = (f'<p style="margin:2px 0 4px 0;">{pick("项目地址", "Project")}{_sp}'
-                         f'<a href="{proj_url}" style="color:#5aa9e6;">'
+                         f'<a href="{proj_url}" style="color:#9fb3b3;">'
                          f'{proj_url.replace("https://", "")}</a></p>')
 
         html = f"""
@@ -1746,20 +1995,20 @@ class ScanOverlayWidget(QWidget):
         v.setSpacing(6)
         self.lbl_title = QLabel(title)
         self.lbl_title.setStyleSheet(
-            "color:#dfe8f2;font-size:12px;font-weight:bold;background:transparent;")
+            "color:" + theme.V("text") + ";font-size:12px;font-weight:600;background:transparent;")
         self.bar = QProgressBar()
         self.bar.setRange(0, 1)
         self.bar.setValue(0)
         self.bar.setFixedHeight(8)
         self.bar.setTextVisible(False)
         self.bar.setStyleSheet(
-            "QProgressBar{background:#1c2733;border:1px solid #2c3a4a;border-radius:4px;}"
-            "QProgressBar::chunk{background:#3f9fff;border-radius:4px;}")
+            "QProgressBar{background:" + theme.V("panel2") + ";border:none;border-radius:4px;}"
+            "QProgressBar::chunk{background:" + theme.V("accent") + ";border-radius:4px;}")
         v.addWidget(self.lbl_title)
         v.addWidget(self.bar)
         self.setStyleSheet(
-            "#scanOverlay{background:rgba(18,26,36,235);border:1px solid #2c3a4a;"
-            "border-radius:8px;}")
+            "#scanOverlay{background:" + theme.V("panel") + ";border:1px solid " +
+            theme.V("border") + ";border-radius:8px;}")
         self.setFixedWidth(280)
         self.adjustSize()
         geo = main.geometry()
@@ -1936,6 +2185,9 @@ class _TaskbarCloseFilter(QAbstractNativeEventFilter):
             md = QApplication.activeModalWidget()
             if md is None:
                 return False, 0
+            if md is getattr(self._win, "_exit_prompt", None):
+                md.raise_()
+                return True, 0
             try:
                 md.reject()
             except Exception:                                    # noqa: BLE001

@@ -35,30 +35,42 @@ def _generation(root: str) -> Path:
     if not pointer.exists():
         return base
     layout = read_layout(base)
-    active = layout.get("active", "")
-    if (layout.get("format") != "easyreality.data-layout" or layout.get("schema_version") != 2
-            or not isinstance(active, str)):
-        raise ValueError("Unsupported data directory layout")
-    target = (base / active).resolve()
-    if not target.is_relative_to((base / "data" / "v2").resolve()) or not target.is_dir():
-        raise ValueError("Invalid active data generation")
-    return target
+    return (base / layout["active"]).resolve()
+
+
+class UnsupportedVersion(ValueError):
+    """Incompatible data is never a reason to open a possibly older backup."""
+
+
+def require_version(value, tag, version):
+    if not isinstance(value, dict):
+        raise ValueError(f"Damaged {tag} header")
+    if ("format" in value and value["format"] != tag) or (
+            "schema_version" in value and (type(value["schema_version"]) is not int
+                                           or value["schema_version"] != version)):
+        raise UnsupportedVersion(f"Unsupported {tag} format/version: {value.get('schema_version')}")
+    if "format" not in value or "schema_version" not in value:
+        raise ValueError(f"Incomplete {tag} header")
 
 
 def read_layout(base):
     base = Path(base)
     def read(path):
         value = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(value, dict) or value.get("format") != "easyreality.data-layout"
-                or value.get("schema_version") != 2 or not isinstance(value.get("active"), str)):
-            raise ValueError("Unsupported data directory layout")
+        require_version(value, "easyreality.data-layout", 2)
+        if not isinstance(value.get("active"), str):
+            raise ValueError("Missing data generation")
         target = (base / value["active"]).resolve()
-        if not target.is_relative_to((base / "data/v2").resolve()) or not target.is_dir():
+        generations = (base / "data/v2").resolve()
+        if (target.parent != generations or not target.is_dir()
+                or not generations.is_relative_to(base.resolve())):
             raise ValueError("Invalid active generation")
         return value
     try:
         return read(base / "layout.json")
-    except (OSError, ValueError):
+    except UnsupportedVersion:
+        raise
+    except (FileNotFoundError, ValueError):
         import logging
         backup = read(base / "layout.previous.json")
         logging.getLogger(__name__).warning("Recovered previous data-layout pointer: %s", base)

@@ -17,16 +17,20 @@ from test_missing_media_playback import video
 pytestmark = pytest.mark.gui
 
 
-@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("language, live", [("zh", False), ("en", False), ("zh", True)])
 @pytest.mark.parametrize("existing", [False, True])
 def test_folder_import_updates_preexisting_auto_rows_and_keeps_real_frames(
-        tmp_path, qtbot, config_factory, language, existing):
+        tmp_path, qtbot, config_factory, language, existing, monkeypatch, live):
     from asset_metadata import write_metadata
     from i18n import lang, set_lang
     from panels import LayerStackPanel
     from tags_def import COVERAGE_FULL, COVERAGE_PART, DYNAMIC_LOW
     from ui_main import MainWindow
 
+    # A modal companion error must fail the test with its message, not stall CI.
+    warnings = []
+    monkeypatch.setattr("media_workflows.QMessageBox.warning",
+                        lambda parent, title, message: warnings.append(message))
     previous = lang()
     set_lang(language)
     cfg = config_factory()
@@ -55,7 +59,7 @@ def test_folder_import_updates_preexisting_auto_rows_and_keeps_real_frames(
     engine._auto_pool_refresh = threading.Event()
     engine._auto_pool_revision = 0
     engine.request_auto_pool_refresh = MethodType(AutoVJEngine.request_auto_pool_refresh, engine)
-    engine.running = False
+    engine.running = live
     for role in ("bg", "fg"):
         layer = Layer(f"Auto {role}")
         layer.auto_mode, layer.role = True, role
@@ -98,6 +102,7 @@ def test_folder_import_updates_preexisting_auto_rows_and_keeps_real_frames(
         before = [p._frames for p in players]
         host._media_wf._import_paths([str(folder)])
         qtbot.waitUntil(lambda: not getattr(host, "_import_in_progress", True), timeout=10000)
+        assert not warnings, warnings
         qtbot.waitUntil(lambda: all(str(path) in [c.path for c in lay.clips]
             for path, lay in zip(sources, engine.layers)), timeout=5000)
         def rows_synced():
@@ -107,8 +112,32 @@ def test_folder_import_updates_preexisting_auto_rows_and_keeps_real_frames(
         assert all(len(layer.clips) == (4 if existing else 1) for layer in engine.layers)
         assert all(grid.count() == len(layer.clips)
                    for layer, (_, grid) in zip(engine.layers, panel.rows))
-        assert all(not grid.item(i).icon().isNull()
-                   for _, grid in panel.rows for i in range(grid.count()))
+        qtbot.waitUntil(lambda: all(not grid.item(i).icon().isNull()
+                        for _, grid in panel.rows for i in range(grid.count())))
+        if live and existing:
+            from panels import PLAY_ROLE
+            timer.stop()
+            # Two rapid changes must resolve to the latest pool, even on cold icons.
+            def no_sync_reads(*args):
+                raise AssertionError("synchronous thumbnail lookup during show")
+            monkeypatch.setattr(MediaItem, "icon_cached", no_sync_reads)
+            for lay in engine.layers:
+                for clip in lay.clips:
+                    clip.drop_icon_cache()
+                lay.clips = list(reversed(lay.clips))
+            engine.auto_layers_changed.emit([0, 1])
+            for lay in engine.layers:
+                lay.clips = lay.clips[1:] + lay.clips[:1]
+                lay.cur = 2
+            engine.auto_layers_changed.emit([0, 1])
+            def matches():
+                return all(grid.item(i).data(Qt.UserRole) is lay.clips[i]
+                           and bool(grid.item(i).data(PLAY_ROLE)) == (i == 2)
+                           and not grid.item(i).icon().isNull()
+                           for lay, (_, grid) in zip(engine.layers, panel.rows)
+                           for i in range(4))
+            qtbot.waitUntil(matches, timeout=5000)
+            assert engine.running
         for path, layer in zip(sources, engine.layers):
             other = sources[1] if path == sources[0] else sources[0]
             assert str(other) not in [c.path for c in layer.clips]
@@ -142,3 +171,40 @@ def test_folder_import_updates_preexisting_auto_rows_and_keeps_real_frames(
             assert worker.wait(3000)
         host.close()
         set_lang(previous)
+
+
+def test_live_rows_ignore_late_results_and_show_missing_name(tmp_path, qtbot):
+    from PySide6.QtGui import QImage
+    from PySide6.QtWidgets import QListWidget, QListWidgetItem
+    from live_row_icons import LiveRowIcons
+
+    grid = QListWidget()
+    qtbot.addWidget(grid)
+    grid.main = SimpleNamespace(engine=SimpleNamespace(running=True))
+    icons = LiveRowIcons(grid)
+    jobs = []
+    icons.pool = SimpleNamespace(start=lambda fn, priority: jobs.append(fn))
+
+    def bind(name, color):
+        path = tmp_path / name
+        path.touch()
+        clip = MediaItem(str(path))
+        clip.thumb = str(path) + ".png"
+        if color:
+            image = QImage(20, 20, QImage.Format_RGB32)
+            image.fill(color)
+            assert image.save(clip.thumb)
+        item = QListWidgetItem(grid)
+        item.setData(Qt.UserRole, clip)
+        icons.bind(grid, item, clip, 20, 20)
+        return item
+
+    bind("a.mov", 0xffff0000)
+    grid.clear()
+    current = bind("b.mov", 0xff0000ff)
+    missing = bind("c.mov", None)
+    for job in reversed(jobs):
+        job()
+    qtbot.waitUntil(lambda: not icons.pending)
+    assert current.icon().pixmap(20, 20).toImage().pixelColor(0, 0).blue() == 255
+    assert missing.text() == "c.mov" and grid.main._live_missing_thumbs

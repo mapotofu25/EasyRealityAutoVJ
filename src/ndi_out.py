@@ -12,6 +12,7 @@ PyInstaller 会把它一起打进包（实测本机 `Program Files` 下从未安
 Runtime 未安装时：import 成功但 Sender.open() 会失败 → 静默禁用，不影响其余功能。
 视频从引擎线程喂帧，音频从采集线程喂 PCM（内部加锁）。
 """
+from diagnostic_privacy import open_log
 from app_paths import data_root
 from app_paths import storage_join
 import ctypes
@@ -66,7 +67,7 @@ def _health_write(line):
             os.makedirs(d, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         with _FILE_LOCK:
-            with open(p, "a", encoding="utf-8") as fh:
+            with open_log(p, "a", encoding="utf-8") as fh:
                 fh.write("[%s] NDI %s\n" % (stamp, line))
     except Exception:                                          # noqa: BLE001
         pass

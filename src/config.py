@@ -8,10 +8,12 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from copy import copy
 from app_paths import ensure_data_root
 from app_paths import runtime_root
 from pathlib import Path
 from state_store import StateStore
+from build_up_fx import DEFAULT_EFFECT, DEFAULT_STRENGTH
 
 
 def exe_dir():
@@ -42,7 +44,9 @@ DEFAULT_HOTKEYS = {
     #   这几个原来是**裸键**（空格/B/F/P/C），演出时手一碰就触发（黑场、冻结、暂停自动）。
     #   全部改成 Ctrl/Shift 组合；旧的裸键配置由 `_migrate_hotkeys()` 自动升级。
     "toggle_run": {"key": "Ctrl+Space", "global": False, "enabled": True},
-    "blackout": {"key": "Ctrl+B", "global": False, "enabled": True},
+    "blackout": {"key": "Ctrl+Shift+B", "global": False, "enabled": True},
+    "mark_build": {"key": "B+N", "global": False, "enabled": True},
+    "unmark_build": {"key": "Ctrl+B+N", "global": False, "enabled": True},
     "freeze": {"key": "Ctrl+Shift+F", "global": False, "enabled": True},
     "pause_auto": {"key": "Ctrl+P", "global": False, "enabled": True},
     # 「下一素材」默认 = **Ctrl+Right + 全局**（2026-10-18 用户要求）。
@@ -59,7 +63,6 @@ DEFAULT_HOTKEYS = {
     "intensity_up": {"key": "Ctrl+Up", "global": False, "enabled": True},
     "intensity_down": {"key": "Ctrl+Down", "global": False, "enabled": True},
     "manual_transition": {"key": "Ctrl+Return", "global": False, "enabled": True},
-    "lock_clip": {"key": "Ctrl+L", "global": False, "enabled": True},
     "output_fullscreen": {"key": "Ctrl+F", "global": False, "enabled": True},
     "toggle_ui": {"key": "Ctrl+H", "global": False, "enabled": True},
     "color_bypass": {"key": "Ctrl+Shift+C", "global": False, "enabled": True},
@@ -76,32 +79,42 @@ _HOTKEY_V2 = {
     "pause_auto": ("P", "Ctrl+P"),
     "color_bypass": ("C", "Ctrl+Shift+C"),
 }
-#: 迁移版本号（写在 `data["_hotkey_ver"]`；到 2 之后再启动就不再动）
-HOTKEY_VER = 2
+HOTKEY_VER = 3
 
 
 def _migrate_hotkeys(data):
-    """把旧的**裸键**默认值升级成组合键（用户改过的不动；幂等）。"""
-    if not isinstance(data, dict):
+    """Upgrade previous defaults once, preserving explicit edits and occupied keys."""
+    if not isinstance(data, dict) or not isinstance(data.get("hotkeys"), dict):
         return False
-    hk = data.get("hotkeys")
-    if not isinstance(hk, dict):
-        return False
+    hk = data["hotkeys"]
     try:
-        if int(data.get("_hotkey_ver", 0) or 0) >= HOTKEY_VER:
-            return False
+        version = int(data.get("_hotkey_ver", 0) or 0)
     except (TypeError, ValueError):
-        pass
-    n = 0
-    for act, (old, new) in _HOTKEY_V2.items():
-        conf = hk.get(act)
-        if not isinstance(conf, dict):
-            continue
-        if str(conf.get("key") or "").strip() == old:
-            conf["key"] = new
-            n += 1
+        version = 0
+    if version >= HOTKEY_VER:
+        return False
+    changed = False
+    if version < 2:
+        for act, (old, new) in _HOTKEY_V2.items():
+            conf = hk.get(act)
+            if isinstance(conf, dict) and str(conf.get("key") or "").strip() == old:
+                conf["key"] = new
+                changed = True
+    # Separate blackout from Ctrl+B+N, including upgrades from the old bare B.
+    blackout = hk.get("blackout")
+    if isinstance(blackout, dict) and blackout.get("key") == "Ctrl+B":
+        target = DEFAULT_HOTKEYS["blackout"]["key"]
+        occupied = any(
+            name != "blackout" and isinstance(spec, dict)
+            and set(str(spec.get("key", "")).lower().replace(" ", "").split("+"))
+            == set(target.lower().split("+"))
+            for name, spec in hk.items()
+        )
+        if not occupied:
+            blackout["key"] = target
+            changed = True
     data["_hotkey_ver"] = HOTKEY_VER
-    return n > 0
+    return changed
 
 
 DEFAULTS = {
@@ -114,10 +127,6 @@ DEFAULTS = {
         #   30 = 省掉约一半渲染 CPU，画面仍跟得上 25/30fps 的素材
         #   20 = 极省，观感会明显变卡，只在机器实在带不动时用
         "render_fps": 60,
-        # ★ 优化版：素材 25~30fps 时不要按 60fps 重复合成同一帧。开启后引擎每 2 秒
-        #   看一次可见视频源的最高帧率，把有效合成帧率压到源帧率（最低 24fps）。
-        #   用户仍可在「渲染帧率」里设更低的上限；关闭此项则完全按 render_fps 跑。
-        "fps_follow_source": True,
         # ★ 2026-11-12：停止 VJ / 冻结 / 黑场时的空闲帧率。
         #   这些状态下输出窗口已隐藏、Spout/NDI 也被 `running` 门控，只有主界面
         #   预览还需要更新。默认 15fps：预览仍然实时，但解码/合成/GUI 缩放开销
@@ -133,7 +142,7 @@ DEFAULTS = {
         # ⚠ 默认关闭：实测引擎定时器下只能跑 ~24fps（GPU 回读/上下文同步），
         #   而 CPU 路径可稳定 30fps。需要“省 CPU 优先于帧率”的静态图场景可手动开。
         "gpu_compose": False,
-        # 视频图层是否也走 GPU 合成。实测 720p 下 Qt GL 的逐帧纹理上传比 CPU
+        #
         # QPainter 慢，默认只让静态图/GIF 走 GPU；4K 或特殊素材可自行打开。
         "gpu_compose_video": False,
         # GPU 后处理（预留；当前 CPU 后处理已做专项优化，未启用时为 False）
@@ -204,9 +213,9 @@ DEFAULTS = {
         "silent_delay": 2.0,          # 静音触发延迟（秒，防抖）：持续静音多久才切入
         "resume_delay": 2.5,          # 声音恢复切出延迟（秒，防抖）：持续有声多久才切出
         "in_trans": "fade",           # 切入过渡：fade / cut / glitch
-        "in_dur": 1.5,                # 切入过渡时长（秒）：0.1 ~ 5
+        "in_dur": 2.0,                # 切入过渡时长（秒）：0.1 ~ 5
         "out_trans": "fade",          # 切出过渡：fade / cut / zoom
-        "out_dur": 1.5,               # 切出过渡时长（秒）：0.1 ~ 3
+        "out_dur": 1.0,               # 切出过渡时长（秒）：0.1 ~ 3
         "switch_sec": 0.0,            # 素材切换速度（秒）：Kv 显示期间每隔 N 秒轮换素材，0=不轮换
     },
     "beat": {                         # 逐拍交替（独立开关，仅前景层 · 仅 drop 段）
@@ -216,6 +225,10 @@ DEFAULTS = {
         "bars_per_pair": 2,           # 旧版换对周期（仅兼容保留；现在换对跟段落走）
         "end_action": "loop",         # loop / reverse
     },
+    "build_up_last_effect": DEFAULT_EFFECT,  # Selection retained while the master switch is off.
+    "build_up_random": None,         # None follows the default random effect pool.
+    "build_up_strength": DEFAULT_STRENGTH,  # Global across screens, independent of postfx.
+    "build_up_effect": DEFAULT_EFFECT,     # One manual-marker effect across outputs
     "postfx": {                       # 后处理特效链（合成后、输出前）
         "enabled": True,
         "mode": "auto",               # auto=自动挑选效果/强度；manual=手动逐个配置
@@ -225,6 +238,10 @@ DEFAULTS = {
         #   0 = 实时跟随能量（旧行为，能量抖动时效果会忽有忽无）
         #   >0 = 选中一组效果后保持 N 拍，到点或曲风变化才换下一组（有节奏感）
         "auto_hold_beats": 0,
+        "dj_filter_mode": "random",
+        "dj_filter_count": 2,
+        "dj_filter_left": "softfocus",
+        "dj_filter_right": "chromatic",
         "effects": {
             "chromatic":  {"on": False, "level": 40, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
             "bloom":      {"on": False, "level": 30, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
@@ -238,8 +255,12 @@ DEFAULTS = {
             "trails":     {"on": False, "level": 30, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
             "grain":      {"on": False, "level": 25, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
             "pixelate":   {"on": False, "level": 35, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
-            "spectrum":   {"on": False, "level": 50, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
+            "mirror":     {"on": False, "level": 50, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
+            "spectrum":   {"on": False, "level": 50},  # Independent overlay, keep legacy storage.
             "deform":     {"on": False, "level": 40, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
+            "zoom_blur":  {"on": False, "level": 35, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
+            "lens_distortion": {"on": False, "level": 35, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
+            "monochrome": {"on": False, "level": 50, "trigger": "constant", "genres": "", "decay": 1.5, "drive": "off"},
         },
     },
     "color": {                        # 颜色渲染器（一键调色：降低对素材数量的依赖）
@@ -327,6 +348,7 @@ DEFAULTS = {
     "clip_score": {},             # 每素材动态分 0~1：path -> float
     "clip_roles": {},             # 每素材角色：path -> {"fg":bool,"bg":bool}
     "clip_excluded": {},          # 排除自动匹配的素材（logo 等固定素材）：path -> True
+    "clip_scan_version": {},     # Per-video tag algorithm, independent of dyn_tag_ver.
     "clip_scanned": {},           # ★ 已扫描分析（excluded 视频也记；不代表有标签）：path -> True
     "dyn_tag_ver": 0,             # 动态标签版本：动态检测算法升级时 +1，启动时 <当前版本 触发一次重扫
     "music_library": [],          # 音乐曲库：音频文件路径列表（演出前分析用）
@@ -337,6 +359,10 @@ DEFAULTS = {
          "speed": 1.0, "pause_silent": False},
     ],
 }
+
+
+# Derive the initial pool before merging saved choices, including an empty list.
+DEFAULTS["postfx"]["dj_filter_pool"] = [k for k in DEFAULTS["postfx"]["effects"] if k != "spectrum"]
 
 
 def deep_merge(base, override):
@@ -360,7 +386,7 @@ class Config:
         self._deferred_revision = 0
         # ★ 进程内写锁：串行化多线程 save()（后台扫描线程 + GUI 线程会并发调）。
         #   必须在 load()/`_migrate()` 之前创建 —— `_migrate()` 里就会调 save()。
-        self._save_lock = threading.Lock()
+        self._save_lock = threading.RLock()
         self._timer_lock = threading.Lock()
         self._pending_timer = None
         self._store = StateStore(Path(app_base_dir()))
@@ -575,6 +601,21 @@ class Config:
         except Exception:
             logging.getLogger(__name__).exception("Deferred configuration save failed; changes remain pending")
 
+    def save_project_as(self, path: Path):
+        """Serialize the identity change and its runtime snapshot with autosave."""
+        # A delayed save may still be writing the old project. Wait before
+        # changing the session path or its document, and hold through commit.
+        with self._save_lock:
+            if getattr(self, '_closed', False):
+                raise RuntimeError("Cannot save a project after shutdown")
+            # Write and validate the portable file without switching the live
+            # session. A failed runtime commit leaves it as an independent copy.
+            deferred_revision = self._deferred_revision
+            snapshot = json.loads(json.dumps(self.data, ensure_ascii=False, allow_nan=False))
+            staged = copy(self.projects)
+            staged.save_as(snapshot, path)
+            self._persist_snapshot(snapshot, deferred_revision, staged=staged)
+
     def save(self, force: bool = False):
         """**原子写 + 多线程安全**：先写临时文件再替换，避免写一半被强杀 → 配置文件损坏。
 
@@ -597,7 +638,7 @@ class Config:
             # ★★ 2026-12-04（用户：点一下界面卡一下，视频预览也停）：
             #   非强制保存一律交给后台合并写入线程，GUI 线程**绝不做 fsync**。
             #   实测 split state 单次 save = 242~275ms（其中 6 次 fsync ≈ 219ms；
-            #   见 .agent/2026-12-04-03-20 的 benchmark）。旧逻辑只合并 0.4s 内的连续
+            #
             #   调用：正常一秒点一下，每次都会在 GUI 线程真写一次 ⇒ 整窗 + 预览一起停。
             #   `request_save()` 只标脏并起 0.45s 定时器，定时器线程再 `save(force=True)`。
             #   退出/导出/迁移等需要“立刻落盘”的路径仍显式走 `flush()` / `save(force=True)`。
@@ -610,40 +651,46 @@ class Config:
             snapshot = json.loads(json.dumps(self.data, ensure_ascii=False, allow_nan=False))
             if hasattr(self, "projects"):
                 self.projects.save(snapshot)
-            self._last_write_t = time.monotonic()
-            self._write_count = int(getattr(self, "_write_count", 0)) + 1
-            if self._store.exists:
-                try:
-                    self._store.save(snapshot)
-                    self._dirty = self._deferred_revision != deferred_revision
-                    if hasattr(self, "companions"):
-                        self.companions.submit(snapshot)
-                except Exception as exc:
-                    self._dirty = True
-                    print("split config save failed:", exc)
-                    raise
-                return
-            tmp = "%s.tmp.%d.%d" % (CONFIG_FILE, os.getpid(), threading.get_ident())
+            self._persist_snapshot(snapshot, deferred_revision)
+
+    def _persist_snapshot(self, snapshot, deferred_revision, *, staged=None):
+        """Caller holds the save lock. Publish a new session only after commit."""
+        self._last_write_t = time.monotonic()
+        self._write_count = int(getattr(self, "_write_count", 0)) + 1
+        split = self._store.exists
+        try:
+            if split:
+                self._store.save(snapshot)
+            else:
+                self._save_legacy(snapshot)
+        except Exception:
+            self._dirty = True
+            if split or staged is not None:
+                raise
+            logging.getLogger(__name__).exception("Legacy configuration save failed")
+            return
+        if staged is not None:
+            self.projects = staged
+            self.data["_active_project"] = snapshot["_active_project"]
+        self._dirty = self._deferred_revision != deferred_revision
+        if hasattr(self, "companions"):
             try:
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(snapshot, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                if os.path.exists(CONFIG_FILE):
-                    try:
-                        shutil.copyfile(CONFIG_FILE, CONFIG_FILE + ".bak")
-                    except Exception:
-                        pass
-                os.replace(tmp, CONFIG_FILE)
-                self._dirty = self._deferred_revision != deferred_revision
-                if hasattr(self, "companions"):
-                    self.companions.submit(snapshot)
-            except Exception as e:
-                print("config save failed:", e)
-                try:
-                    os.remove(tmp)
-                except Exception:
-                    pass
+                self.companions.submit(snapshot)
+            except Exception:
+                # The state pointer is already committed. Keep the session in
+                # sync with it and retry companion submission on the next save.
+                self._dirty = True
+                logging.getLogger(__name__).exception("Companion submission deferred after save")
+
+    @staticmethod
+    def _save_legacy(snapshot):
+        from atomic_io import atomic_write_json
+        if os.path.exists(CONFIG_FILE):
+            try:
+                shutil.copyfile(CONFIG_FILE, CONFIG_FILE + ".bak")
+            except OSError:
+                pass
+        atomic_write_json(Path(CONFIG_FILE), snapshot)
 
     def quiesce(self):
         """Finish the last write, then reject late scanner/timer writes during a switch."""

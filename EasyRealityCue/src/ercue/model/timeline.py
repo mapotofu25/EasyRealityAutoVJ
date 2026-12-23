@@ -10,10 +10,8 @@
 ═══ 硬约束（架构方案 §4-D / §4-E，逐条对照）═══
   D3  返回的 states **必须按 z 升序**（z 大的后画 = 在上）。写成断言。
   D4  `play_sec = src_in_sec + 已播时长 × speed`（变速折算）。
-  E1  回滞：边界抖动不许来回触发。旧实现 0.15 拍 ⇒ bpm 有效时等价换算、下限 0.05s；
-      bpm 缺失/无效时直接取 0.05s 下限（退化态不猜 BPM）。
-  E2  大跳变（> 2 小节 = 8 拍；无 bpm 时 > 2 秒）⇒ **直接把当前片段重算，不做过渡**
-      （DJ 打 loop / 跳段时就该立刻跟上，慢慢淡入更难看）。
+  E1  边界回滞与演出端相同，取 0.15 拍。
+  E2  大跳变阈值取 8 拍。无 BPM 时两端都按 1 拍等于 1 秒计算。
   E3  缺素材**只跳过该 item**，绝不让整条链断掉（missing 标记交给合成器跳过）。
   E4  测试必须**逐帧单调推进** —— 瞬移测试会（正确地）被判成跳转，测不到过渡。
 
@@ -35,31 +33,15 @@ from . import units as _units
 # 常量（秒坐标体系下的取值依据见模块 docstring）
 # --------------------------------------------------------------------------
 HYSTERESIS_BEATS = 0.15        # E1：旧实现的回滞量（拍）
-MIN_HYSTERESIS_SEC = 0.05      # E1：秒坐标下的回滞下限
-BIG_JUMP_BEATS = 8.0           # E2：8 拍 = 2 小节
-BIG_JUMP_DEGENERATE_SEC = 2.0  # E2：无 bpm 时的大跳变阈值（秒）
+BIG_JUMP_BEATS = 8.0
 
 
 def hysteresis_sec(bpm) -> float:
-    """E1 回滞（秒）。
-
-    · bpm 有效 → `max(0.05, 0.15 拍的秒数)`（非 120BPM 时随拍长变化）；
-    · bpm 缺失/无效 → 直接取 `0.05s` 下限（退化态绝不猜 BPM，见 §3.2）。
-    """
-    if _units.bpm_is_usable(bpm):
-        return max(MIN_HYSTERESIS_SEC, _units.beats_to_sec(HYSTERESIS_BEATS, bpm))
-    return MIN_HYSTERESIS_SEC
+    return _units.beats_to_sec(HYSTERESIS_BEATS, bpm)
 
 
 def big_jump_sec(bpm) -> float:
-    """E2 大跳变阈值（秒）。
-
-    · bpm 有效 → 8 拍（2 小节）的秒数；
-    · bpm 缺失/无效 → `2.0s`。
-    """
-    if _units.bpm_is_usable(bpm):
-        return _units.beats_to_sec(BIG_JUMP_BEATS, bpm)
-    return BIG_JUMP_DEGENERATE_SEC
+    return _units.beats_to_sec(BIG_JUMP_BEATS, bpm)
 
 
 # ==========================================================================
@@ -106,7 +88,7 @@ class LayerDrawState:
 #: 秒：相邻判定阈值（"紧挨着"的容差）。
 #: ★★ 2026-11-03（用户：两个一样的 GIF 吸附紧挨，切入切出没关掉）：
 #:   原来 1e-3，而包内 `at_sec` 只写 **2 位小数**（10 ms 粒度）、`end_sec` 是全精度
-#:   ⇒ 同一处边界可以有 0~5 ms 的"假缝隙"（实测 0.00101 / 0.004495 s），
+#
 #:   逐段判成不相邻，run 被打断。容差必须**大于写盘量化步长**，取 20 ms
 #:   （1 拍 @120BPM = 500 ms 的 4%，用户不可能用它表达"故意的缝隙"）。
 ADJ_EPS = 0.02     # 秒：相邻判定阈值（"紧挨着"的容差，必须 > 包内 at_sec 的 0.01 步长）
@@ -213,11 +195,12 @@ def run_flags(items, eps=ADJ_EPS) -> dict:
 class _LayerPlan:
     """内部：一层 + 已按 `at_sec` 排好序的 items。"""
 
-    __slots__ = ("layer", "items")
+    __slots__ = ("layer", "items", "starts")
 
     def __init__(self, layer, items):
         self.layer = layer
         self.items = items
+        self.starts = [_units.to_float(it.at_sec) for it in items]
 
 
 # ==========================================================================
@@ -242,6 +225,7 @@ class CueRuntime:
         self.hyst = hysteresis_sec(self.bpm)          # E1
         self.jump = big_jump_sec(self.bpm)            # E2
 
+        self.refresh_durations()
         self._plans = []                              # [_LayerPlan]，已按 z 升序
         if track is not None:
             for ly in track.sorted_layers():
@@ -272,6 +256,12 @@ class CueRuntime:
         """
         return sum(len(p.items) for p in self._plans)
 
+    def refresh_durations(self):
+        self._gif_ids = {m.clip_id for m in getattr(self.sheet, "media", [])
+                         if str(getattr(m, "name", "")).lower().endswith(".gif")}
+        self._duration = {m.clip_id: float(m.duration_sec or 0)
+                          for m in getattr(self.sheet, "media", [])}
+
     def set_media_paths(self, media_paths) -> "CueRuntime":
         """更新 `clip_id → 路径` 映射（素材目录重挂后调用）。"""
         self.media_paths = dict(media_paths or {})
@@ -287,21 +277,12 @@ class CueRuntime:
         return mx
 
     # ------------------------------------------------------------------
-    def _pick_item(self, items, pos: float):
-        """返回 `(item, idx, ended)`。
-
-        取**最后一个** `at_sec <= pos + 回滞` 的 item（E1：上界回滞避免边界抖动反复切）；
-        若它已过 `end_sec` → 本层失活并置 `ended=True`；无可用 → `(None, -1, False)`。
-        """
-        cur = None
-        for i, it in enumerate(items):
-            if _units.to_float(it.at_sec) <= pos + self.hyst:
-                cur = (it, i)
-            else:
-                break
-        if cur is None:
+    def _pick_item(self, plan, pos: float):
+        from bisect import bisect_right
+        i = bisect_right(plan.starts, pos + self.hyst) - 1
+        if i < 0:
             return None, -1, False
-        it, i = cur
+        it = plan.items[i]
         if it.end_sec is not None and pos >= _units.to_float(it.end_sec):
             return None, i, True
         return it, i, False
@@ -378,7 +359,7 @@ class CueRuntime:
             # ★ 需求 9（方案 B）：混合/不透明度已**下沉到素材（item）级** —— 这里必须按
             #   "本片段"解析有效值（片段自设优先，否则继承本层）。**不要**直接读 ly.blend，
             #   那会让"每段素材各自的混合互不影响"失效（旧码表靠继承仍逐值不变）。
-            it, idx, ended = self._pick_item(plan.items, pos)
+            it, idx, ended = self._pick_item(plan, pos)
             st = LayerDrawState(
                 lyr_id=ly.lyr_id, z=int(ly.z),
                 blend=(ly.effective_blend(it) if it is not None else ly.blend),
@@ -417,31 +398,24 @@ class CueRuntime:
                 #   ⇒ 本项目一律 `× speed`；任何"改回 `/ speed` 与旧实现对齐"的改动都是错的。
                 elapsed = max(0.0, pos - _units.to_float(it.at_sec))
                 raw_play = st.src_in_sec + elapsed * spd
-                # ★ A2：素材出点 `src_out_sec`。不为 None 时把 play_sec **钳到出点**并冻结
-                #   最后一帧（`src_ended=True`），直到本 item 自己结束/被下一段替换。
-                #   语义依据（旧实现逐行核对，详见 docs/_audit/_fix_a.md）：
-                #     · 旧 runtime `cuesheet_runtime.py:174` 只算 `src_in + dt/spd`，**完全忽略 src_out**；
-                #     · 旧引擎 `engine.py:2511 _cue_frame` 只取 `player.current()`，素材放到末尾
-                #       时播放器保持最后一帧、**不因素材放完而失活**；层是否显示只由 item 的
-                #       end_beats/下一段 + 淡入淡出决定。
-                #   ⇒ 采用"到出点冻结"：视觉上等价于"素材物理放完后停住"，且尊重用户设定的出点。
-                st.src_out_sec = (None if it.src_out_sec is None
-                                  else _units.to_float(it.src_out_sec))
-                # ★ 2026-10-22：**GIF 允许掐尾** —— 到达 src_out 后回到 src_in 循环，
-                #   而不是冻结（普通视频保持"到出点冻结"原语义）。
-                _is_gif = str(path or "").lower().endswith(".gif")
-                if st.src_out_sec is not None and raw_play >= st.src_out_sec:
-                    if _is_gif:
-                        _lo = st.src_in_sec
-                        _span = max(0.03, st.src_out_sec - _lo)
-                        st.play_sec = _lo + ((raw_play - _lo) % _span)
-                        st.src_ended = False
-                    else:
-                        st.play_sec = st.src_out_sec
-                        st.src_ended = True
-                else:
-                    st.play_sec = raw_play
-                    st.src_ended = False
+                # 视频到点持帧，GIF 在入点与有效出点之间循环，片段终点仍由时间轴控制。
+                limit = None if it.src_out_sec is None else _units.to_float(it.src_out_sec)
+                duration = self._duration.get(clip_id, 0.0)
+                if duration > 0 and (limit is None or limit > duration):
+                    limit = duration
+                is_gif = str(path).lower().endswith(".gif") if path else clip_id in self._gif_ids
+                st.src_out_sec = it.src_out_sec
+                st.play_sec = raw_play
+                if is_gif:
+                    if limit is not None and limit > 0:
+                        # 兼容旧片段把入点写在第二轮或更晚的位置。
+                        start = st.src_in_sec % limit
+                        span = limit - start
+                        offset = (elapsed * spd) % span
+                        st.play_sec = start + (0.0 if span - offset < 1e-9 else offset)
+                elif limit is not None and raw_play >= limit:
+                    st.src_ended = True
+                    st.src_out_sec = st.play_sec = limit
                 st.crop = list(it.crop) if it.crop else None
                 st.xform = (dict(it.xform) if it.xform
                             else {"scale": 1.0, "x": 0.0, "y": 0.0})

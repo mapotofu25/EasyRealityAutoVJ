@@ -58,9 +58,50 @@ def holds(request, qapp, qtbot):
     theme.apply(qapp, previous_theme)
 
 
+def test_show_exit_requires_explicit_confirmation(holds, qtbot):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QCloseEvent
+    from i18n import T
+
+    window, _, _ = holds
+    window.engine.running = False
+    assert window._confirm_show_exit()
+    window.engine.running = True
+    observed = []
+
+    def respond(action):
+        prompt = window._exit_prompt
+        observed.append((prompt.text(), prompt.defaultButton().text(), prompt.escapeButton().text()))
+        if action == "confirm":
+            next(b for b in prompt.buttons() if b.text() == T("确认退出")).click()
+        elif action == "cancel":
+            prompt.escapeButton().click()
+        elif action == "close":
+            prompt.close()
+        else:
+            qtbot.keyClick(prompt, action)
+
+    for action in (Qt.Key_Escape, Qt.Key_Return, "close", "cancel"):
+        QTimer.singleShot(0, lambda: respond(action))
+        window.toggle_run()
+        assert window.engine.running and window._exit_prompt is None
+    event = QCloseEvent()
+    QTimer.singleShot(0, lambda: respond("cancel"))
+    MainWindow.closeEvent(window, event)
+    assert not event.isAccepted() and window.engine.running
+    assert not getattr(window, "_closing", False)
+    QTimer.singleShot(0, lambda: respond("confirm"))
+    assert window._confirm_show_exit()
+    assert observed == [(T("软件正在运行，是否确认退出？"), T("取消"), T("取消"))] * 6
+
+
 def test_click_and_real_shortcuts_keep_independent_persistent_states(holds, qtbot):
     window, _, _ = holds
     black, freeze = window.btn_blackout, window.btn_freeze
+    qtbot.mouseClick(window.btn_pause_auto, Qt.LeftButton)
+    assert window.engine.pause_auto and window.btn_pause_auto.isChecked()
+    window.toggle_pause_auto()
+    assert not window.engine.pause_auto and not window.btn_pause_auto.isChecked()
     assert black.text() == tr("blackout") and freeze.text() == tr("freeze")
     assert not black.isChecked() and not freeze.isChecked()
     qtbot.mouseClick(black, Qt.LeftButton)

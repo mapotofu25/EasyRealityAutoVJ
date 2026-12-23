@@ -22,15 +22,17 @@ if _SRC not in sys.path:
 
 from PySide6.QtWidgets import QApplication                      # noqa: E402
 
-from ercue.ui.window import APP_VERSION, MainWindow              # noqa: E402
+from ercue import PRODUCT_NAME                                     # noqa: E402
+from ercue.ui.window import PRODUCT_VERSION, MainWindow              # noqa: E402
 
 
 def build_app(argv=None) -> QApplication:
     app = QApplication.instance()
     if app is None:
         app = QApplication(list(argv if argv is not None else sys.argv))
-    app.setApplicationName("EasyRealityCue")
-    app.setApplicationVersion(APP_VERSION)          # 真实构建号，见 window._app_version()
+    # Qt 会将显式 displayName 再追加到已含品牌的窗口标题，沿用默认显示名。
+    app.setApplicationName(PRODUCT_NAME)
+    app.setApplicationVersion(PRODUCT_VERSION)
     # ★ 应用图标（仅图标相关）：窗口 + 任务栏统一用品牌 ER 标。找不到文件就跳过，
     #   绝不影响启动（打包后从 _MEIPASS/assets 取，源码运行从项目根 assets/ 取）。
     try:
@@ -49,6 +51,8 @@ def build_window() -> MainWindow:
 
 
 def main(argv=None) -> int:
+    from ercue.diagnostic_privacy import DiagnosticFormatter, protect_console
+    protect_console()
     logging.basicConfig(level=logging.INFO,
                         format="%(levelname)s %(name)s: %(message)s")
     # ★★★ 2026-10-18：**必须有落盘日志**。
@@ -62,7 +66,7 @@ def main(argv=None) -> int:
         _fh = RotatingFileHandler(os.path.join(_dir, "ercue.log"),
                                   maxBytes=2 * 1024 * 1024, backupCount=3,
                                   encoding="utf-8")
-        _fh.setFormatter(logging.Formatter(
+        _fh.setFormatter(DiagnosticFormatter(
             "%(asctime)s %(levelname)s %(name)s: %(message)s"))
         _fh.setLevel(logging.INFO)
         logging.getLogger().addHandler(_fh)

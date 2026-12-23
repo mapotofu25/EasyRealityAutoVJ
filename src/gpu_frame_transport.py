@@ -3,7 +3,27 @@
 A buffer is immutable while any submitted job leases it. A slow/dead consumer
 causes frame drops, never overwrite. No lock is held across a driver call.
 """
+import ctypes
+import os
 from multiprocessing import shared_memory
+
+import numpy as np
+
+
+def _load_gil_memmove():
+    # PyDLL keeps the GIL. A GIL-releasing copy lets another Python thread
+    # take over for its whole switch interval, stretching a 0.5ms copy to 10ms+.
+    try:
+        lib = ctypes.PyDLL("msvcrt.dll" if os.name == "nt" else None)
+        fn = lib.memmove
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        fn.restype = ctypes.c_void_p
+        return fn
+    except Exception:                                          # noqa: BLE001
+        return ctypes.memmove
+
+
+gil_memmove = _load_gil_memmove()
 
 
 class InputBuffers:
@@ -33,7 +53,14 @@ class InputBuffers:
                 rec['shm'].close()
                 rec['shm'].unlink()
             rec['shm'] = shared_memory.SharedMemory(create=True, size=need)
-        rec['shm'].buf[:need] = payload
+        # memmove releases the GIL so the GUI thread keeps painting output
+        # while the engine uploads multi-megabyte layer frames.
+        try:
+            _src = np.frombuffer(payload, dtype=np.uint8, count=need).ctypes.data
+            _dst = np.frombuffer(rec['shm'].buf, dtype=np.uint8, count=need).ctypes.data
+            gil_memmove(_dst, _src, need)
+        except Exception:
+            rec['shm'].buf[:need] = payload
         self.version += 1
         self.bytes_written += need
         rec.update(key=key, version=self.version)

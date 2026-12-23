@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog, QWidget
 
 
 @pytest.fixture
@@ -102,12 +102,18 @@ def answer_boxes(qtbot):
         timers.append(guard)
 
         def escape():
+            if choices and isinstance(QApplication.activeModalWidget(), QProgressDialog):
+                # Import/export can spend longer than the interaction timeout
+                # doing real I/O. No confirmation button exists to click yet.
+                guard.start(8000)
+                return
             if choices:
                 errors.append("Message-box interaction exceeded 8 seconds")
                 box = QApplication.activeModalWidget()
                 if isinstance(box, QMessageBox):
                     box.reject()
-                timer.stop()
+                # Keep polling: if a dialog opens after this guard fires the
+                # test must fail at teardown, not hang in a nested Qt loop.
 
         guard.timeout.connect(escape)
         guard.start(8000)

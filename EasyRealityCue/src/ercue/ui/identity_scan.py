@@ -159,7 +159,7 @@ def decode_mono(path) -> tuple:
     from ercue.audio.player import AudioTrack
     if not path or not os.path.isfile(path):
         return None, 0
-    tr = AudioTrack(path, samplerate=None)          # 保持源文件原生采样率
+    tr = AudioTrack(path, samplerate=None, preserve_mono=True)          # 保持源文件原生采样率
     if not tr.ok:
         return None, 0
     sr_native = int(tr.samplerate or fp_core.SAMPLE_RATE)
@@ -204,6 +204,10 @@ class IdentityScanWorker(QThread):
 
     # ------------------------------------------------------------------
     def run(self):                                          # noqa: D102  (QThread 入口)
+        self.done.emit(*self.analyze())
+
+    def analyze(self):
+        """单曲线程和多文件导入共用分析逻辑。"""
         md5, sig, err, bpm = "", "", "", 0.0
         bpm_info = {"source": "", "peaks": [], "score": 0.0}
         hashes = []
@@ -268,7 +272,7 @@ class IdentityScanWorker(QThread):
             else:
                 log.warning("指纹哈希未能缓存（%d 条）：%s", len(hashes), self.path)
         self.staged.emit("完成" if not err else "失败")
-        self.done.emit(self.index, md5, sig, float(bpm), err, dict(bpm_info or {}))
+        return self.index, md5, sig, float(bpm), err, dict(bpm_info or {})
 
     # ------------------------------------------------------------------
     def _decode_mono(self):

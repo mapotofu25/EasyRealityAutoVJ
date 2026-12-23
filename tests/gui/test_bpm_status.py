@@ -65,3 +65,12 @@ def test_cold_start_does_not_invent_a_bpm(language, expected):
         assert MainWindow._bpm_text(SimpleNamespace(), {}) == expected
     finally:
         set_lang(previous)
+
+
+def test_dj_status_uses_engine_tempo_before_audio_cache(qtbot):
+    host = SimpleNamespace(_bpm_last_display="99")
+    snap = {"bpm_display": 121, "lib_bpm": 110, "dj_bpm": 140, "dj_action": "follow"}
+    assert MainWindow._bpm_text(host, snap) == "BPM 140.0 · DJ"
+    for action in ("fade", "hold"):
+        assert MainWindow._bpm_text(host, dict(snap, dj_action=action)).startswith("DJ · ")
+    assert MainWindow._bpm_text(host, {"bpm_display": 128, "bpm_locked": True}) == "BPM 128"

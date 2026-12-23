@@ -47,6 +47,28 @@ MIN_SEC = 0.020
 MAX_SEC = 0.200
 
 
+# Existing gap used for clearing stale PCM after an interruption.
+STREAM_GAP_SEC = 0.5
+
+
+def decode_data(buf):
+    """Decode one LAN1 audio datagram without touching receiver/session state."""
+    m = LA.unpack(buf)
+    if not m or m["type"] != LA.TYPE_DATA:
+        return None
+    n, ch, sr = m["nframes"], m["channels"], m["samplerate"]
+    if not (1 <= n <= LA.MAX_PAYLOAD and ch >= 1 and 8000 <= sr <= 768000):
+        return None
+    if len(m["payload"]) != n * ch * 4:
+        return None
+    samples = np.frombuffer(m["payload"], dtype="<f4").reshape(n, ch)
+    if not np.isfinite(samples).all():
+        return None
+    # Older senders may supply a single channel or a multichannel capture.
+    stereo = np.repeat(samples, 2, axis=1) if ch == 1 else samples[:, :2]
+    return m, np.ascontiguousarray(stereo, dtype=np.float32)
+
+
 class RecvStats:
     def __init__(self):
         self.packets = 0
@@ -371,7 +393,7 @@ class LanDevice:
         #   广播；如果我们只是被动等，就永远等不到 —— 现场症状正是"对面明明在发，
         #   这台就是收不到"。主动宣告 = 告诉对方"我在这，把音频发给我"。
         # ⚠⚠ 宣告**不在本线程做**（`arp -a` 要 150ms+，会把出块间隔 P99 拖炸，
-        #   实测 23ms → 160ms）。这里只等节拍，实际发送在 `_announce_worker`。
+        #
         while not self._stop.is_set():
             try:
                 buf, addr = self._sock.recvfrom(65536)
@@ -383,140 +405,69 @@ class LanDevice:
                     self.error = "接收出错：%s" % e
                 time.sleep(0.05)
                 continue
-            m = LA.unpack(buf)
-            if not m:
-                continue
-            now = time.perf_counter()
-            stat.last_rx = now
-            stat.packets += 1
-            stat._pps_n += 1
-            if now - stat._pps_t0 >= 1.0:
-                stat.rx_pps = stat._pps_n / (now - stat._pps_t0)
-                stat._pps_t0 = now
-                stat._pps_n = 0
-            # ★★ 「对端是谁」= **发 DATA 的那台机器**（2026-10-08 修，用户报「IP 显示不对」）。
-            #
-            # ⚠⚠ 原来的写法（错）：
-            #     ```
-            #     if not self.peer:
-            #         self.peer = "%s:%d" % (addr[0], addr[1])   # ← 任何包都算
-            #     if addr[0] in self._my_ips: ...               # ← 自滤在**赋值之后**
-            #     ```
-            #   两个致命问题：
-            #   ① **任何包**（含 HELLO / 广播回声）都能当上对端 ⇒ 网段内**别的设备**、
-            #      甚至**我们自己的广播回声**先到，就被认成对端，而且**一旦写入不再更正**
-            #      （`if not self.peer` 只认第一个）；
-            #   ② 装了代理/VPN 的机器上，`255.255.255.255` 受限广播会**从 TUN 虚拟网卡
-            #      绕回本机**，来源显示成 `198.18.0.1` ⇒ 界面显示"对端 198.18.0.1"，
-            #      **本机实测就是这个值**（`tools/_lan_peer_diag.py` 复现）。
-            #      而自滤检查写在赋值**之后**，等于没挡。
-            #
-            # ⇒ 现在：**只在收到 DATA（真正的音频流）时**才认定对端，并且：
-            #   - 先过自滤（自己的回声绝不认）；
-            #   - 对端**允许被更新**（发送端换 IP / 换机重连时能自动跟上），
-            #     但只在 DATA 来源真的变了时才改，避免抖动。
-            # ★ 2026-10-19：**仅供同机联调**。设 AUTOVJ_LAN_ALLOW_SELF=1 时不再丢弃
-            #   "源地址属于本机"的包 —— 否则发送端和演出端装在同一台电脑上永远收不到
-            #   （这是"双方显示已握手但没声音/连上又断"的常见原因）。
-            #   生产环境**不要设这个变量**：同机时不丢弃会把自己的广播回声当成对端。
-            _allow_self = str(os.environ.get("AUTOVJ_LAN_ALLOW_SELF", "")).strip() in ("1", "true", "yes")
-            is_self = (addr[0] in self._my_ips) and not _allow_self
+            self._receive_data(buf, addr, time.perf_counter())
 
-            # ★ 自己的回声**最先丢**（在 peer_hint 过滤之前）：否则本机广播的 DATA
-            #   会被算进「对端地址不符」计数，界面会误导用户"填的 IP 错了"。
-            if is_self:
-                continue
+    def _receive_data(self, buf, addr, now):
+        """Only accepted audio updates liveness, source, format and statistics."""
+        packet = decode_data(buf)
+        if packet is None:
+            return
+        m, arr = packet
+        allow_self = os.environ.get("AUTOVJ_LAN_ALLOW_SELF", "").strip() in ("1", "true", "yes")
+        if addr[0] in self._my_ips and not allow_self:
+            return
+        if self.peer_hint and addr[0] != self.peer_hint:
+            self._hint_rejects += 1
+            return
+        if LA.is_unreachable_src(addr[0]):
+            self._unreach_rejects += 1
+            return
 
-            # ★ 手动指定了对端 IP ⇒ **只认它**（2026-10-08，用户要的"手动输入 IP"）。
-            #   为什么需要：同网段可能是多台机器 / 多路发送端，或者用户就想锁死到
-            #   某一台；自动发现"谁先发 DATA 谁是对端"在多机场景会连错机器。
-            #   ⚠ 过滤放在自滤之后：填错 IP 时表现为"一直收不到"，
-            #     配合界面上的 `hint_rejects` 计数能立刻看出"包来了但被你的 IP 挡了"。
-            if self.peer_hint and addr[0] != self.peer_hint:
-                self._hint_rejects += 1
-                continue
-
-            if m["type"] in (LA.TYPE_HELLO, LA.TYPE_BYE):
-                # HELLO/BYE 只用于发现/告别，**绝不**用它决定"对端是谁"
-                # （广播回声、别的设备都会发 HELLO）。
-                continue
-
-            # ---- DATA ----
-            # ★ 自己的 DATA 回声已在上面（peer_hint 过滤之前）统一丢弃：
-            #   发送端在**还没学到对端**时会走广播（见 `lan_audio_send._targets` 第 3 条），
-            #   受限广播可能从 TUN 绕回本机。若不丢，本机会把自己的音频当对端音频
-            #   再喂一遍（自听回环）。
-            #
-            # ★★ 2026-10-08：额外拒绝**明显不可达的源地址**。
-            #   实测踩到：穿透工具的虚拟网卡（10.6.22.1 / 198.18.0.1）会把
-            #   受限广播的源地址顶掉，导致对端把 peer 学成不可达地址。
-            #   这里对"来源"再做一层拒绝 —— 双保险。
-            #   ⚠ 只拒绝**确定**不可达的（回环/组播/保留段），10.x/172.x/192.168.x
-            #     一律放行（企业网真的用 10.x，不能误伤）。
-            if LA.is_unreachable_src(addr[0]):
-                self._unreach_rejects += 1
-                continue
-            new_peer = "%s:%d" % (addr[0], addr[1])
-            if self.peer != new_peer:
-                self.peer = new_peer
-            sr = int(m["samplerate"] or 0)
-            n = int(m["nframes"] or 0)
-            ch = int(m["channels"] or 2)
-            if sr != self.samplerate:
-                self.samplerate = sr
-                self.name = "局域网音频 @ %dHz" % sr
-            if n <= 0 or n > LA.MAX_PAYLOAD:
-                continue
-            need = n * ch * 4
-            pl = m["payload"]
-            if len(pl) < need:
-                continue
-            try:
-                arr = np.frombuffer(bytes(pl[:need]), dtype=np.float32).reshape(-1, ch)
-            except Exception:                                    # noqa: BLE001
-                continue
-            if ch == 1:
-                arr = np.repeat(arr, 2, axis=1)
-            elif ch > 2:
-                arr = arr[:, :2]
-            arr = np.ascontiguousarray(arr, dtype=np.float32)
-
-            # 丢包统计（seq 跳变）
-            seq = int(m["seq"])
-            if stat.last_seq >= 0:
-                gap = (seq - stat.last_seq) & 0xFFFF
-                if 1 < gap < 200:
-                    stat.lost += gap - 1
-            stat.last_seq = seq
-            # ★ 去重（防御性，2026-10-08）：发送端若同时走单播+广播，
-            #   同一个 seq 会到两次。虽然已让发送端只发一份，这里再挡一层 ——
-            #   重复包会让缓冲凭空变长、还原频率偏掉（实测 440→405Hz）。
-            if seq == stat._last_dup and stat._dup_n > 0 and \
-                    (time.perf_counter() - stat._dup_t) < 0.25:
-                stat._dup_n += 1
-                continue
-            stat._last_dup = seq
-            stat._dup_n = 1
-            stat._dup_t = time.perf_counter()
-
-            # 延迟基准更新（见模块 docstring）
-            q = int(m["qpc"] or 0)
-            if q:
-                self._update_drift(q, now)
-                with self._qpc_out_lock:
-                    self._qpc_out = q
-
-            # 断流后重连：缓冲很久没数据 ⇒ 清空重新垫
-            if now - self._last_data_t > 0.5 and self._rec is not None \
-                    and self._rec.depth() > 0:
-                self._rec.clear()
-                stat.resets += 1
-            self._last_data_t = now
-
-            self._ensure_rec()
+        peer = "%s:%d" % (addr[0], addr[1])
+        stale = now - self._last_data_t > STREAM_GAP_SEC
+        if self.peer and self.peer != peer and not stale:
+            return
+        stat = self.stats
+        sr, seq = m["samplerate"], m["seq"]
+        if self.peer and (stale or sr != self.samplerate):
+            # A new session may start with the same seq but a different clock.
             if self._rec is not None:
-                self._rec.feed(arr)
-            self._update_depth()
+                self._rec.clear()
+            stat.resets += 1
+            stat.last_seq = stat._last_dup = -1
+            stat.jitter_ms = 0.
+            self._delta_hist.clear()
+            self.drain_qpc()
+        if seq == stat._last_dup and now - stat._dup_t < .25:
+            stat._dup_n += 1
+            return
+
+        self.peer = peer
+        if sr != self.samplerate:
+            self.samplerate = sr
+            self.name = "局域网音频 @ %dHz" % sr
+        self._ensure_rec()
+        self._rec.samplerate = sr
+        if stat.last_seq >= 0:
+            gap = (seq - stat.last_seq) & 0xFFFF
+            if 1 < gap < 200:
+                stat.lost += gap - 1
+        stat.last_seq = stat._last_dup = seq
+        stat._dup_n = 1
+        stat._dup_t = stat.last_rx = self._last_data_t = now
+        stat.packets += 1
+        stat._pps_n += 1
+        if now - stat._pps_t0 >= 1.0:
+            stat.rx_pps = stat._pps_n / (now - stat._pps_t0)
+            stat._pps_t0 = now
+            stat._pps_n = 0
+        q = m["qpc"]
+        if q:
+            self._update_drift(q, now)
+            with self._qpc_out_lock:
+                self._qpc_out = q
+        self._rec.feed(arr)
+        self._update_depth()
 
     def _ensure_rec(self):
         if self._rec is None:

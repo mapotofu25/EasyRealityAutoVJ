@@ -12,15 +12,26 @@ gpu_stage 只负责“按描述画四边形 + LUT”。
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import replace
 from gpu_frames import BcFrame, current_for_gpu
+from layer_policy import dip_opacity, effect_target, kv_transition
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
 
 _SUPPORTED_BLENDS = {"normal", "sourceover", "add", "plus", "screen",
                      "multiply", "lighten", "darken", "subtract"}
+
+
+def _covered_scene(out, remaining):
+    """Keep hidden players advancing, but stagger their GPU uploads before reveal."""
+    if len(out) < 2 or remaining <= 0.25:
+        return out
+    # Restore all inputs over 0.75 s, leaving 0.25 s for the render queue.
+    fraction = max(0.0, (1.0 - remaining) / 0.75)
+    return out[:1 + math.ceil((len(out) - 1) * fraction)]
 
 
 def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
@@ -84,7 +95,10 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             # 与 CPU `paint_cover` 一致：四边形以画面中心对齐，再叠加
             # 用户位移。GPU 的 x/y 是**左上角**，不是中心点 —— 少了这个
             # 居中量，缩小的素材会贴在画布左上角。
+            from build_up_fx import participates
+            effect = getattr(engine, "_bu_effect", None)
             return {"img": img,
+                    "build_up": effect if effect and participates(lay) else None,
                     "opacity": max(0.0, min(1.0, float(opacity))),
                     "w": tw, "h": th,
                     "x": (RW - tw) / 2.0 + RW * ux / 100.0 + dx,
@@ -144,12 +158,13 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             return True
 
         out = []
+        reveal_in = 0.0
         for lay in layers:
             if not getattr(lay, "visible", True):
                 continue
             if solo_on and not getattr(lay, "solo", False):
                 continue
-            if getattr(lay, "hide_silent", False) and silent:
+            if effect_target(lay) and getattr(lay, "hide_silent", False) and silent:
                 continue
 
             # ---------------- 码表容器：子层直接变 GPU 描述 ----------------
@@ -165,7 +180,7 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                         continue
                     if not getattr(ps, "clip_path", ""):
                         continue
-                    op = (base_op * float(getattr(ps, "opacity", 1.0) or 0.0)
+                    op = (base_op * getattr(engine, "_dj_gain", 1.0) * float(getattr(ps, "opacity", 1.0) or 0.0)
                           * float(getattr(ps, "alpha", 1.0) or 0.0))
                     if op <= 0.002:
                         continue
@@ -222,9 +237,11 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                 continue
 
             # ---------------- 普通图层 ----------------
-            is_kv = bool(getattr(lay, "is_kv", False))
-            if is_kv and float(getattr(lay, "kv_on", 0.0) or 0.0) <= 0.01:
-                continue
+            is_kv = not effect_target(lay)
+            if is_kv:
+                kv_progress, kv_kind = kv_transition(lay)
+                if kv_progress <= .01:
+                    continue
             p = getattr(lay, "player", None)
             if p is None:
                 continue
@@ -237,15 +254,17 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             item = lay.clips[idx] if idx >= 0 else None
             xf = xf_of(lay, idx)
             op = float(getattr(lay, "opacity", 1.0))
-            if is_kv:
-                op *= max(0.0, min(1.0, float(getattr(lay, "kv_on", 1.0))))
+            if not is_kv:
+                op *= getattr(engine, "_dj_gain", 1.0) * dip_opacity(engine, lay)
+            elif kv_kind == "fade":
+                op *= kv_progress
             op = max(0.0, min(1.0, op))
             lpulse = 1.0 if (is_kv or getattr(lay, "lock_motion", False)) else pulse
             blend = str(getattr(lay, "blend", "normal") or "normal")
             if not guard(lay, blend, op, img):
                 return None
 
-            if getattr(lay, "trans_active", False):
+            if not is_kv and getattr(lay, "trans_active", False):
                 prev = getattr(lay, "prev_player", None)
                 pimg = current_for_gpu(prev) if prev is not None else None
                 if pimg is not None and not pimg.isNull():
@@ -318,8 +337,22 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             d = make(lay, img, item, xf, op, pulse_override=lpulse)
             if d is not None:
                 d["blend"] = blend
+                if is_kv and kv_progress < 1.:
+                    if kv_kind == "zoom":
+                        zoom_center(d, .7 + .3 * kv_progress)
+                    elif kv_kind == "glitch" and abs(d["rot"]) <= 1e-3:
+                        d["kv_glitch_seed"] = int(now * 1000)
+                # Only an opaque, untransformed top KV is a safe occluder.
+                # Collect the rest normally so transitions and cue state advance.
+                if (is_kv and kv_progress == 1. and not out and op == 1.0 and blend == "normal"
+                        and not getattr(lay, "kv_trans_active", False)
+                        and not getattr(lay, "trans_active", False)
+                        and isinstance(img, QImage) and img.format() == QImage.Format_RGB32
+                        and d["rot"] == 0.0 and d["x"] <= 0 and d["y"] <= 0
+                        and d["x"] + d["w"] >= W and d["y"] + d["h"] >= H):
+                    reveal_in = float(getattr(lay, "_kv_reveal_in", 0.0))
                 out.append(d)
-        return out
+        return _covered_scene(out, reveal_in)
     except Exception as exc:                                   # noqa: BLE001
         if diagnostics is not None:
             diagnostics.append("%s: %s" % (type(exc).__name__, exc))

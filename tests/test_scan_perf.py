@@ -224,6 +224,15 @@ class _Item:
         return list(self._tags)
 
 
+def _guard_media_exists(monkeypatch, no_stat):
+    # Patching the shared os.path also intercepts PySide's lazy imports via inspect.
+    # Only the media workflow is forbidden from probing files during a refresh.
+    from unittest.mock import Mock
+    local_os = Mock(wraps=media_workflows.os)
+    local_os.path.exists.side_effect = no_stat
+    monkeypatch.setattr(media_workflows, "os", local_os)
+
+
 def test_item_text_uses_cached_existence(monkeypatch):
     controller = object.__new__(MediaWorkflowController)
     controller.win = _Win()
@@ -232,7 +241,7 @@ def test_item_text_uses_cached_existence(monkeypatch):
     def no_stat(_path):
         raise AssertionError("_item_text 不该直接 stat 磁盘（应走 30 秒缓存）")
 
-    monkeypatch.setattr(media_workflows.os.path, "exists", no_stat)
+    _guard_media_exists(monkeypatch, no_stat)
     assert controller._item_text(item) == DYNAMIC_TAGS[0]
     assert controller.win.exists_calls == ["Y:/lib/clip.mov"]
 
@@ -251,7 +260,7 @@ def test_tint_role_uses_cached_existence(monkeypatch):
     def no_stat(_path):
         raise AssertionError("_tint_role 不该直接 stat 磁盘（全量刷新时每行一次）")
 
-    monkeypatch.setattr(media_workflows.os.path, "exists", no_stat)
+    _guard_media_exists(monkeypatch, no_stat)
     controller._tint_role(Row(), _Item())
     assert controller.win.exists_calls == ["Y:/lib/clip.mov"]
 

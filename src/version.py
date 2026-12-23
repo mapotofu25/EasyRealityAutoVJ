@@ -32,7 +32,7 @@ except Exception:                      # 源码模式 / 未经打包
 #   扫描完成/演出中扫描后立即可见波形，不再需要重启。
 APP_OFFICIAL = True
 APP_CHANNEL = ""
-APP_VERSION = "1.5 fix2"
+APP_VERSION = "1.6"
 APP_VERSION_NUM = BUILD_VER or "dev"     # 仅供版本比较/日志，不直接展示
 APP_BUILD = BUILD_DATE or ""
 APP_SEQ = BUILD_SEQ
@@ -52,14 +52,14 @@ INTRO = ("它听正在放的歌，认出是哪一首，再按提前做好的码�
 # 「关于」里的 5 条能力：(中文标题, 英文标题, 中文说明, 英文说明)
 ABOUT_FEATURES = [
     ("跟着歌走", "Follows the track",
-     "用音频指纹认出正在播放的曲目，读出 BPM、八拍网格和能量段落。进 drop 的那一帧就换"
+     "用音频指纹认出正在播放的曲目，读出 BPM、八拍网格和能量段落。进 Drop 的那一帧就换"
      "素材池，不用等能量慢慢爬，也不用你手动卡点；歌中途变速也跟得住。",
      "Identifies the playing track by audio fingerprint and reads its BPM, 8-beat grid and "
      "energy sections. The clip pool switches on the exact frame you enter the drop — no "
      "waiting for measured energy, no manual cueing — and tempo changes are followed."),
     ("自动选素材", "Picks clips for you",
      "素材先按动态强弱、前景/背景、铺满度打好标。现场按当前能量和角色自动挑：高动态留给 "
-     "drop，背景素材铺底，前景元素叠在上面，不用提前给每首歌排片。",
+     "Drop，背景素材铺底，前景元素叠在上面，不用提前给每首歌排片。",
      "Clips are tagged by motion level, foreground/background role and coverage. At show time "
      "the right pool is chosen from the current energy and role: high-motion for drops, "
      "backgrounds as a base, foreground elements on top — no per-track programming needed."),

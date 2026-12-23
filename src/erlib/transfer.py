@@ -415,6 +415,10 @@ def _import_prepared(pkg_path, base_dir, on_progress=None, clear_first=False,
         #   所以把 `check_versions()` 记下的 `(包版本, 本机版本)` 原样带出去。
         #   一致 / 取不到 ⇒ None（界面据此退化文案，绝不出现 "vNone"）。
         grid_versions = getattr(src, "grid_stale", None)
+        # Only the original package retains the distinction between an absent
+        # field and a deliberately empty marker. Staging always has every column.
+        has_build_up = any(row[1] == "build_up"
+                           for row in src.conn.execute("PRAGMA table_info(songs)"))
         if clear_first:
             IL.clear(base_dir)
         # ★ 2026-10-31：要跳过的 song_id（容错：参数里混进脏值不该让整个导入失败）
@@ -499,6 +503,6 @@ def _import_prepared(pkg_path, base_dir, on_progress=None, clear_first=False,
             n_fp = _import_fingerprints(src, base_dir, sids, on_progress)
         return {"songs": n_song, "covers": n_cover, "fingerprints": n_fp,
                 "skipped": n_skip, "grid_stale": n_grid_stale,
-                "grid_versions": grid_versions}
+                "grid_versions": grid_versions, "_legacy_no_build_up": not has_build_up}
     finally:
         src.close()

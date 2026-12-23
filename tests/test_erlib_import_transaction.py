@@ -114,3 +114,33 @@ def test_clear_first_success_preserves_unrelated_local_fingerprints(tmp_path):
         assert db.execute("SELECT song_id FROM songs").fetchall() == [(1,)]
     with closing(sqlite3.connect(fp)) as db:
         assert set(db.execute("SELECT hash,song_id FROM fingerprints")) == {("new", 1), ("local", 3)}
+
+
+@pytest.mark.parametrize(("source", "clear_first", "expected"), [
+    ("missing", False, '{"start":5,"beats":32}'),
+    ("missing", True, '{"start":5,"beats":32}'),
+    ("", False, ""),
+    (None, False, ""),
+    ('{"start":22,"beats":32}', False, '{"start":22,"beats":32}'),
+])
+def test_manual_build_up_only_survives_legacy_package_without_column(
+        tmp_path, source, clear_first, expected):
+    root, package, fp, cover = fixture(tmp_path)
+    with closing(IL.open_meta(str(root))) as db, db:
+        db.execute("UPDATE songs SET build_up=?,scan_version='1.6' WHERE song_id=1",
+                   ('{"start":5,"beats":32}',))
+    with LibWriter(str(package)) as writer:
+        writer.add_song(2, {"file_name": "song.wav", "title": "OTHER"}, [("other", 30)], b"")
+    with closing(sqlite3.connect(package)) as db, db:
+        db.execute("ALTER TABLE songs DROP COLUMN scan_version")
+        if source == "missing":
+            db.execute("ALTER TABLE songs DROP COLUMN build_up")
+        else:
+            db.execute("UPDATE songs SET build_up=? WHERE song_id=1", (source,))
+    before = package.read_bytes()
+    stats = import_into(str(package), str(root), clear_first=clear_first)
+    assert stats["songs"] == 2 and "_legacy_no_build_up" not in stats
+    assert package.read_bytes() == before
+    with closing(IL.open_meta(str(root))) as db:
+        assert db.execute("SELECT title,build_up,scan_version FROM songs ORDER BY song_id").fetchall() == [
+            ("NEW", expected, ""), ("OTHER", "", "")]

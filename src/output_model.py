@@ -265,6 +265,7 @@ def _ensure_config(c, index, all_layer_ids):
             # ⚠ 不再无条件 `s["layers"]=None`：主屏的显式归属要保留，
             #   否则每次 ensure 都会把图层重新变成“全量”，独立屏新层会串回主屏。
             s["follow_main"] = True
+    prune_mapping(c)
     # 单路模式的整合画布/布局
     cs = c.get("combined_size")
     try:
@@ -379,6 +380,8 @@ def consumed_sources(cfg, shown=(), preview="", thumbnails=False):
     by_id = {str(s.get("id") or ""): s for s in screens}
     needed = {str(s.get("id") or "") for s in screens if s.get("type") == "main"}
     selected = set(shown) | {str(preview or "")}
+    if (cfg or {}).get("mode") == "single":
+        selected.update(mapping_source_id(item) for item in layout_sources(cfg))
     network = bool((cfg or {}).get("ndi_enabled") or (cfg or {}).get("spout_enabled"))
     for screen in screens:
         sid = str(screen.get("id") or "")
@@ -795,29 +798,80 @@ def unbind_layer(lid, cfg=None, data=None):
     return out
 
 
-def layout_sources(cfg):
-    """单路模式要拼到整合画布上的屏：**所有 `include` 不为 False 的屏**（含切分屏）。
-
-    ★ 2026-11-10（用户：「整合画布要包含所有的屏幕输出」）：以前只返回 main/independent
-      ⇒ 切分屏根本不进整合画布。现在按 `mapping_screens()` 的顺序（源屏先、split 后，
-      保证 split 不会被源屏盖掉）返回；`copy` 类型用户确认已废弃，兜底过滤掉。
-    """
-    return [s for s in mapping_screens(cfg)
-            if s.get("include", True) is not False
-            and str(s.get("type") or "main") != "copy"]
+def mapping_source_id(item):
+    """Mapping 实例只引用一块真实屏的成品，不独立解码或生成路由。"""
+    return item.get("source_id") if item.get("type") == "instance" else item.get("id")
 
 
 def mapping_screens(cfg):
-    """Mapping 图里要画的**全部**屏（含切分/复制），按"源屏先、切分/复制后"排序。
+    """从下向上绘制。老工程沿用原排序；新屏追加到最上层，不更改 screens。"""
+    cfg = cfg or {}
+    types = {"main": 0, "independent": 1, "split": 2, "copy": 3}
+    screens = sorted(cfg.get("screens") or [], key=lambda s: types.get(s.get("type"), 9))
+    sources = {s.get("id") for s in screens}
+    ids = set(sources)
+    copies = cfg.get("mapping_copies")
+    if isinstance(copies, list):
+        for item in copies:
+            if not isinstance(item, dict) or item.get("type") != "instance":
+                continue
+            sid, source = item.get("id"), item.get("source_id")
+            if (isinstance(source, str) and source in sources
+                    and isinstance(sid, str) and sid and sid not in ids):
+                screens.append(item)
+                ids.add(sid)
+    order = cfg.get("mapping_order")
+    if isinstance(order, list):
+        ranks = {sid: i for i, sid in enumerate(order) if isinstance(sid, str)}
+        screens.sort(key=lambda s: ranks.get(s.get("id"), len(order)))
+    return screens
 
-    ⚠ 与 `layout_sources()` 的区别：那个是"参与整合画布合成的源屏"（只有
-      主屏 + 独立屏），用于算画布尺寸；这里是**画图用**的完整列表 ——
-      切分屏/复制屏虽然不参与合成，但用户要在图里看到它们各自的输出区域。
-    """
-    screens = list((cfg or {}).get("screens") or [])
-    order = {"main": 0, "independent": 1, "split": 2, "copy": 3}
-    # sorted 是稳定排序：同类型内保持配置顺序
-    return sorted(screens, key=lambda s: order.get(s.get("type"), 9))
+
+def mapping_item(cfg, sid):
+    return next((s for s in mapping_screens(cfg) if s.get("id") == sid), None)
+
+
+def layout_sources(cfg):
+    """仅返回参与整合画布的屏。旧 copy 由 migrate_copy_screens 转为切分屏。"""
+    return [s for s in mapping_screens(cfg)
+            if s.get("include", True) is not False and s.get("type") != "copy"]
+
+
+def mapping_style(item):
+    """仅保留几何与不透明度。旧版 blend 字段留在原工程中，合成和导出均忽略。"""
+    m = item.get("mapping") or {}
+    if not isinstance(m, dict):
+        m = {}
+    crop = m.get("crop")
+    if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+        crop = (0, 0, 0, 0)
+    left, top, right, bottom = (max(0, min(99, _as_int(v))) for v in crop)
+    return {
+        "opacity": max(0, min(100, _as_int(m.get("opacity"), 100))),
+        "rotate": _as_int(m.get("rotate")) % 360 // 90 * 90,
+        "flip_x": bool(m.get("flip_x")), "flip_y": bool(m.get("flip_y")),
+        "crop": [left, top, min(right, 99 - left), min(bottom, 99 - top)],
+    }
+
+
+def mapping_size(cfg, item):
+    attrs = item.get("mapping")
+    size = attrs.get("size") if isinstance(attrs, dict) else None
+    if isinstance(size, (list, tuple)) and len(size) == 2:
+        w, h = (_as_int(v) for v in size)
+        if 0 < w <= 16384 and 0 < h <= 16384:
+            return w, h
+    source = screen_by_id(cfg, mapping_source_id(item)) if item.get("type") == "instance" else item
+    return effective_size(cfg, source)
+
+
+def prune_mapping(cfg):
+    """清理删屏后的引用；不为旧工程自动创建排序或复制项。"""
+    items = mapping_screens(cfg)
+    if "mapping_order" in cfg:
+        cfg["mapping_order"] = [item["id"] for item in items]
+    if "mapping_copies" in cfg:
+        cfg["mapping_copies"] = [item for item in items if item.get("type") == "instance"]
 
 
 def combined_size(cfg):
@@ -834,7 +888,7 @@ def combined_size(cfg):
     x0 = y0 = 10 ** 9
     x1 = y1 = 0
     for s in layout_sources(cfg):
-        w, h = effective_size(cfg, s)
+        w, h = mapping_size(cfg, s)
         x, y = _normalize_layout(s.get("layout"))
         x0, y0 = min(x0, x), min(y0, y)
         x1, y1 = max(x1, x + w), max(y1, y + h)
@@ -848,7 +902,11 @@ def auto_layout(cfg, direction="h"):
     srcs = layout_sources(cfg)
     x = y = 0
     for s in srcs:
-        w, h = effective_size(cfg, s)
+        w, h = mapping_size(cfg, s)
+        if s.get("mapping_locked"):
+            lx, ly = _normalize_layout(s.get("layout"))
+            x = max(x, lx + w if direction == "h" else ly + h)
+            continue
         s["layout"] = [x, y] if direction == "h" else [0, x]
         if direction == "h":
             x += w
@@ -858,7 +916,7 @@ def auto_layout(cfg, direction="h"):
     # 自动排完后以包围盒为默认整合尺寸
     bw = bh = 0
     for s in srcs:
-        w, h = effective_size(cfg, s)
+        w, h = mapping_size(cfg, s)
         lx, ly = s.get("layout") or [0, 0]
         bw, bh = max(bw, lx + w), max(bh, ly + h)
     cfg["combined_size"] = [max(16, bw or cw or 1280), max(16, bh or ch or 720)]
@@ -885,7 +943,7 @@ def screen_rect(cfg, screen, _seen=None):
             _seen.add(sid)
         src = source_screen(cfg, screen)
         return screen_rect(cfg, src, _seen) if src else (0, 0, 0, 0)
-    w, h = effective_size(cfg, screen)
+    w, h = mapping_size(cfg, screen)
     x, y = _normalize_layout(screen.get("layout"))
     return (int(x), int(y), int(w), int(h))
 

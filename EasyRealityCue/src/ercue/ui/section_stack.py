@@ -24,8 +24,8 @@ from PySide6.QtWidgets import (
 
 from . import theme
 
-COLLAPSED_H = 26          # 折叠后只剩标题条的高度（px）
-HEADER_H = 26
+COLLAPSED_H = 34          # 折叠后只剩标题条的高度（px）
+HEADER_H = 34
 MIN_SECTION_H = 64        # 展开状态下最小高度（再小就只能看到标题和一条缝）
 #: Qt 的 `QWIDGETSIZE_MAX`（PySide6 没有导出这个常量，直接写值）
 _HUGE = 16777215
@@ -36,7 +36,7 @@ class _Header(QToolButton):
 
     def __init__(self, text, parent=None):
         super().__init__(parent)
-        self.setText(text)
+        self.setText(text.lstrip("①②③④ "))
         self.setCheckable(True)
         self.setChecked(True)
         self.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -46,9 +46,9 @@ class _Header(QToolButton):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setStyleSheet(
             "QToolButton{text-align:left;padding:2px 6px;border:none;"
-            "border-top:1px solid %s;color:%s;font-weight:bold;background:%s;}"
+            "border-left:3px solid %s;border-radius:4px;font-size:14px;color:%s;font-weight:bold;background:%s;}"
             "QToolButton:hover{background:%s;}"
-            % (theme.c("border"), theme.c("fg"), theme.c("panel"), theme.c("panel2")))
+            % (theme.c("accent2"), theme.c("fg"), theme.c("panel"), theme.c("panel2")))
         self.toggled.connect(self._sync_arrow)
 
     def _sync_arrow(self, on):
@@ -99,7 +99,7 @@ class _Section(QWidget):
         self.body.setVisible(bool(on))
         # ★★ 必须同时改 maximumHeight：
         #   `QSplitter.setSizes([26,26,26,26])` 在**四个值相等**时会被 Qt 归一化成
-        #   "四等分"（实测 604/4 = 151）⇒ 折叠后每段仍是 151px，等于没折叠。
+        #
         #   用 max 高度把折叠段钉死，剩下的空间就只能给展开的那几段。
         self.setMaximumHeight(COLLAPSED_H if not on else _HUGE)
 
@@ -237,7 +237,7 @@ class SectionStack(QWidget):
         self._want = list(sizes)
         self._apply(sizes)
         # ★ 再核一次：折叠→展开时 Qt 会在**紧随的布局**里把多出来的空间四等分
-        #   （实测 510px → 128/127/128/127），把我们刚设好的尺寸盖掉。
+        #
         #   30ms 后再核对一次，不一致就重设（只补一次，不会打架）。
         if not self._verify_scheduled:
             self._verify_scheduled = True

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Flash-policy regressions for match_clips (drop high only, intro/build deny)."""
+"""Flash-policy regressions for match_clips (high energy follows energy, drop prefers, build denies)."""
 import unittest
 
 from match_engine import match_clips
@@ -41,7 +41,17 @@ class TestMatchClipsFlash(unittest.TestCase):
         self.assertEqual({c.path for c in got[:2]}, {"f1", "f2"})
         self.assertIn("h1", [c.path for c in got])
 
-    def test_intro_build_deny_flicker(self):
+    def test_intro_outro_high_energy_allow_flicker(self):
+        # Intro/Outro no longer force-deny: at high energy they follow energy.
+        for energy in (0.73, 0.9):
+            got = match_clips(energy, library(), role="bg", n=10, tier="high",
+                              allow_flash=True, prefer_flash=False)
+            self.assertTrue(got)
+            self.assertIn(DYNAMIC_FLICKER,
+                          [t for c in got for t in c.all_tags()])
+            self.assertTrue({"f1", "f2"} <= {c.path for c in got})
+
+    def test_build_denies_flicker_at_high_energy(self):
         got = match_clips(0.9, library(), role="bg", n=10, tier="high",
                           allow_flash=False, prefer_flash=False)
         self.assertTrue(got)

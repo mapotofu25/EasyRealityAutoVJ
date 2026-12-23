@@ -1,26 +1,12 @@
 # -*- coding: utf-8 -*-
 """扫描前的代理检测：只读元数据，生成转码清单/原因/预计时间。"""
 import os
-import time
 
 from PySide6.QtCore import QThread, Signal
 
 import av
 
-FIT_W, FIT_H = 1920, 1080
-PX_1080 = FIT_W * FIT_H
-
-
-def _even(v):
-    return max(2, int(round(v)) // 2 * 2)
-
-
-def _target_size(w, h):
-    """超宽（>=2.2:1）保持原分辨率；其它等比缩到 1080p 内。"""
-    if w / float(h or 1) >= 2.2:
-        return int(w), int(h)
-    s = min(1.0, FIT_W / float(w or 1), FIT_H / float(h or 1))
-    return _even(w * s), _even(h * s)
+from proxy_policy import PX_1080, recommend_proxy
 
 
 def _alpha(it, pf):
@@ -64,6 +50,7 @@ def _meta(it):
             fps = 0.0
         m = {
             "codec": st.codec_context.name,
+            "frames": int(st.frames or 0),
             "pf": st.codec_context.pix_fmt or "",
             "w": int(st.width or 0),
             "h": int(st.height or 0),
@@ -88,87 +75,10 @@ def _classify(it):
         m = _meta(it)
     except Exception as e:                                     # noqa: BLE001
         return None, "无法探测：%s" % type(e).__name__
-    codec, pf = m["codec"], m["pf"]
-    w, h, dur = m["w"], m["h"], m["dur"]
-    if w <= 0 or h <= 0:
-        return None, "分辨率未知"
-    px = w * h
-    alpha = _alpha(it, pf)
-    target = None
-    reason = ""
-    category = ""
-
-    if codec == "dxv":
-        if "yuva" in pf:
-            alpha = True
-        if "yuv" in pf and "rgba" not in pf:
-            target = "prores" if alpha else "dxv"
-            category = "DXV-YUV 带 Alpha" if alpha else "DXV-YUV 格式"
-            reason = ("DXV-YUV 带 alpha：只能 CPU 软解，转 ProRes 保透明"
-                      if alpha else "DXV-YUV 只能 CPU 软解，转 DXV 走 GPU")
-        elif px > PX_1080 * 1.02:
-            target = "prores" if alpha else "dxv"
-            category = "4K 带 Alpha" if alpha else "4K 降 1080p"
-            reason = ("4K alpha：转 1080p ProRes 保透明"
-                      if alpha else "4K：降 1080p，降低磁盘码率")
-        elif w % 4 or h % 4:
-            # ★ 2026-11-12：GpuDxvPlayer 要求宽高是 4 的倍数；2048×858 /
-            #   1920×810 / 1920×1070 这类会被拒绝并退回 PyAV 软解。
-            #   转成 pad 到 4 倍数的 DXV（尺寸基本不变），重新走 GPU。
-            target = "prores" if alpha else "dxv"
-            category = "尺寸不是 4 的倍数（带 Alpha）" if alpha else "尺寸不是 4 的倍数"
-            reason = ("DXV 尺寸不是 4 的倍数，GPU 会退回 CPU；转 ProRes 保 alpha"
-                      if alpha else
-                      "DXV 尺寸不是 4 的倍数，GPU 会退回 CPU；pad 到 4 倍数走 GPU")
-        else:
-            return None, "1080p DXV 已走 GPU"
-    elif codec == "mjpeg":
-        if px > 1280 * 720 * 1.02:
-            target = "dxv"
-            category = "MJPEG 格式"
-            reason = "MJPEG 只能 CPU 解码，转 DXV 走 GPU"
-        else:
-            return None, "720p MJPEG 解码便宜"
-    elif codec == "qtrle":
-        return None, "qtrle 解码快，保留 alpha"
-    elif codec in ("h264", "hevc", "vp9", "av1"):
-        return None, "H.264/HEVC 可不转（NVDEC）"
-    else:
-        return None, "格式 %s 不在转码规则内" % (codec or "?")
-
-    # 超宽素材（>= 2.2:1）保持原分辨率：不做代理转码，只在扫描前提醒。
-    if target and w / float(h or 1) >= 2.2:
-        return None, "超宽素材：保持原分辨率，不转码"
-    if target:
-        tw, th = _target_size(w, h)
-        if target == "dxv" and (tw % 4 or th % 4):
-            tw = (int(tw) + 3) // 4 * 4
-            th = (int(th) + 3) // 4 * 4
-            reason += "（代理 %d×%d）" % (tw, th)
-        if target == "dxv":
-            speed = 0.70 if px > PX_1080 * 1.02 else 0.80
-        else:
-            speed = 0.31 if px > PX_1080 * 1.02 else 1.20
-        eta = dur / max(0.05, speed) + 0.4
-        out_mb = dur * (5.0 if target == "dxv" else 34.0)
-        return {
-            "item": it,
-            "path": it.path,
-            "codec": codec,
-            "pf": pf,
-            "w": w, "h": h,
-            "tw": tw, "th": th,
-            "dur": dur,
-            "fps": m["fps"],
-            "alpha": bool(alpha),
-            "excluded": bool(getattr(it, "excluded", False)),
-            "target": target,
-            "category": category,
-            "reason": reason,
-            "eta": eta,
-            "out_mb": out_mb,
-        }, ""
-    return None, ""
+    job, reason = recommend_proxy(m, _alpha(it, m["pf"]))
+    if job is not None:
+        job.update(item=it, path=it.path, excluded=bool(getattr(it, "excluded", False)))
+    return job, reason
 
 
 def build_plan(items, scope_label):

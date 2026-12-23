@@ -228,7 +228,7 @@ def export_package(state, root, document, output, *, mode, scratch, allow_incomp
             parts = split_state(state)
             selected = set(mapping)
             shared = {key: ({path: deepcopy(value) for path, value in values.items() if path in selected}
-                            if key in ("clip_tags", "clip_score", "clip_scanned", "clip_unverified", "music_meta") else deepcopy(values))
+                            if key in ("clip_tags", "clip_score", "clip_scanned", "clip_scan_version", "clip_unverified", "music_meta") else deepcopy(values))
                       for key, values in parts.shared.items()}
             project = {"format": PROJECT_FORMAT, "schema_version": PROJECT_VERSION,
                        "id": document["id"], "name": document.get("name", "Stage"),
@@ -382,7 +382,7 @@ def prepare_import(package_path, root, state, destination, *, scratch, allow_inc
     if missing and not allow_incomplete:
         raise MissingDependencies(missing)
     from project_store import read_project
-    document = read_project(destination / "show.eravjproject")
+    document = read_project(destination / "show.eravjproject", allow_legacy=True)
     project = remap(document["project"], mapping)
     incoming = remap(_json((destination / "analysis.json").read_bytes()), mapping)
     provenance = remap(_json((destination / "recognition/sources.json").read_bytes()), mapping)
@@ -392,6 +392,11 @@ def prepare_import(package_path, root, state, destination, *, scratch, allow_inc
     from data_schema import SHARED_KEYS, SHARED_CUE
     if set(incoming) - (SHARED_KEYS | {"cue"}) or set(incoming.get("cue", {})) - SHARED_CUE:
         raise ValueError("Analysis component contains local or stage settings")
+    # An older pack can replace tags at the same path without a scan label.
+    versions = parts.shared.get("clip_scan_version", {})
+    for key in ("clip_scanned", "clip_tags", "clip_score"):
+        for path in incoming.get(key, {}):
+            versions.pop(path, None)
     for key, value in incoming.items():
         if key in ("music_meta", "cue"):
             continue  # Recognition restores these only after resolving IDs and manual conflicts.

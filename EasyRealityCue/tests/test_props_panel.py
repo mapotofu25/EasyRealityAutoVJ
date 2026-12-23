@@ -254,6 +254,12 @@ def test_selection_semantics_item_vs_layer():
     p.set_selection(ly, it)
     p.refresh()
     assert p.lbl_blend.text() == LBL_BLEND_ITEM and p.lbl_op.text() == LBL_OP_ITEM
+    assert not p.sp_at.isHidden() and p.lbl_blend.isHidden()
+    p.categories.setCurrentIndex(1)
+    assert not p.cb_tin.isHidden() and p.sp_at.isHidden()
+    p.categories.setCurrentIndex(3)
+    assert not p.le_note.isHidden() and p.cb_tin.isHidden()
+    p.categories.setCurrentIndex(2)
     assert not p.lbl_blend.isHidden() and not p.lbl_op.isHidden(), "选中 ⇒ 两行回来"
     print("  ✓ 选中态语义：选中才显示并写 item；未选中两行隐藏且不写 layer（2026-10-22 决定）")
 

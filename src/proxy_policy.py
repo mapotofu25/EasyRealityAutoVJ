@@ -1,0 +1,202 @@
+"""代理规则入口。推荐格式不授予覆盖权限。
+
+proxy_plan 读取元数据后调用 recommend_proxy。用户选择转码后，proxy_convert
+在写入前通过 may_replace 判断原片归属和占用。旧项目没有引用标识时沿用路径判断。
+"""
+import os
+import re
+
+
+def inside_library(path, root):
+    if not path or not root:
+        return False
+    try:
+        source, folder = (os.path.normcase(os.path.realpath(os.path.abspath(x)))
+                          for x in (path, root))
+        return source != folder and os.path.commonpath((source, folder)) == folder
+    except (ValueError, OSError, TypeError):
+        return False
+
+
+def may_replace(item, path, root, in_use):
+    """Missing historical ownership uses location. Explicit links always win."""
+    return (not getattr(item, "_reference_only", False)
+            and inside_library(path, root)
+            and not os.path.islink(path)
+            and not in_use(path))
+
+
+def _path_key(path):
+    # Lexical only: startup must not probe thousands of offline/network files.
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _external_proxy(path):
+    # Older releases marked out-of-library originals only in the proxy name.
+    # An ordinary in-library proxy could instead mean "busy while encoding".
+    if not isinstance(path, str):
+        return False
+    parts = path.replace("\\", "/").lower().rsplit("/", 3)
+    return (len(parts) >= 3 and parts[-3:-1] == ["已转码", "external"]
+            and re.fullmatch(r"[0-9a-f]{8}_.+\.mov", parts[-1]) is not None)
+
+
+def _references(data):
+    rows = data.get("proxy_meta")
+    paths = data.get("proxy_paths")
+    rows = rows if isinstance(rows, dict) else {}
+    protected = {_path_key(path) for path, row in rows.items()
+                 if isinstance(row, dict) and str(row.get("reference_only")).lower() in ("true", "1")}
+    if isinstance(paths, dict):
+        for path, proxy in paths.items():
+            row = rows.get(path)
+            managed = isinstance(row, dict) and row.get("reference_only") is False
+            if not managed and _external_proxy(proxy):
+                protected.add(_path_key(path))
+    return protected
+
+
+def _mark_source(data, path, reference):
+    rows = data.get("proxy_meta")
+    if not isinstance(rows, dict):
+        rows = data["proxy_meta"] = {}
+    if not isinstance(rows.get(path), dict):
+        rows[path] = {}
+    rows[path]["reference_only"] = reference
+
+
+def remember_import(data, item):
+    """Explicit import decisions override stale historical proxy hints."""
+    paths = data.get("proxy_paths")
+    rows = data.get("proxy_meta")
+    if getattr(item, "_reference_only", False):
+        _mark_source(data, item.path, True)
+    elif isinstance(paths, dict) and _external_proxy(paths.get(item.path)):
+        _mark_source(data, item.path, False)
+    elif isinstance(rows, dict) and isinstance(rows.get(item.path), dict):
+        rows[item.path].pop("reference_only", None)
+
+
+def restore_imports(data, library):
+    protected = _references(data)
+    if protected:
+        for path, item in library.items():
+            if _path_key(path) in protected:
+                item._reference_only = True
+
+
+def remap_imports(data, mapping):
+    """Follow resolved source paths without losing a link on key collisions."""
+    moves = {_path_key(old): new for old, new in mapping.items()}
+    protected = _references(data)
+    for key in ("proxy_paths", "proxy_meta"):
+        rows = data.get(key)
+        if not isinstance(rows, dict):
+            continue
+        for path, value in list(rows.items()):
+            target = moves.get(_path_key(path))
+            if target and target != path:
+                # A proxy already attached to the new path takes precedence.
+                rows.setdefault(target, value)
+                del rows[path]
+    for old, target in moves.items():
+        if old in protected or _path_key(target) in protected:
+            _mark_source(data, target, True)
+
+
+FIT_W, FIT_H = 1920, 1080
+PX_1080 = FIT_W * FIT_H
+
+
+def _even(v):
+    return max(2, int(round(v)) // 2 * 2)
+
+
+def _target_size(w, h):
+    s = min(1.0, FIT_W / float(w or 1), FIT_H / float(h or 1))
+    return _even(w * s), _even(h * s)
+
+
+def recommend_proxy(m, alpha):
+    """只根据媒体属性选择输出格式。已有代理由调用方检查。"""
+    codec, pf = m["codec"], m["pf"]
+    w, h, dur = m["w"], m["h"], m["dur"]
+    if w <= 0 or h <= 0:
+        return None, "分辨率未知"
+    px = w * h
+    if w / h >= 2.2:
+        return None, "超宽素材：保持原分辨率，不转码"
+
+    # UHD and DCI 4K also need a proxy option on hardware-decodable sources.
+    # Classify by source dimensions before the codec-specific shortcuts.
+    uhd = max(w, h) >= 3840 and min(w, h) >= 2160
+    if uhd:
+        alpha = alpha or pf.startswith(("yuva", "gbrap", "argb", "bgra", "ya"))
+        target = "prores" if alpha else "dxv"
+        category = "4K 带 Alpha" if alpha else "4K 降 1080p"
+        reason = "转为 1080p，降低播放解码负担。转码文件可能比原片大。"
+    elif codec == "dxv":
+        if "yuva" in pf:
+            alpha = True
+        if "yuv" in pf and "rgba" not in pf:
+            target = "prores" if alpha else "dxv"
+            category = "DXV-YUV 带 Alpha" if alpha else "DXV-YUV 格式"
+            reason = ("DXV-YUV 带 alpha：只能 CPU 软解，转 ProRes 保透明"
+                      if alpha else "DXV-YUV 只能 CPU 软解，转 DXV 走 GPU")
+        elif px > PX_1080 * 1.02:
+            target = "prores" if alpha else "dxv"
+            category = "高分辨率 DXV 带 Alpha" if alpha else "高分辨率 DXV 降 1080p"
+            reason = ("转 1080p ProRes 保透明"
+                      if alpha else "降至 1080p，降低磁盘码率")
+        elif w % 4 or h % 4:
+            # ★ 2026-11-12：GpuDxvPlayer 要求宽高是 4 的倍数；2048×858 /
+            #   1920×810 / 1920×1070 这类会被拒绝并退回 PyAV 软解。
+            #   转成 pad 到 4 倍数的 DXV（尺寸基本不变），重新走 GPU。
+            target = "prores" if alpha else "dxv"
+            category = "尺寸不是 4 的倍数（带 Alpha）" if alpha else "尺寸不是 4 的倍数"
+            reason = ("DXV 尺寸不是 4 的倍数，GPU 会退回 CPU；转 ProRes 保 alpha"
+                      if alpha else
+                      "DXV 尺寸不是 4 的倍数，GPU 会退回 CPU；pad 到 4 倍数走 GPU")
+        else:
+            return None, "1080p DXV 已走 GPU"
+    elif codec == "mjpeg":
+        if px > 1280 * 720 * 1.02:
+            target = "dxv"
+            category = "MJPEG 格式"
+            reason = "MJPEG 只能 CPU 解码，转 DXV 走 GPU"
+        else:
+            return None, "720p MJPEG 解码便宜"
+    elif codec == "qtrle":
+        return None, "qtrle 解码快，保留 alpha"
+    elif codec in ("h264", "hevc", "vp9", "av1"):
+        return None, "H.264/HEVC 可不转（NVDEC）"
+    else:
+        return None, "格式 %s 不在转码规则内" % (codec or "?")
+
+    tw, th = _target_size(w, h)
+    if target == "dxv" and (tw % 4 or th % 4):
+        tw = (int(tw) + 3) // 4 * 4
+        th = (int(th) + 3) // 4 * 4
+        reason += "（代理 %d×%d）" % (tw, th)
+    if target == "dxv":
+        speed = 0.70 if px > PX_1080 * 1.02 else 0.80
+    else:
+        speed = 0.31 if px > PX_1080 * 1.02 else 1.20
+    eta = dur / max(0.05, speed) + 0.4
+    out_mb = dur * (5.0 if target == "dxv" else 34.0)
+    return {
+        "uhd": uhd,
+        "source_frames": m.get("frames", 0),
+        "codec": codec,
+        "pf": pf,
+        "w": w, "h": h,
+        "tw": tw, "th": th,
+        "dur": dur,
+        "fps": m["fps"],
+        "alpha": bool(alpha),
+        "target": target,
+        "category": category,
+        "reason": reason,
+        "eta": eta,
+        "out_mb": out_mb,
+    }, ""

@@ -32,6 +32,8 @@ r"""波形标记控件（Qt，共享给 ERLIB）—— 在波形上标 BPM / 八
 """
 from __future__ import annotations
 
+import re
+
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QBrush, QColor, QFont, QLinearGradient, QPainter,
                            QPainterPath, QPen)
@@ -126,6 +128,15 @@ def grid_times_range(anchor, beat_len, t_start, t_end):
             yield k, t
         t += bl
         k += 1
+
+
+def section_label(name):
+    """Normalize standard display labels only, leaving the library record intact."""
+    match = re.fullmatch(r"(build[ -]?up|build|drop|jump)( [0-9]+)?", name, re.I)
+    if not match:
+        return name
+    title = "Build Up" if match[1].lower().startswith("build") else "Drop"
+    return title + (match[2] or "")
 
 
 class WaveformMarkWidget(QWidget):
@@ -670,11 +681,14 @@ class WaveformMarkWidget(QWidget):
                 _f.setPointSizeF(8.0)
                 _f.setBold(True)
                 p.setFont(_f)
-                p.drawText(QRectF(max(0.0, _bx0) + 4.0, plot_top + 3.0,
-                                  max(40.0, _bx1 - _bx0 - 8.0), 15.0),
+                from i18n import Tf
+                caption = (Tf("Build Up 演出 · {}拍（点击确定）", _bb) if _is_preview
+                           else Tf("Build Up 演出 · {}拍", _bb))
+                caption_w = p.fontMetrics().horizontalAdvance(caption) + 6
+                caption_x = max(0., min(_bx0 + 4., self.width() - caption_w))
+                p.drawText(QRectF(caption_x, plot_top + 3., caption_w, 15.),
                            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                           ("BUILD UP %d拍" % _bb) if not _is_preview else
-                           ("BUILD UP %d拍（点击确定）" % _bb))
+                           caption)
 
         # ---- 3a) 能量段落带（用户 2026-10-29：「标在波形图下方」）----
         #   从"叠在波形上的半透明染色"改成**波形下方的独立条带**，因为它能多表达一层：
@@ -741,10 +755,10 @@ class WaveformMarkWidget(QWidget):
                 # 文字：>92px 写「段名 0.96」，46~92px 写「短名 0.96」，
                 # 28~46px 只写短名，窄段保留能量数字/4拍提示。
                 _short = {"intro": "Intro", "outro": "Outro", "groove": "Groove",
-                          "build": "Build", "drop": "Drop", "breakdown": "Break",
+                          "build": "Build Up", "drop": "Drop", "jump": "Drop", "breakdown": "Breakdown",
                           "break": "Break", "verse": "Verse", "chorus": "Chorus"}
                 _abbr = {"intro": "In", "outro": "Out", "groove": "Gr",
-                         "build": "Bu", "drop": "Dr", "breakdown": "Bk",
+                         "build": "Bu", "drop": "Dr", "breakdown": "Bd",
                          "break": "Bk", "verse": "Ve", "chorus": "Ch"}
                 _sn = _short.get(str(_s.get("type") or ""), "")
                 _ab = _abbr.get(str(_s.get("type") or ""), _sn)
@@ -769,11 +783,12 @@ class WaveformMarkWidget(QWidget):
                                txt)
 
                 if _bw >= 46.0:
-                    _nm = str(_s.get("name") or "")
+                    _nm = section_label(str(_s.get("name") or ""))
                     if _bw >= 92.0 and _nm:
                         _txt = "%s %.2f" % (_nm, _e)
                     elif _sn:
-                        _txt = "%s %.2f" % (_sn, _e)
+                        _label = _ab if _bw < 92.0 and len(_sn) > 6 else _sn
+                        _txt = "%s %.2f" % (_label, _e)
                     else:
                         _txt = "%.2f" % _e
                     _tag(QRectF(_x0 + 3.0, _ty - 11.0, _bw - 5.0, 12.0), _txt, 7.5)

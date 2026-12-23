@@ -89,7 +89,8 @@ def scan():
             continue
         path = os.path.join(SRC, fn)
         try:
-            src = open(path, encoding="utf-8").read()
+            with open(path, encoding="utf-8-sig") as source:
+                src = source.read()
             tree = ast.parse(src)
         except Exception as e:                                        # noqa: BLE001
             print("  （跳过 %s：%s）" % (fn, e))

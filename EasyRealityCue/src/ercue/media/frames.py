@@ -98,7 +98,7 @@ RETRY_SEC = 2.0
 #   PLAY_REUSE_BACK_SEC —— 目标落在"当前帧"往前这么多秒内时，**复用当前帧**
 #                        （同一位置重复取帧不跳帧：音频停住时画面必须停住）。
 #   ★ 单次 `frame_play` 的**顺序解码上限**（没有上限时"一次前进接近 1 秒"会顺序解上百帧
-#     并逐帧 to_ndarray，实测 1080p DXV **P95 = 211 ms** ⇒ 预览主线程被卡住＝用户报的"卡顿"）。
+#
 #     · 前进路径（播放时补帧）：帧数 + 时间双上限，超了就用"最近帧"顶着、下一拍继续追；
 #     · 定位路径（回退 / 大跳 / 拖动 scrub）：要**尽量精确**到目标（一次性），只设时间上限。
 PLAY_FWD_MAX_SEC = 1.0
@@ -131,7 +131,7 @@ DECODE_THREAD_COUNT = 2
 #       对"桌面预览"可接受；超了 LRU 逐出。
 #   · POOL_HOT_SEC     —— "热"判据：最近这么多秒内被取过帧的解码器**不许逐出**。
 #       ★ 为什么需要它：池满且**所有解码器都在用**时（如"同素材 5 层"），若还按 LRU 硬逐出，
-#         就会"每拍逐出→下一拍再重建"——**重建比共用贵得多**（实测 5 层异入点从 12 fps 掉到 4 fps！）。
+#
 #         正确做法是**退化为"共用"**（多个 lane 别名到同一个 `_Source`）：画面照样正确，
 #         只是回到"一起 seek"的老代价（~12 fps），但**绝不重建、绝不越界**。
 #         只有"确实冷掉"（composition 变了、这一层不再取帧）的解码器才关闭、把内存还回去。
@@ -401,7 +401,7 @@ class CueFrameSource:
             return None
 
         # ★ A6：开启多线程解码（**必须在首次解码前**设，装到 codec context 上）。
-        #   DXV 默认 `SLICE`（实测 4K 解码 p50 7.6ms）→ 设 `AUTO`（FRAME|SLICE）后 p50 3.6ms。
+        #
         #   ★ `thread_count` 必须**绑定**（见常量处说明）：按核数自动会在"每拍多次 seek"时
         #      flush/重建线程池、反而慢 4 倍。设不上也不影响取帧（退化为容器默认）。
         if DECODE_THREAD_TYPE:
@@ -605,10 +605,13 @@ class CueFrameSource:
         frames = src.gif_frames
         if not frames:
             return self._exact_locked(src, target, out_size)
+        # PTS 是本帧的起点。在下帧开始前一直显示当前帧，兼容不等时长。
+        current = frames[0][1]
         for pts, fr in frames:
-            if pts + 1e-6 >= target:
-                return _frame_to_bgra(fr, out_size, src)
-        return _frame_to_bgra(frames[-1][1], out_size, src)
+            if pts > target + 1e-6:
+                break
+            current = fr
+        return _frame_to_bgra(current, out_size, src)
 
     def _exact_locked(self, src: "_Source", target: float, out_size=None):
         """已持锁的精确取帧（GIF 专用；等价 `frame_exact` 的核心）。"""
@@ -625,10 +628,8 @@ class CueFrameSource:
                     src.cur_pts, src.cur_frame, src.cur_size = None, None, None
                     return _frame_to_bgra(fr, out_size, src)
                 p = float(fr.pts) * tb
-                if p + eps >= target:
-                    arr = _frame_to_bgra(fr, out_size, src)
-                    src.cur_pts, src.cur_frame, src.cur_size = p, arr, out_size
-                    return arr
+                if p > target + eps:
+                    return _frame_to_bgra(last if last is not None else fr, out_size, src)
                 last = fr
             # 末帧区间（GIF 常见：末帧显示到一轮结束）
             if last is not None:
@@ -702,15 +703,8 @@ class CueFrameSource:
             if src.is_image:
                 return self._static_frame(src, out_size)
 
-            # ★ 需求4：GIF 环绕 —— 对播放位置按"一轮时长"取模 ⇒ 时间轴多长就循环多久。
-            #   ⚠ 只对 `loop_dur` 非 None（= GIF 且成功取到时长）生效；普通视频/图片此分支不触发。
-            #   ⚠ 配套约定（`probe.is_gif` 文档）：GIF 片段**不设 `src_out`** ——
-            #     否则模型侧"到出点即冻结"会先一步定住，环绕就到不了。
             if src.loop_dur:
-                try:
-                    sec = float(sec) % src.loop_dur
-                except Exception:                   # noqa: BLE001
-                    pass
+                return self._gif_frame(src, float(sec) % src.loop_dur, out_size)
 
             if not self._seek(src, sec):
                 # 拿不到 time_base / seek 失败：退回顺序取首帧（不动退避记录）

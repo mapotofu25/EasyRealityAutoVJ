@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """节拍网格（Beat Grid）：BPM / 锚点 / 八拍乐句相位。
 
 ★ 设计前提（用户 2026-09-27 明确的硬约束：**一切为实时演出服务**）：
@@ -76,7 +76,7 @@ BAND_EDGES = ((40.0, 80.0), (80.0, 160.0), (160.0, 320.0), (320.0, 640.0),
 #     210 ⇒ 老曲库 51/59、新目录 13/17，合计 64/76   ← 老曲库**一首都没退化**
 #   原因：东方同人 / Hardcore / Frenchcore 的主体在 200~210，旧上界把它们整族
 #   挡在区间外 ⇒ `pick_bpm` 退化成 top-1（往往是半速 100），
-#   实测 10 昏樹海 / 11 緋魔殞罪 / 3 Time Massacre / 9 Oblivious 全是这个病症。
+#
 #   ⚠ 再往上扩（220）会开始引入伪峰：200→220 那几档合计掉到 63/76。
 #   ⚠ 下界 110 不动：降到 100 会让"200 BPM 的曲子被判成 100"复辟（合计 61/76）。
 #   ⚠⚠ 编排端 `EasyRealityCue/src/ercue/model/bpm_core.py` 有同一行，**待同步**
@@ -136,17 +136,22 @@ def resample(mono, sr0, sr_target=SR_TARGET):
     n_out = int(len(mono) * sr_target / sr0)
     if n_out <= 1:
         return mono, sr0
-    # ★★ 2026-10-29 真机抓到（<曲库目录>\新建文件夹\11 緋魔殞罪 466 秒 FLAC 直接崩）：
+    # ★★ 2026-10-29 真机抓到（<曲库目录>\新建文件夹\11 示例曲目 466 秒 FLAC 直接崩）：
     #   `idx` 原来 `.astype(np.float32)`，而 float32 在 2^24(16777216) 以上最小间隔是 **2**，
     #   最后一个采样点 22367999 被舍入成 **22368000** ⇒ `i0` 越界 1 个 ⇒ IndexError。
     #   触发条件：48kHz 下长度 > ≈350 秒（= 16777216/48000），短曲永远测不出来。
     #   ⇒ 索引用 **float64** 算，并且显式 clip（linspace 的端点浮点误差也不该靠运气）。
     _n = int(len(mono))
-    idx = np.linspace(0.0, float(_n - 1), n_out)          # float64
-    i0 = np.clip(np.floor(idx), 0, _n - 1).astype(np.int64)
-    i1 = np.minimum(i0 + 1, _n - 1)
-    frac = (idx - i0).astype(np.float32)
-    out = mono[i0] * (1.0 - frac) + mono[i1] * frac
+    out = np.empty(n_out, dtype=np.float32)
+    for start in range(0, n_out, 262144):
+        end = min(start+262144, n_out)
+        idx = np.arange(start, end, dtype=np.float64) * ((_n-1)/(n_out-1))
+        if end == n_out:
+            idx[-1] = _n-1
+        i0 = idx.astype(np.int64)
+        i1 = np.minimum(i0 + 1, _n - 1)
+        frac = (idx - i0).astype(np.float32)
+        out[start:end] = mono[i0]*(1.0-frac) + mono[i1]*frac
     return np.ascontiguousarray(out, dtype=np.float32), sr_target
 
 
@@ -161,6 +166,22 @@ def load_mono(path, maxsec=240.0, sr_target=SR_TARGET):
 
 def features(mono, sr, hop=HOP, win=WIN):
     """分块 STFT → 频带能量 / 对数谱通量 / 低频谱质心。"""
+    # One overlapping frame supplies the previous spectrum for flux.
+    count = 1 + (len(mono)-win)//hop
+    if count > 2048:
+        output = {}
+        for start in range(0, count, 2047):
+            left, end = max(0, start-1), min(start+2047, count)
+            chunk = features(mono[left*hop:(end-1)*hop+win], sr, hop, win)
+            if not output:
+                output.update(dt=chunk["dt"], nf=count, sr=sr, freqs=chunk["freqs"])
+            for key, values in chunk.items():
+                if key in ("dt", "nf", "sr", "freqs"):
+                    continue
+                if key not in output:
+                    output[key] = np.empty((count, *values.shape[1:]), values.dtype)
+                output[key][start:end] = values[start-left:]
+        return output
     w = np.hanning(win).astype(np.float32)
     n = len(mono)
     if n < win:
@@ -513,7 +534,7 @@ def _seg_local_bpm(t, e, t0, t1, lo=BPM_MIN, hi=BPM_MAX):
     return best_b
 
 
-def detect_segments(mono, sr, f, env, bpm0, anchor0, enable=None):
+def detect_segments(mono, sr, f, env, bpm0, anchor0, enable=None, *, hi=BPM_MAX):
     """**多 BPM 段检测**（用户 2026-10-28 问「一首歌有多个 BPM 段怎么办」）。
 
     返回 `[{"t0","t1","bpm","beat_len","anchor"}, …]`；判定为恒速 ⇒ 返回 `[]`
@@ -539,10 +560,10 @@ def detect_segments(mono, sr, f, env, bpm0, anchor0, enable=None):
         return []
     if bpm0 <= 0:
         return []
-    return _detect_segments_impl(mono, sr, f, env, bpm0, float(anchor0 or 0.0))
+    return _detect_segments_impl(mono, sr, f, env, bpm0, float(anchor0 or 0.0), hi=hi)
 
 
-def _detect_segments_impl(mono, sr, f, env, bpm0, an0):
+def _detect_segments_impl(mono, sr, f, env, bpm0, an0, *, hi=BPM_MAX):
     dt = f["dt"]
     t = (np.arange(env.shape[0]) * dt).astype(np.float64)
     e = env.astype(np.float64)
@@ -581,7 +602,7 @@ def _detect_segments_impl(mono, sr, f, env, bpm0, an0):
     t = (np.arange(env2.shape[0]) * dt).astype(np.float64)
     e = env2.astype(np.float64)
     dur = float(t[-1])
-    peaks = scan_bpm(f2, env2)
+    peaks = scan_bpm(f2, env2, hi=hi)
     bpm0, _ = pick_bpm(peaks)
     if bpm0 <= 0:
         return []
@@ -609,7 +630,7 @@ def _detect_segments_impl(mono, sr, f, env, bpm0, an0):
         w[3], w[4] = bpm0, hr
         if en < SEG_LOW_ENERGY * med or hr >= SEG_BAD_HIT:
             continue
-        lb = _seg_local_bpm(t, e, w0, w1)
+        lb = _seg_local_bpm(t, e, w0, w1, hi=hi)
         if lb <= 0:
             continue
         lb = min([lb, lb / 2.0, lb * 2.0], key=lambda x: abs(x - bpm0))
@@ -634,7 +655,7 @@ def _detect_segments_impl(mono, sr, f, env, bpm0, an0):
             segs.append({"t0": w[0], "t1": w[1], "bpm": b})
     # 段内用整段重新估 BPM（逐窗值噪声大）
     for s in segs:
-        lb = _seg_local_bpm(t, e, s["t0"], s["t1"])
+        lb = _seg_local_bpm(t, e, s["t0"], s["t1"], hi=hi)
         if lb > 0:
             s["bpm"] = lb
     # 相邻同 BPM 合并
@@ -903,7 +924,7 @@ def phrase_phase(f, anchor, period, maxsec=None, nbeat=8, slots=None):
 # --------------------------------------------------------------------------
 # 倍速消歧 / 多窗投票（2026-10-28）
 # --------------------------------------------------------------------------
-# 背景：拿 VDJ 的网格当标准答案实测 50 首，纯自算是 **BPM 46/50、小节相位 41/50、
+#
 #   乐句相位 36/50**。BPM 那 4 个错里有 2 个是 **2× 错**（99.95→199.73、87.5→175.12）——
 #   不是算不出，是「半速/倍速」这对孪生解里挑错了。
 # 判据：真拍上每一拍都有 kick；被估成 2× 时，**奇数拍槽会明显空**
@@ -1172,7 +1193,7 @@ def analyze_track(path, maxsec=180.0, anchor_hint=None, bpm_hint=None, do_scan=T
 
 
 def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
-                   out_feats=None):
+                   out_feats=None, dj2106=False):
     """从**已解码**的单声道信号分析 → {bpm, anchor, phrase, contrast, peaks, …}。
 
     - `bpm_hint` / `anchor_hint` 给定时（例如来自 VDJ），用它们做基准；
@@ -1184,14 +1205,14 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     env = onset_env(f, "mix")
     # ★ 2026-10-30（扫描提速）：把这份 STFT 结果**交出去**，让曲库扫描的能量分段
     #   直接复用 —— 它本来要 `resample + features` 再算一遍**完全相同**的东西
-    #   （实测 297 秒的歌白花 0.45s/首：resample 0.20 + features 0.25）。
+    #
     #   ⚠ 只读不写：本函数与 `detect_segments` 都只读 `f`，调用方拿到后同样只读。
     if isinstance(out_feats, dict):
         out_feats["f"] = f
         out_feats["dur"] = dur
 
     # ★ Beat This!（本地神经网络）补位：**只在没有 VDJ 提示时**用。
-    #   它解决的是"哪一拍是小节头"（我们自算的 `phase_of` 实测 21 首全错、偏 1~2 拍），
+    #
     #   而"两个小节里哪一个是乐句头"那 1 bit 仍交给下面的 `phrase_phase` 判。
     #   实测（2026-09-28，21 首）：小节相位 21/21 判对；窗口 60 秒 → 约 1.9 秒/首。
     #   不可用时（模型缺失 / onnxruntime 异常）静默退回原路径，绝不影响扫描。
@@ -1214,16 +1235,16 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     #   所以：BPM 以**扫描**为主；Beat This 只负责它真正擅长的「哪一拍是小节头」。
     #   ⚠ 但仍保留"扫描不可信时听 Beat This"的退路（两者折叠分数差得多时）。
     if bt_used:
-        peaks = scan_bpm(f, env, topk=8)
+        peaks = scan_bpm(f, env, hi=220.0 if dj2106 else BPM_MAX, topk=3 if dj2106 else 8)
         bpm_auto, _ = pick_bpm(peaks)
     elif (do_scan and not bt_used) or not bpm_hint:
-        peaks = scan_bpm(f, env, topk=8)
+        peaks = scan_bpm(f, env, hi=220.0 if dj2106 else BPM_MAX, topk=3 if dj2106 else 8)
         bpm_auto, _ = pick_bpm(peaks)
     else:
         peaks, bpm_auto = [], (float(bpm_hint) if bpm_hint else 0.0)
 
     _fast_meta = {}
-    fast_bpm = fast_feature_bpm(f, peaks, meta=_fast_meta) if peaks else 0.0
+    fast_bpm = fast_feature_bpm(f, peaks, meta=_fast_meta) if peaks and not dj2106 else 0.0
     if fast_bpm:
         bpm_auto = fast_bpm
     bpm = float(bpm_hint) if bpm_hint else bpm_auto
@@ -1233,9 +1254,9 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     #   ① 同族（两者只差 2^n，含完全相等）⇒ 用扫描的
     #      `pick_bpm` 已经用「先验区间 [110,210] + 0.7×最高分」把半速歧义定完了，
     #      Beat This 再翻倍/砍半只会把它改坏。实测（`tools/_eval_bpm_pick.py`）：
-    #        · 11 緋魔殞罪 bt=100.02 / 扫描 200.00 ⇒ 旧逻辑保留 bt ⇒ 半速错
+    #        · 11 示例曲目 bt=100.02 / 扫描 200.00 ⇒ 旧逻辑保留 bt ⇒ 半速错
     #        · 2 Mare Merum bt=74.02 / 扫描 148.00 ⇒ 同上
-    #        · 9 Oblivious bt=98.67 / 扫描 199.95 ⇒ 同上
+    #        · 9 示例曲目 bt=98.67 / 扫描 199.95 ⇒ 同上
     #      这一族错误在新目录里占 5 首，是"200 BPM 全成 100"的主因。
     #   ② 跨族（连 2^n 都凑不上）⇒ 两者是**不同的节奏假设**，用
     #      `tempo_fit_score`（前 1/3 段拟合相位、测所有段每拍命中率）仲裁：
@@ -1417,7 +1438,7 @@ def analyze_signal(mono, sr, anchor_hint=None, bpm_hint=None, do_scan=True,
     #   只有「全曲 BPM 逐窗对不上」时才会重算高帧率并真的分段。
     segs = []
     try:
-        segs = detect_segments(mono, sr, f, env, bpm, anchor)
+        segs = detect_segments(mono, sr, f, env, bpm, anchor, hi=220.0 if dj2106 else BPM_MAX)
     except Exception:                                        # noqa: BLE001
         segs = []
 
@@ -1685,7 +1706,7 @@ def _file_duration(path):
 # ==========================================================================
 # 6. 统一入口
 # ==========================================================================
-def _assemble(mono, sr, e, dur, do_scan=None, allow_local=True, out_feats=None):
+def _assemble(mono, sr, e, dur, do_scan=None, allow_local=True, out_feats=None, dj2106=False):
     """把已重采样好的 mono 组装成 grid dict（compute_grid / grid_from_signal 共用）。"""
     if not isinstance(mono, np.ndarray) or mono.size < sr:      # 太短，放弃
         return None
@@ -1702,7 +1723,7 @@ def _assemble(mono, sr, e, dur, do_scan=None, allow_local=True, out_feats=None):
     try:
         # ⚠ 2026-10-28：库扫描**不用**多窗投票（实测更差，见 analyze_track 注释）。
         a = analyze_signal(mono, sr, anchor_hint=anchor_hint, bpm_hint=bpm_hint,
-                           do_scan=do_scan, out_feats=out_feats)
+                           do_scan=do_scan, out_feats=out_feats, dj2106=dj2106)
     except Exception as ex:            # noqa: BLE001
         if e:                          # 分析失败但有 VDJ 数据 → 至少给网格
             return {"bpm": e["bpm"], "beat_len": e["beat_len"], "anchor": e["anchor"],
@@ -1721,7 +1742,7 @@ def _assemble(mono, sr, e, dur, do_scan=None, allow_local=True, out_feats=None):
     if e:
         conf = min(1.0, conf + 0.25)
     elif a.get("bt"):
-        # Beat This 的小节头实测 21/21 对（偏置 ≤0.25 拍）⇒ 给足置信度，
+        #
         # 让 ui_main 的 `conf>=0.6` 二次保险能过。⚠ 它只保证"小节头"，
         # 那 1 bit（0/4）仍来自 phrase_phase（对比度低时由用户手动翻转）。
         conf = max(conf, 0.85)
@@ -1805,7 +1826,7 @@ def _accent_phase_offset(f, anchor, period, dur=0.0):
 
 
 def grid_from_signal(mono, sr, vdj=None, path="", maxsec=GRID_MAXSEC, dur=None,
-                     allow_local=True, do_scan=None, use_vdj=True, out_feats=None):
+                     allow_local=True, do_scan=None, use_vdj=True, out_feats=None, dj2106=False):
     """从**已解码**的单声道整曲信号算网格。
 
     ★ 曲库扫描时用它：扫描已经为指纹解码过一次，这里直接复用，省掉第二次读盘
@@ -1828,7 +1849,7 @@ def grid_from_signal(mono, sr, vdj=None, path="", maxsec=GRID_MAXSEC, dur=None,
     sig = np.ascontiguousarray(mono[:n], dtype=np.float32)
     sig, sr2 = resample(sig, sr, SR_TARGET)
     g = _assemble(sig, sr2, e, dur, do_scan=do_scan, allow_local=allow_local,
-                  out_feats=out_feats)
+                  out_feats=out_feats, dj2106=dj2106)
     # 2026-11-18（用户要求）：去掉相位校准表，八拍相位只由算法决定。
     return g
 

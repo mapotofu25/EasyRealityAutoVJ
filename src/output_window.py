@@ -169,6 +169,8 @@ class OutputWindow(QWidget):
         self._win_geom = None   # 最近一次窗口模式的几何（退出全屏时还原用）
         self._borderless_full = False   # 无边框全屏窗口模式（Resolume 风格）
         self._drag_pos = None   # 无边框窗口拖拽用
+        # 输出窗是独立顶层窗，关掉它不能连带退出主程序。
+        self.setAttribute(Qt.WA_QuitOnClose, False)
 
         # 尺寸永远按设置里的输出分辨率（用户选 1080p 就按 1080p 建窗口）；
         # 上次记忆的几何只拿来恢复**位置**——以前连尺寸一起套用，
@@ -184,7 +186,7 @@ class OutputWindow(QWidget):
             self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
 
         # ---- 画面子控件：按缩放倍率自动选择 CPU / GPU ----
-        # 1:1 或小幅缩放时用 CPU（1280x720 输出实测 0.08~0.2ms/帧，比上传
+        #
         # GPU 纹理更稳，也能绕开某些虚拟显示器/采集卡驱动的 OpenGL 卡顿）；
         # 只有真正需要放大（例如 720p 画布全屏到 1080p/4K）才启用 GPU。
         self._layout = QVBoxLayout(self)
@@ -195,24 +197,11 @@ class OutputWindow(QWidget):
         self._cpu_view.aspect_lock = self.aspect_lock
         self._layout.addWidget(self._cpu_view)
         self._view = self._cpu_view
-        self._gpu_enabled = bool(self.cfg["output"].get("gpu_display", True))
-        if (QOpenGLWidget is not None and self._gpu_enabled
-                and _GLTextureView is not None):
+        if QOpenGLWidget is not None and _GLTextureView is not None:
             try:
-                # ★ 2026-11-25：绑定「GPU 加速」开关（perf.gpu_decode）。
-                #   开：多路输出/放大用新纹理视图；关：保持原 _GLView/CPU。
-                #   `AUTOVJ_GL_VIEW=1` 仍可用于强制实验验证。
-                import os as _os
-                _gpu_on = True
-                try:
-                    _gpu_on = bool((self.cfg.get("perf") or {}).get(
-                        "gpu_decode", True))
-                except Exception:                          # noqa: BLE001
-                    _gpu_on = True
-                _ViewCls = (_GLTextureView
-                            if (_gpu_on or str(_os.environ.get("AUTOVJ_GL_VIEW", "")) == "1")
-                            else _GLView)
-                self._gl_view = _ViewCls(self)
+                # 所有 GPU 显示统一跟随「GPU 加速」开关（perf.gpu_decode）；
+                # 关掉时 _want_gpu 返回 False，实际只用 CPU 视图。
+                self._gl_view = _GLTextureView(self)
                 self._gl_view.aspect_lock = self.aspect_lock
                 self._gl_view.hide()
                 self._layout.addWidget(self._gl_view)
@@ -229,8 +218,12 @@ class OutputWindow(QWidget):
 
     def set_frame(self, img: QImage, lut=None, flash=0.0):
         self._img = img
+        try:
+            gpu_on = bool((self.cfg["perf"] or {}).get("gpu_decode", True))
+        except Exception:                                      # noqa: BLE001
+            gpu_on = True
         key = (img.width(), img.height(), self.width(), self.height(),
-               self.aspect_lock, bool(getattr(self, "_force_gl", False)))
+               self.aspect_lock, bool(getattr(self, "_force_gl", False)), gpu_on)
         if key != self._backend_key:
             self._backend_key = key
             self._sync_view_backend()
@@ -281,7 +274,11 @@ class OutputWindow(QWidget):
 
     def _want_gpu(self):
         """只在真正需要放大时用 GPU（1:1 输出 CPU 更稳，且成本可忽略）。"""
-        if not self._gpu_enabled or self._gl_view is None or self._img is None:
+        try:
+            gpu_on = bool((self.cfg["perf"] or {}).get("gpu_decode", True))
+        except Exception:                                      # noqa: BLE001
+            gpu_on = True
+        if not gpu_on or self._gl_view is None or self._img is None:
             return False
         # ★ 2026-11-25（两块屏都要 30fps）：≥2 个输出窗口时强制 GPU 视图。
         #   真机 A/B：两个 1080p CPU 视图会把 GUI 线程的 QPainter/GIL 占满，
@@ -302,7 +299,11 @@ class OutputWindow(QWidget):
         target, (iw, ih) = got
         if iw <= 0 or ih <= 0:
             return False
-        return (target.width() >= iw * 1.80) or (target.height() >= ih * 1.80)
+        # 放大或大幅缩小都交给 GPU：多屏单路的整合画布很宽（如 4378x1080），
+        # 在 1080p 全屏窗里用 CPU Smooth 缩放会吃掉整条 GUI 线程，画面一卡一闪。
+        return ((target.width() >= iw * 1.80) or (target.height() >= ih * 1.80)
+                or (iw >= target.width() * 1.80)
+                or (ih >= target.height() * 1.80))
 
     def _sync_view_backend(self):
         """按当前画布/窗口尺寸切换 CPU/GPU 视图；GPU 失效时保持 CPU。"""
@@ -364,6 +365,18 @@ class OutputWindow(QWidget):
         p.end()
 
     # ---------- 窗口行为 ----------
+    def keyPressEvent(self, e):
+        # 全屏/无边框输出窗没有标题栏，Alt+F4 收起；Esc 留给其它控件，不在这里误触退出。
+        # 分屏 NOACTIVATE 路径不接收焦点，这里不改动其窗口标志/焦点语义。
+        if (e.key() == Qt.Key_F4
+                and bool(e.modifiers() & Qt.AltModifier)):
+            if (self.is_output_fullscreen()
+                    or bool(self.windowFlags() & Qt.FramelessWindowHint)):
+                e.accept()
+                self.close()
+                return
+        super().keyPressEvent(e)
+
     def mousePressEvent(self, e):
         # Only windowed previews may be dragged; monitor output stays anchored.
         if (e.button() == Qt.LeftButton and not self.is_output_fullscreen()
@@ -420,8 +433,9 @@ class OutputWindow(QWidget):
             flags = Qt.Window | Qt.FramelessWindowHint
             self._want_taskbar_button = False
             if topmost is None:
-                if self.cfg["output"].get("always_top"):
-                    flags |= Qt.WindowStaysOnTopHint
+                # 全屏输出永不置顶：无边框全屏一旦置顶会压住主程序/任务管理器，
+                # Alt+Tab 也切不到前面；「窗口置顶」只对窗口模式生效。
+                pass
             elif topmost:
                 flags |= Qt.WindowStaysOnTopHint
             else:
@@ -499,8 +513,9 @@ class OutputWindow(QWidget):
         """恢复普通窗口模式：每次都按设置的输出分辨率重置窗口大小"""
         self._borderless_full = False
         try:
-            if not self.cfg["output"].get("always_top"):
-                self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+            # 主屏全屏会临时清掉置顶，回到窗口模式时按设置恢复。
+            self.setWindowFlag(Qt.WindowStaysOnTopHint,
+                               bool(self.cfg["output"].get("always_top")))
             self.setWindowState(Qt.WindowNoState)
         except Exception:                                      # noqa: BLE001
             pass
@@ -521,8 +536,9 @@ class OutputWindow(QWidget):
         if self.is_output_fullscreen():
             self._borderless_full = False
             try:
-                if not self.cfg["output"].get("always_top"):
-                    self.setWindowFlag(Qt.WindowStaysOnTopHint, False)
+                self.setWindowFlag(
+                    Qt.WindowStaysOnTopHint,
+                    bool(self.cfg["output"].get("always_top")))
                 self.setWindowState(Qt.WindowNoState)
             except Exception:                                  # noqa: BLE001
                 pass
@@ -637,9 +653,10 @@ class OutputWindow(QWidget):
         """
         was_fullscreen = self.is_output_fullscreen()
         visible = self.isVisible()
+        target_screen = self.screen() if (visible and was_fullscreen) else None
         apply_flags()
-        if was_fullscreen:
-            scr = self.screen() or QGuiApplication.primaryScreen()
+        if visible and was_fullscreen:
+            scr = target_screen or self.screen() or QGuiApplication.primaryScreen()
             if scr is not None:
                 self.show_fullscreen_on(scr)
         elif visible:
@@ -660,6 +677,9 @@ class OutputWindow(QWidget):
         self._set_flags_keep_state(lambda: self.setWindowFlags(flags))
 
     def set_always_top(self, on: bool):
+        # 全屏输出永远不置顶；对话框开关只改窗口模式的置顶，不能重建/隐藏全屏窗
+        if self.is_output_fullscreen():
+            return
         self._set_flags_keep_state(lambda: self.setWindowFlag(Qt.WindowStaysOnTopHint, on))
 
     def set_mouse_hidden(self, on: bool):

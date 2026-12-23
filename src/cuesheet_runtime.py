@@ -24,15 +24,31 @@
 """
 from __future__ import annotations
 
+from bisect import bisect_right
+from operator import attrgetter
+
 try:                                     # 演出端是扁平 import（src 在 sys.path 上）
     from cuesheet import beat_len as _cue_beat_len, DEGENERATE_BEAT_LEN
 except ImportError:                      # pragma: no cover - 以包方式导入时
     from .cuesheet import beat_len as _cue_beat_len, DEGENERATE_BEAT_LEN
 
+# Converting seconds through the DJ and sheet grids can land a few ULPs
+# before the exact end. Use the same half-open boundary for cut and fade.
+BOUNDARY_EPS_BEATS = 1e-9
 HYSTERESIS_BEATS = 0.15      # 边界回滞（拍）
 BIG_JUMP_BEATS = 8.0         # > 这么多拍的变化视为"跳转"（2 小节）
 
 _DEFAULT_XFORM = {"scale": 1.0, "x": 0.0, "y": 0.0}
+
+
+def gif_position(src_in, elapsed, limit):
+    """ERCUE 1.6: loop inside the trimmed source, including legacy later-round in points."""
+    if limit is None or limit <= 0:
+        return src_in + elapsed
+    start = src_in % limit
+    span = limit - start
+    offset = elapsed % span
+    return start + (0.0 if span - offset < 1e-9 else offset)
 
 
 class LayerPlayState:
@@ -222,6 +238,8 @@ class CueRuntime:
 
         # ★ 素材时长表（clip_id → 秒）：用来**钳住**播放位置，见 `update()` 里的说明
         self._dur = {}
+        self._gif_ids = {m.clip_id for m in (getattr(sheet, "media", None) or [])
+                         if str(getattr(m, "name", "")).lower().endswith(".gif")}
         for _m in (getattr(sheet, "media", None) or []):
             try:
                 _c, _d = (str(getattr(_m, "clip_id", "") or ""),
@@ -236,6 +254,17 @@ class CueRuntime:
             self._state[ly.lyr_id or id(ly)] = {"item": None, "alpha": 0.0, "last_pos": None}
 
     # ------------------------------------------------------------------
+    def upcoming(self, pos, seconds=1.5):
+        """Next item per sublayer, without advancing the timeline or its hysteresis."""
+        until = pos + seconds / self.beat_len
+        for _, items in self._lyrs:
+            index = bisect_right(items, pos, key=attrgetter("at_beats"))
+            if index < len(items) and items[index].at_beats <= until:
+                item = items[index]
+                path = self.media_paths.get(item.clip_id)
+                if path:
+                    yield path, item
+
     @property
     def n_layers(self):
         return len(self._lyrs)
@@ -281,14 +310,14 @@ class CueRuntime:
         """
         cur = None
         for i, it in enumerate(items):
-            if it.at_beats <= pos + HYSTERESIS_BEATS:
+            if it.at_beats <= pos + HYSTERESIS_BEATS + BOUNDARY_EPS_BEATS:
                 cur = (it, i)
             else:
                 break
         if cur is None:
             return None, -1, False
         it, i = cur
-        if it.end_beats is not None and pos >= it.end_beats:
+        if it.end_beats is not None and pos + BOUNDARY_EPS_BEATS >= it.end_beats:
             return None, i, True            # 已结束（且本层后面没有新 item）
         return it, i, False
 
@@ -430,7 +459,12 @@ class CueRuntime:
                 _lim = ps.src_out_sec
                 if _dur > 0.0 and (_lim is None or _dur < _lim):
                     _lim = _dur
-                if _lim is not None and raw_play >= _lim:
+                is_gif = (str(ps.clip_path).lower().endswith(".gif") if ps.clip_path
+                          else it.clip_id in self._gif_ids)
+                if is_gif:
+                    # The timeline owns the end of the event, not the GIF's first loop.
+                    ps.play_sec = gif_position(ps.src_in_sec, dt_beats * bl * spd, _lim)
+                elif _lim is not None and raw_play >= _lim:
                     ps.play_sec = float(_lim)
                     ps.src_ended = True
                     ps.src_out_sec = float(_lim)
@@ -447,7 +481,7 @@ class CueRuntime:
                 ps.trans_p = tp
                 ps.trans_is_out = bool(t_out)
                 ps.note = it.note
-                ps.ended = bool(it.end_beats is not None and pos >= it.end_beats)
+                ps.ended = bool(it.end_beats is not None and pos + BOUNDARY_EPS_BEATS >= it.end_beats)
                 st["alpha"] = ps.alpha
                 st["item"] = it.item_id
             out.append(ps)

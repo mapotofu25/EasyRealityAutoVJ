@@ -20,6 +20,8 @@ class AnalysisLibrary:
         self.path = self.root / "media.sqlite"
         self.identity_cache = IdentityCache(self.root / "source-identities.sqlite")
         with closing(self.connect()) as db, db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='assets'").fetchone():
+                db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS assets (asset_id TEXT PRIMARY KEY, kind TEXT, "
                        "metadata BLOB NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS locations (path TEXT PRIMARY KEY, asset_id TEXT, "

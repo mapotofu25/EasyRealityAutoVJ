@@ -142,7 +142,7 @@ CHROMA_Q = 255.0           # 固定量化：未减均值版 v ∈ [0,1] ⇔ q �
 
 
 # ---------------------------------------------------------------- 建库（离线）
-def build_db(local_dir, items, progress=None):
+def build_db(local_dir, items, progress=None, *, decode=None):
     """items = [(song_id, path)]；返回写入/跳过的统计。"""
     path = db_path(local_dir)
     con = sqlite3.connect(path)
@@ -164,11 +164,17 @@ def build_db(local_dir, items, progress=None):
             r2 = con.execute("SELECT frames FROM chromafeat WHERE song_id=?", (int(sid),)).fetchone()
             need_band = not (r1 and r1[0])
             need_chroma = not (r2 and r2[0])
+            if decode is not None:
+                # The same path and song ID can contain replacement audio.
+                need_band = need_chroma = True
             if not need_band and not need_chroma:
                 skipped += 1
                 continue
-            import soundfile as sf
-            d, s0 = sf.read(p, dtype="float32", always_2d=True)
+            if decode is None:
+                import soundfile as sf
+                d, s0 = sf.read(p, dtype="float32", always_2d=True)
+            else:
+                d, s0 = decode(p)
             x = to_mono8k(d, s0)
             if need_band:
                 m = band_matrix(x)
@@ -185,6 +191,7 @@ def build_db(local_dir, items, progress=None):
             if need_chroma:
                 cm = chroma_matrix(x, demean=False)
                 if cm.shape[0] < 40:
+                    con.rollback()
                     failed.append((sid, "chroma 太短"))
                     continue
                 cq = np.clip(cm * CHROMA_Q, 0, 255).astype(np.uint8)
@@ -197,6 +204,7 @@ def build_db(local_dir, items, progress=None):
             if progress:
                 progress(sid, int((r1 and r1[0]) or 0) or int(x.shape[0]))
         except Exception as e:                                   # noqa: BLE001
+            con.rollback()
             failed.append((sid, str(e)[:80]))
     con.close()
     return {"wrote": wrote, "skipped": skipped, "failed": failed, "db": path}
@@ -517,7 +525,7 @@ CHROMA_FINE_SLOPE = 0.005       # 精扫 slope 步长
 CHROMA_FINE_SLOPE_HALF = 0.02   # 精扫 slope 半宽
 # 变速必须"明显更好"才采信（防止原速时凑出 1.08，实测会发生）
 # ★★ 2026-10-29 真机标定：0.10 太严。真机上（WASAPI 回环 + 播放器 keylock）chroma 的
-#   区分度比离线低一大截 —— 实测 0.80× 播放时最佳 slope 0.72、slope=1.0 处 0.65，
+#
 #   只差 0.07 ⇒ 被 0.10 挡住 ⇒ 一律报原速 ⇒ 前馈倍率停在 1.000。
 #   离线复查（3 首 × 原速/0.80/1.20）：0.06 时**原速仍全部报 1.000**，不会误跳。
 CHROMA_SLOPE_MARGIN = 0.06
@@ -528,7 +536,7 @@ CHROMA_LEAD_SEC = 0.8        # 「别的位置」至少离开最优这么远（�
 # 三条门槛。离线标定（3 首 × 1.00/0.80/1.20，tools/_test_kdj_gate2.py）：
 #   正值 得分 0.62~0.97、最弱 0.53~0.96、领先 +0.32~+0.82
 #   负值 得分 0.15~0.21、最弱 0.06~0.17、领先 +0.04~+0.08
-# 真机分数比离线低一截（实测 0.72 对应离线 0.78），所以门槛取离线最低再降一档。
+#
 CHROMA_WEAK_MIN = 0.42       # 最弱窗下限
 CHROMA_LEAD_MIN = 0.15       # 领先下限
 

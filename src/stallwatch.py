@@ -17,6 +17,7 @@
 
 日志：`%LOCALAPPDATA%\\AutoVJ\\ui_stall.log`
 """
+from diagnostic_privacy import open_log
 from app_paths import data_root
 from app_paths import storage_join
 import os
@@ -57,7 +58,7 @@ def _log_writer():
             d = os.path.dirname(path)
             if d:
                 os.makedirs(d, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as fh:
+            with open_log(path, "a", encoding="utf-8") as fh:
                 fh.write(text)
         except Exception:                                        # noqa: BLE001
             pass

@@ -162,7 +162,8 @@ def check_sheet(sheet, media_paths=None, track_totals=None) -> Report:
                     # 超出素材本身时长（只在该片段有明确终点、且素材时长已知时判）
                     m = sheet.media_by_id(it.clip_id) if hasattr(sheet, "media_by_id") else None
                     mdur = units.to_float(getattr(m, "duration_sec", 0.0)) if m else 0.0
-                    if end is not None and mdur > 0.0:
+                    name = paths.get(it.clip_id) or getattr(m, "name", "")
+                    if end is not None and mdur > 0.0 and not str(name).lower().endswith(".gif"):
                         avail = mdur - units.to_float(it.src_in_sec)
                         # ★ 2026-10-19 审计修复：片段用掉的源时长要乘 speed
                         #   （模型里已有正确口径 `item_source_used_sec()`，这里补同一逻辑）。

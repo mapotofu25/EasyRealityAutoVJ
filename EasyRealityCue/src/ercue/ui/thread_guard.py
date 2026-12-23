@@ -11,7 +11,21 @@
 """
 from __future__ import annotations
 
+import atexit
+
 _ORPHANS = set()
+
+
+@atexit.register
+def _finish_orphans():
+    """Qt 事件循环结束后不再投递 finished，须在解释器清理对象前等后台任务返回。"""
+    for worker in tuple(_ORPHANS):
+        try:
+            worker.requestInterruption()
+            worker.wait()
+        except RuntimeError:
+            # Qt 已销毁的已结束线程。
+            continue
 
 
 def orphan_thread(thread) -> bool:

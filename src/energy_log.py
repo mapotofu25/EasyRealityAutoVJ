@@ -32,6 +32,7 @@ r"""常驻能量日志（1 Hz CSV）+ 采集事件日志。
 
 ⚠ 全部失败静默（写日志绝不能反过来影响演出），且文件超 `max_bytes` 自动轮转成 `.1`。
 """
+from diagnostic_privacy import open_log, alias
 from app_paths import data_root
 from app_paths import storage_join
 import os
@@ -142,6 +143,11 @@ def content_speed_from_snap(snap, sync_on=True):
       要修得给 `EnergyCsvLogger` 传一个开关 getter（超出本次改动范围）。
     """
     d = snap if isinstance(snap, dict) else {}
+    try:
+        from engine import content_speed as _engine_content_speed
+        return _engine_content_speed(d, sync_on)
+    except Exception:
+        pass
     bpm = _num_of(d, "bpm")
     lib_bpm = _num_of(d, "lib_bpm")
     anchor = _num_of(d, "bpm_anchor")
@@ -186,7 +192,7 @@ def log_capture_event(msg, base_dir=None):
             except Exception:                                    # noqa: BLE001
                 pass
         line = "[%s] %s\n" % (time.strftime("%H:%M:%S"), msg)
-        with open(p, "a", encoding="utf-8") as f:
+        with open_log(p, "a", encoding="utf-8") as f:
             f.write(line)
     except Exception:                                            # noqa: BLE001
         pass
@@ -270,12 +276,16 @@ class EnergyCsvLogger(threading.Thread):
         #   「装表期 r 还没收敛」还是「r 有值但漏乘」的唯一依据。
         rate_raw = _num_of(snap, "recognized_rate", 0.0)
         sid = int(self._num(snap, "recognized_song_id", -1))
+        if sid >= 0:
+            sid = int(alias(sid)[5:-1], 16) & 0x7fffffff
         tier = "-"
         if self.tier_fn is not None:
             try:
                 tier = str(self.tier_fn() or "-")
             except Exception:                                    # noqa: BLE001
                 tier = "-"
+        if tier not in {"-", "low", "mid", "high", "低", "中", "高"}:
+            tier = "-"
         blocks = -1
         if self.blk_fn is not None:
             try:

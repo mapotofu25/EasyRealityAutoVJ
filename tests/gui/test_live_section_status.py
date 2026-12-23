@@ -43,7 +43,7 @@ def test_status_is_live_display_only_and_clears_stale_or_stopped_input(section_w
     prefix = "段落：" if language == "zh" else "Section: "
     snapshot = {"running": True, "display_section": asdict(SectionEstimate("drop", 100))}
     label.update_audio(snapshot, now=100.5)
-    assert label.text() == prefix + "Drop"
+    assert label.text() == ("估计：Drop" if language == "zh" else "Est. Drop")
     assert label.objectName() == "currentSectionStatus"
     assert label.textFormat() == Qt.PlainText and label.property("_i18nDynamic")
     qtbot.waitUntil(lambda: label.width() >= label.sizeHint().width())
@@ -54,7 +54,7 @@ def test_status_is_live_display_only_and_clears_stale_or_stopped_input(section_w
     for name in ("build", "breakdown", "unknown", "silent"):
         snapshot["display_section"] = asdict(SectionEstimate(name, 101))
         label.update_audio(snapshot, now=101)
-        assert label.text() != prefix + "Drop"
+        assert label.text() != ("估计：Drop" if language == "zh" else "Est. Drop")
     label.update_audio({"running": True, "display_section": asdict(SectionEstimate("drop", 100))}, now=103)
     assert label.text() == prefix + ("输入中断" if language == "zh" else "Input interrupted")
     label.update_audio({"running": False, "display_section": asdict(SectionEstimate("drop", 100))}, now=100)
@@ -70,7 +70,7 @@ def test_stored_section_takes_priority_over_live_estimate(section_window):
     assert label.text() == prefix + "Breakdown 3"
     # No stored type (old library) -> live estimate remains the fallback.
     label.update_audio(snapshot, now=100.5, section_info={"state": "ok"})
-    assert label.text() == prefix + "Drop"
+    assert label.text() == ("估计：Drop" if language == "zh" else "Est. Drop")
 
 
 def test_language_switch_does_not_restore_old_dynamic_label(section_window):
@@ -80,5 +80,15 @@ def test_language_switch_does_not_restore_old_dynamic_label(section_window):
         set_lang(language)
         retranslate(window)
         label.update_audio(snapshot, now=100)
-        assert label.text() == ("段落：Build-up" if language == "zh" else "Section: Build-up")
+        assert label.text() == ("估计：Build Up" if language == "zh" else "Est. Build Up")
         assert ("Live audio estimate" in label.toolTip()) == (language == "en")
+
+
+def test_standard_labels_preserve_custom_titles(section_window):
+    _, label, _, _ = section_window
+    for source, expected in (("drop 2", "Drop 2"), ("Jump", "Drop"),
+                             ("Build-up 1", "Build Up 1"), ("Jump Around", "Jump Around")):
+        info = dict(state="ok", type="drop", name=source)
+        label.update_audio({}, section_info=info)
+        assert label.text().endswith(expected)
+        assert info["name"] == source

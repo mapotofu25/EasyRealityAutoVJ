@@ -208,7 +208,7 @@ def test_publish_render_preview_adds_split_thumbnail_and_keeps_others(monkeypatc
         def poll_thumbs(self):
             return {"main": image(320, 180, (0, 255, 0))}
 
-        def poll_route_frames(self):
+        def poll_route_frames(self, pooled=False):
             return {"main": src}
 
         def poll_preview(self):
@@ -295,7 +295,7 @@ def test_publish_render_preview_feeds_split_display_window_frame(monkeypatch):
         def poll_thumbs(self):
             return {}
 
-        def poll_route_frames(self):
+        def poll_route_frames(self, pooled=False):
             self.calls += 1
             return {"main": src} if self.calls == 1 else {}   # 第2次无新帧
 

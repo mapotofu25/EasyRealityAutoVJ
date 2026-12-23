@@ -56,7 +56,7 @@ class TestTypeSchema(unittest.TestCase):
         self.assertEqual(xs[1]["name"], "drop 1")
 
     def test_flash_policy(self):
-        for typ in ("intro", "outro", "build"):
+        for typ in ("build",):
             self.assertEqual(
                 S.section_flash_policy({"type": typ, "tier": "high"}), "deny")
         self.assertEqual(
@@ -65,7 +65,7 @@ class TestTypeSchema(unittest.TestCase):
             S.section_flash_policy({"type": "drop", "tier": "mid"}), "neutral")
         self.assertEqual(
             S.section_flash_policy({"type": "drop", "tier": "low"}), "neutral")
-        for typ in ("groove", "breakdown", "break", "verse", "chorus"):
+        for typ in ("intro", "outro", "groove", "breakdown", "break", "verse", "chorus"):
             self.assertEqual(
                 S.section_flash_policy({"type": typ, "tier": "high"}), "neutral")
         self.assertEqual(S.section_flash_policy({}), "neutral")
