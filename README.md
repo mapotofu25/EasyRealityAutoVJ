@@ -1,105 +1,86 @@
-# Easy Reality AutoVJ 1.5 正式版
+# Easy Reality AutoVJ 1.6 正式版
 
-**把音乐变成画面的实时 VJ 引擎。** 它用音频指纹认出正在放的歌，按提前做好的码表，以及曲库预分析的节拍和能量段落，自动决定画面。素材切换、跟拍、跟情绪都由它完成——DJ 只管放歌，你不用整场盯着电脑点下一首。
+AutoVJ 是一款 Windows 现场 VJ 软件。它能通过音频指纹或 DJ 软件识别当前曲目，跟着节拍和歌曲段落切换画面，也能按预先编好的码表逐拍演出。
 
-**EasyReality AutoVJ** ｜ real-time auto-VJ for live shows (Windows). It recognizes the playing track by audio fingerprint, then follows your cue sheet together with the pre-analyzed beat grid and energy sections to drive multi-layer clip switching, transitions and live effects. Output goes to OBS / Resolume via **NDI / Spout**, with DXV GPU decoding, alpha and per-screen multi-output.
+**[下载 1.6 正式版与查看完整更新内容](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/tag/v1.6)** · [快速上手](#快速上手) · [快捷键](#快捷键) · [问题反馈](https://github.com/mapotofu25/EasyRealityAutoVJ/issues)
 
-关键词：AutoVJ · 自动 VJ · 现场 VJ · 音乐可视化 · 音频指纹认歌 · 码表 · 节拍网格 · 能量段落 · NDI · Spout · OBS · DXV · GPU 解码 · 多屏输出。
+Easy Reality AutoVJ for Windows syncs live visuals to music using audio fingerprints, DJ data and cue sheets. It supports multi-screen mapping and NDI / Spout output to OBS and Resolume.
 
-## 下载（三个包）
+## 下载
 
-到 **[Releases](../../releases/latest)** 下载。三个包分工如下：
+**只在一台 Windows 电脑上演出，下载第一项即可。** AutoVJ 内置曲库扫描功能，其他程序按需选择。
 
-| 包 | 内容 | 跑在哪台机器 |
+| 程序 | 平台 | 用途 |
 |---|---|---|
-| `EasyRealityAutoVJ_1.4正式版.zip` | 演出主程序：认歌 → 按码表 / 预分析段落自动切素材 → 输出 | 演出机（B 机） |
-| `EasyRealityCue_1.3正式版.zip` | 码表编辑器：逐首编「第几拍放哪个素材、什么转场」，导出 `.ercue` | 编排机 / DJ 机 |
-| `EasyReality_Tools_1.3.zip` | ERLIB 曲库分析 + 音频发送端 + NDI 接收自检 + 音源诊断 | DJ 机 / 放歌机 / 任意排查机 |
+| [AutoVJ · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityAutoVJ_1.6_2026.12.23.05.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
+| [Cue · 码表编辑器](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityCue_2026.12.23.01.zip) | Windows x64 | 逐拍安排素材和转场，导出 `.ercue` |
+| [Send · 发送端](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealitySend.exe) | Windows x64 | 从放歌机向演出机发送音频和 DJ 数据 |
+| [Library · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary.exe) | Windows x64 | 在另一台电脑上扫描歌曲，导出 `.eravjlib` |
+| [Library · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-x86_64.zip) | macOS · Intel | 分析歌曲并导出 Windows 演出机可导入的曲库 |
+| [Library · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary-1.6-macOS-arm64.zip) | macOS · Apple Silicon | 同上，**尚未完成实机验证** |
 
-工具集里：
+Windows 的 ZIP 请完整解压后运行，Send 和 Library 的 EXE 可直接启动，无需安装 Python。Mac 用户可在「关于本机」查看芯片类型，下载对应的 Library 版本。
 
-- **ERLIB曲库分析**：扫曲库、导出 `.eravjlib`（封面 / 指纹 / 节拍网格 / 能量段落），给演出机认歌用。
-- **音频发送端**：B 机没有歌文件时，把 A 机的系统声音实时送过去。
-- **NDI接收自检**：确认本机能不能收到 NDI 画面，连上后存截图。
-- **音源诊断**：查看系统声音 / 麦克风电平，判断到底有没有声音进来。
+升级前请备份工程、配置和曲库，保留原素材目录。首次使用请将素材存储位置设在程序目录之外。
 
-**怎么配合**：ERLIB 扫曲库 → EasyRealityCue 编码表（`.ercue`）→ 演出机导入码表和素材，靠指纹认出 DJ 正在放的歌，按码表 **精确到拍** 切素材；同时读取曲库里预分析的节拍网格和能量段落，进 drop 当帧换素材池。演出机不需要有歌文件。B 机没有歌时再用音频发送端送声音。
+## 快速上手
 
-解压后双击 `EasyRealityAutoVJ.exe` 即可，无需安装 Python。配置和曲库数据在 `%LOCALAPPDATA%\AutoVJ`；首次启动需要选择程序目录之外的素材存储位置，复制、移动导入及代理文件保存到该位置，仅引用保留原路径。升级时保留素材目录，再替换程序文件。
+1. **检查输入**　打开「音频与 DJ」，选择系统声音、麦克风、线路输入、ASIO 或局域网音频，播放音乐并确认电平表有反应。
+2. **准备歌曲**　在「音乐曲库」导入并扫描歌曲，或直接导入 Library 导出的 `.eravjlib`。
+3. **准备画面**　在「素材库」导入视频或图片，扫描视频并把素材分配到图层。
+4. **开始演出**　点击「开始自动 VJ」，在输出预览里检查画面、当前段落和剩余拍数。
+5. **连接现场设备**　按需选择窗口、显示器、NDI 或 Spout 输出，使用 OBS 或 Resolume 时再检查接收端画面。
 
-## 四步上手
+有编好的码表时，在「码表」页导入 `.ercue` 并绑定图层。没有码表时，AutoVJ 也能按音乐自动选材。
 
-1. **选音源**：系统声音（WASAPI 回环）/ 麦克风 / 线路输入 / ASIO / 局域网音频。看电平表有没有动。
-2. **扫曲库**：音乐曲库 → 导入音乐或曲库分析包 → 扫描。生成指纹、节拍网格和能量段落。
-3. **导素材、打标**：素材库导入视频/图片 → 扫描打标（动态、频闪、铺满度、前景/背景）。图片和 GIF 不扫描，直接当静态素材用。
-4. **开始**：点开始（Ctrl+Space）。黑场、冻结、下一素材、手动接管随时可用。
+详细步骤见 AutoVJ 压缩包中的 **`使用说明.html`**，支持中英文切换、搜索和截图放大，内含 VirtualDJ 与 djay Pro 连接教程。
 
-详细步骤见发行包里的 `使用说明.txt` / `使用说明_EN.txt`。
+## 1.6 演出功能
 
-## 功能
+### DJ 联动
 
-### 认歌与跟随
+- 可直连 VirtualDJ 或 djay Pro，也可接收 Send 转发的数据，音频和 DJ 数据能分别选来源。
+- 「DJ 数据监视器」可查看各 Deck 的曲目、进度、BPM、推子、EQ 和匹配结果。
+- 混音时自动跟随主路，也可以锁定 Deck、测量并调整时间偏移。
+- 确认歌曲版本一致后才自动启用码表，避免同名混音版误触发。
+- DJ Filter 可控制固定或随机画面效果，旋钮回中后恢复原设置。
 
-- 音频指纹认出正在播放的曲目；演出机不需要有歌文件。
-- 读取曲库预分析的 BPM、八拍网格和能量段落；进 drop 的那一帧换素材池，不用等能量慢慢爬。
-- 200–300 BPM 的连续快拍通过低频击打与网格证据确认，实时与离线分析共用判据；预览拍格随预览刷新。规则鼓点可较早收敛，后台在 8／12／20 秒尝试确认有充分证据的快拍，再以约 30 秒长窗口校准。持续静音或采集中断 3 秒后重新分析新播放，复杂叠歌、弱鼓点和半速歧义仍需人工核对；已有曲库结果保留，错误条目可单独重新分析。
-- `Ctrl+Shift+Space` 将当前时刻同步为第一拍，保持当前素材；可在快捷键设置改键或设为全局。输入从持续静音恢复有声时自动同步一次，普通鼓点间隙不重置；同步只调整演出拍钟及网格，不修改歌曲位置、码表或曲库。
-- 左上角「倍频修正」默认关闭；开启后只在自动识别的原速、÷2、×2 中选择，初始常用范围 100–180 BPM，点按钮箭头可修改。例如 70／140／280 均按 140 计拍；没有候选落入范围时保留原速并标记范围外。折算只改生效 BPM（用于显示、演出拍格、按拍切换和 BPM Sync），不接管拍位，也不修改曲库、码表或音频；长静音或失去鼓点 2 秒后复位。范围是演出偏好，真实 220 BPM 在初始范围内会折半为 110；需要原速时关闭或调整范围。
-- 本分支按用户要求不含手动／混合 BPM、键盘敲拍与 MIDI 敲拍；拍位仍由音频识别的 `beat_count` 与八拍网格决定（`Ctrl+Shift+Space` 同步第一拍照旧）。
-- 连续推速使用短窗口鼓点／后台局部网格跟随，确认后同步实时拍钟和素材 BPM Sync；临时失去鼓点最多保持最近确认速度 12 秒，停歌仍按静音规则重置。已认歌显示原曲 BPM 与播放倍率，位置观测清晰时加快倍率跟随；复杂叠歌、无鼓点和极端变速仍需现场核对。
-- 右下角独立显示实时音源估计的 Build-up、Drop、Breakdown 或常规段；无需曲库，允许数秒确认，证据不足时显示“判断中”。此提示不参与素材切换、闪白或节奏控制。
-- 音频输入：WASAPI 系统声音、麦克风 / 线路输入、ASIO（低延迟）、局域网音频。ASIO 被 VirtualDJ / DAW 占用时自动回退到系统声音并提示。
+### Build Up 与 Drop
 
-### 自动选素材
+- 扫描歌曲时自动识别适合演出的 Build Up，完成后显示有演出标记的歌曲数量。
+- 可预览效果、选择参与图层和调节强度，随机模式下每段抽取一种效果并同步到各屏。
+- Build Up 与 Drop 之间遇到 8 拍或 16 拍低能量过渡时，自动背景暂时关闭，前景换用低动态素材逐拍闪动，进入 Drop 时恢复。
+- 遇到弱起的 Drop，前 8 拍采用同样的演出方式，第 9 拍恢复。
+- KV 和码表图层独立运行，不受上述过渡效果影响。
 
-- 素材按动态强弱、前景/背景、铺满度打标；高动态留给 drop，背景铺底，前景叠加。
-- 自动 / 常规切 / 快切 / 手动四种切换节奏；切换对齐小节线，无鼓点不切。
-- 5 种过渡：硬切 / 淡入 / 滑动 / 缩放 / 故障。
-- 强度、能量映射、防重复冷却可调。
+### 素材与多屏输出
 
-### 图层与 KV
+- 自动选材结合整段视频的动态强度和歌曲能量，优先轮换未播放的素材。
+- 演出时可在后台扫描新增歌曲和视频，「异常素材」可集中定位、重新关联或重扫。
+- 多屏单路输出可用 Mapping 画布摆放、裁切、旋转、镜像和复用各屏，调整层级和透明度。
+- 支持 DXV 解码、Alpha 透明输出，以及径向模糊、镜头扭曲、黑白渐变等后期效果。
+- 部分后期效果和 Mapping 合成支持 GPU 加速，必要时自动回退到 CPU。
 
-- 图层不限数量：添加 / 删除 / 排序 / 重命名 / 显示 / 不透明度 / 独立素材池。
-- **KV 主视觉图层永远置顶**：没声音时带进待机画面，有声音时带出，任何操作都不会把它压到下面。
-- 固定播放、快速模式、无声音时隐藏图层。
+## 快捷键
 
-### 逐拍交替
+| 默认按键 | 操作 |
+|---|---|
+| `Ctrl+Space` | 开始或停止自动 VJ |
+| `Ctrl+P` | 暂停或恢复自动切换 |
+| `Ctrl+Shift+B` | 开关黑场 |
+| `B+N` | 标记当前或下一段 Build Up 演出 |
+| `Ctrl+B+N` | 取消当前或下一处演出标记 |
+| `Ctrl+Shift+Space` | 将当前时刻同步为第一拍 |
 
-- 独立开关（默认关），只作用于**前景层**，只在**能量段落 tier=high 或名字含 drop** 的段落里触发；没有段落表不触发。
-- 段内默认 1 拍 A↔B，换段才换对子；drop 段内暂停该层常规切换。
-- 多屏按屏独立参数；面板会显示作用范围，并警告该屏没有前景层。
-- 快捷键 Ctrl+T 随时开关。
+演出标记会直接保存到曲库。升级后黑场默认键由 `Ctrl+B` 改为 `Ctrl+Shift+B`，自定义按键和生效范围请在快捷键设置中核对。
 
-### 输出
+## 更新与反馈
 
-- 独立输出窗口，OBS 窗口捕获友好；Ctrl+F 全屏。
-- **NDI / Spout** 直出，OBS、Resolume 里直接选，不用采集卡；需要透明时开启 Alpha。
-- 多屏输出：每屏独立显示、模式、分辨率和裁切。
-- DXV 素材 GPU 解码，4K 不靠 CPU 硬扛；不支持时自动回退，不黑屏。
+在「更多 → 关于」中检查正式版更新，演出期间可延后提示。提交问题时可先预览运行环境和脱敏日志摘要，确认后打开 GitHub Issue 草稿。请勿上传私有素材、曲库或个人配置。
 
-### 现场可控
+## 从源码运行 AutoVJ
 
-- 黑场、冻结、暂停自动、下一素材、锁定素材、强度调节、手动接管。
-- 颜色渲染：调色板 / 强度 / 色相 / 能量映射，Ctrl+Shift+C 一键对比原片。
-- 后处理：辉光、颗粒、色差、故障位移、拖影、径向频谱、曝光脉冲等。
-- 多屏输出、KV、调色、逐拍交替互不干扰。
-
-### 素材准备
-
-- 文件 / 文件夹导入，复制 / 移动 / 仅引用三种方式；自动缩略图、标签筛选、播放高亮。
-- 扫描打标：超宽素材只提醒不转码；需要时转 DXV（无 Alpha）或 ProRes 4444（有 Alpha）。
-- 悬浮预览：视频悬停显示 10 帧胶片；缓存按源文件 mtime + size 失效。
-- 码表页：导入 `.ercue` 包、绑定图层、查看片段；删除时保留工程文件。
-- 音乐曲库：BPM / 节拍网格 / 能量段落、波形与分段编辑、缺失文件清单。
-
-### 易用性
-
-- 中英文界面、亮/暗主题、快捷键面板（含作用域设置）。
-- “关于”页可打开数据文件夹；日志可一键打包导出，方便反馈。
-
-## 从源码运行
-
-需要 **Python 3.11+**（Windows）：
+Windows 下使用 64 位 Python 3.11 或更高版本，在仓库根目录执行以下命令。
 
 ```bat
 python -m venv venv
@@ -107,79 +88,35 @@ venv\Scripts\python.exe -m pip install -r requirements.txt
 venv\Scripts\python.exe src\main.py
 ```
 
-**模型文件**（体积较大）不在仓库内。首次运行前把模型放到：
+完整扫描和打包还需要模型与教程资源。仓库未包含全部权重，可从同版 AutoVJ 发行包的 `EasyRealityAutoVJ/_internal/` 目录补齐下列文件。
 
-```text
-assets/models/beat_this/       # Beat This! 小节检测（MIT，约 10 MB，small0_fixed.onnx）
-```
+| 发行包内相对路径 | 源码目录 |
+|---|---|
+| `assets/models/`、`assets/tutorial/` | 仓库根目录下的同名路径 |
+| `erlib/dj809/*.npz`、`erlib/dj2106/*.npz` | `src/erlib/dj809/`、`src/erlib/dj2106/` |
+| `models/*.npz` | `src/models/` |
 
-或直接下载 Releases 里的发行包，里面已包含。
+<details>
+<summary>构建与隔离启动检查</summary>
 
-## 打包 / 构建
+构建脚本会递增构建号。请保留 `--isolated`，避免影响已有演出实例。
 
 ```bat
-venv\Scripts\python.exe tools\build_exe.py      :: PyInstaller 单目录打包 → dist\EasyRealityAutoVJ\
-venv\Scripts\python.exe tools\smoke_exe.py 40   :: 40 秒冒烟测试
-venv\Scripts\python.exe tools\make_zip.py       :: 生成发行压缩包
+venv\Scripts\python.exe tools\build_exe.py
+venv\Scripts\python.exe tools\smoke_exe.py 40 --isolated
+venv\Scripts\python.exe tools\make_zip.py
 ```
 
-## 目录结构
+</details>
 
-```text
-├─ src/                 源码
-│   ├─ main.py          入口
-│   ├─ ui_main.py       主界面（演出台 / 素材库 / 音乐曲库 / 码表）
-│   ├─ engine.py        渲染引擎（多图层合成 / Spout / NDI 输出）
-│   ├─ audio_engine.py  音频采集与实时分析（BPM / 拍位 / 能量 / 指纹认歌）
-│   ├─ beatgrid.py      节拍网格：BPM / 锚点 / 八拍乐句相位
-│   ├─ phrase_bt.py     小节识别（Beat This!）
-│   ├─ tagger.py        素材打标（动态 / 频闪 / 铺满度 / 角色）
-│   ├─ preview_hover.py 悬浮胶片预览
-│   ├─ proxy_plan.py    转码计划（DXV / ProRes / 超宽检测）
-│   ├─ scan_core.py     素材扫描核心
-│   ├─ media_manager.py 素材解码（含 GPU 解码）
-│   ├─ fp.py            音频指纹识别
-│   ├─ glctx.py         OpenGL 上下文（GPU 解码）
-│   ├─ panels.py        设置面板与子面板
-│   ├─ output_window.py 独立输出窗口
-│   ├─ ndi_out.py       NDI 输出
-│   ├─ lan_audio*.py    局域网音频（自研 UDP 协议）
-│   ├─ wasapi_capture.py WASAPI 回环采集
-│   ├─ imported_lib.py  导入的曲库包在演出机上的落地存储
-│   └─ erlib/           曲库分析包（`.eravjlib` 格式层 + 扫描核心）
-├─ tools/               构建脚本与自检工具
-├─ assets/              UI 资源；模型放 assets/models（不入库）
-├─ EasyRealityCue/      码表编辑器源码
-├─ docs/                发布说明与架构文档
-├─ NOTICE.md            第三方组件与许可说明
-└─ LICENSE              MIT
-```
+### 源码入口
 
-## 隐私
+- [AutoVJ](src/main.py) · [Cue](EasyRealityCue/src/ercue/main.py) · [Library](EasyRealityLibrary/erlib_main.pyw) · [Library macOS](EasyRealityLibrary/macos/) · [Send](EasyRealitySend/lan_audio_sender.pyw)
+- [贡献指南](CONTRIBUTING.md) · [开发环境](docs/开发环境.md) · [数据管理与便携工程](docs/数据管理与便携工程.md)
 
-发布包只包含程序、运行库、使用说明和第三方许可，**不包含**：
+## 许可与署名
 
-- 用户配置、日志、崩溃记录；
-- 素材库索引、指纹数据库、缩略图、预览缓存；
-- 码表工程或任何用户素材。
-
-## 源码开发与数据管理
-
-开发依赖与运行方式见 [开发环境](docs/开发环境.md)。多工程、素材分析伴随文件、引用/收集导出和迁移恢复见 [数据管理与便携工程](docs/数据管理与便携工程.md)；当前实现的验证范围与限制在文档及 `.agent/` 任务记录中说明。
-
-## 许可 / License
-
-- **源代码**：**MIT**（见 [LICENSE](LICENSE)），可自由使用、修改、分发。
-- **打包发行版**：唯一随包的模型是 `Beat This!`（**MIT**），可商业使用。
-  ⚠ 发行包内静态打包了 **`mutagen`（GPL-2.0-or-later）**；按 GPL 的通常解释，
-  **二进制发行包整体应按 GPL-2.0-or-later 分发**（源码仍为 MIT，本仓库公开可取）。
-  详见 [NOTICE.md](NOTICE.md)。
-- **名称与标识**：「Easy Reality AutoVJ」不随代码授权，请勿用于发布衍生版本。
-
-The source code is licensed under **MIT**. Packaged releases bundle the `Beat This!` model
-(**MIT**) and statically bundle **`mutagen` (GPL-2.0-or-later)**; following the usual
-reading of the GPL, the binary release as a whole should be treated as
-**GPL-2.0-or-later** (the matching source is this repository).
+AutoVJ 源码采用 [MIT 许可证](LICENSE)，Cue 的许可见 [EasyRealityCue/LICENSE](EasyRealityCue/LICENSE)。发行包包含 mutagen（GPL-2.0-or-later）。第三方依赖与许可说明见 [NOTICE.md](NOTICE.md) 和各包附带的许可文件。「Easy Reality AutoVJ」名称与标识不随代码授权，请勿用于发布衍生版本。
 
 ## 致谢
 
