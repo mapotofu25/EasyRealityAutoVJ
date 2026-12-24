@@ -577,7 +577,7 @@ class MultiStageController:
         _mw._blocks_split_user_set = True
         _mw._record_block_ratios()
         # ★ 关键：块被 `setFixedHeight` 钉死后，QSplitter 的 maximumHeight 会跟着变成
-        #
+        #   "子块高之和"（实测 386）⇒ 之后无论块区多大，splitter 都不再长、`setSizes`
         #   永远被夹回下限。所以拖拽一开始就要**把 splitter 自己也解锁**。
         for vs in (getattr(_mw, "_blocks_vsplit_left", None),
                    getattr(_mw, "_blocks_vsplit_right", None)):
@@ -1269,7 +1269,7 @@ class MultiStageController:
             from PySide6.QtCore import QTimer
             t = QTimer(spin)
             t.setSingleShot(True)
-            #
+            # ★ 2026-11-10（QA 10 连跑实测 1/10 落在 "0.1" 中间态）：400ms→700ms，
             #   每次输入都重置计时，并在提交前拦掉"还在输入"的文本形态。
             t.setInterval(700)
 

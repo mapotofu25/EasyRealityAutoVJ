@@ -97,3 +97,4 @@ class ShortcutTable(QTableWidget):
                         self.cellWidget(self.recording, 1).setText(text)
                 return True
         return super().event(ev)
+

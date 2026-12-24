@@ -78,7 +78,7 @@ class EnergySectionDialog(QDialog):
         self._cur = float(cur_sec or 0.0)
         # ★★ 保留**未吸附**的原始边界：切换"八拍/小节"时必须从它重算。
         #   ⚠ 八拍线是小节线的子集（8 拍 = 2 个小节），一旦把边界吸到八拍，
-        #
+        #     再切成小节就是原地不动 —— 实测 25.2 → 25.95（八拍）→ 25.95（小节），
         #     用户会以为选项没生效。只有从原始值重算才能双向切换。
         self._orig = [dict(x) for x in (sections or []) if isinstance(x, dict)]
         self._rows = S.normalize(sections or [], self._dur, self._grid or None)

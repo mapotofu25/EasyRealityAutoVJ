@@ -49,9 +49,13 @@ def version_key(value):
     if not isinstance(value, str):
         return None
     match = re.fullmatch(
-        r"v?(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?(?:[\s_-]*fix[\s_-]*(\d{1,4}))?\s*(?:正式版)?",
+        r"v?(\d{1,3})\.(\d{1,3})(?:\.(\d{1,3}))?(?:[\s_-]*(fix)[\s_-]*(\d{1,4})?)?\s*(?:正式版)?",
         value.strip(), re.I)
-    return tuple(map(int, match.groups("0"))) if match else None
+    if not match:
+        return None
+    major, minor, patch, fix, number = match.groups()
+    # "1.6 fix" is the first fix of 1.6.
+    return int(major), int(minor), int(patch or 0), int(number or 1) if fix else 0
 
 
 @dataclass(frozen=True)

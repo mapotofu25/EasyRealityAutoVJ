@@ -1104,7 +1104,7 @@ class OutputPanel(QWidget):
         self.lbl_ndi_name.setWordWrap(True)
         # ⚠ 垂直 policy 必须是 `Maximum`：`QGridLayout` 会把多余高度平均分给各行，
         #   默认 `Preferred` 允许增长 ⇒ 名字那一格被拉到 500+ px（文本飘在中间，
-        #
+        #   实测 760px 高的面板里 label 高 526px）。`Maximum` 表示"sizeHint 就是上限"，
         #   行变高时它只按自身文字高度占位。
         self.lbl_ndi_name.setSizePolicy(QSizePolicy.Policy.Preferred,
                                        QSizePolicy.Policy.Maximum)
@@ -1120,7 +1120,7 @@ class OutputPanel(QWidget):
         #       · 放得下 → 复选框 (0,0) + 名字 (0,1) 并排一行；
         #       · 放不下 → 名字整体挪到 (1,0) 跨两列，**另起一行**（不是硬挤成两行）。
         #   为什么不用 QHBoxLayout：那样名字只能"折行"，窄窗口下会变成贴在右边
-        #
+        #   折成两三行的碎块（实测 360px 宽时 x=148、高 32px），既不像并排也不像另起一行。
         self._ndi_grid = QGridLayout()
         self._ndi_grid.setContentsMargins(0, 0, 0, 0)
         self._ndi_grid.setHorizontalSpacing(8)
@@ -1406,7 +1406,7 @@ class OutputPanel(QWidget):
         """刷新 NDI **完整接收名**提示：`<本机名> (<源名>)`。
 
         机器名取 `%COMPUTERNAME%` —— NDI 用的就是它（实测 `tools/_probe_ndi_name.py`：
-        源名 `EasyRealityAutoVJ` ⇒ 接收端 `VJ-PC (EasyRealityAutoVJ)`）。
+        源名 `EasyRealityAutoVJ` ⇒ 接收端 `6N4CZTM151UPP8Y (EasyRealityAutoVJ)`）。
         机器名取不到就只显示源名，绝不显示成 `(名)` 这种残缺串。
 
         ★★ V6（2026-11-09，用户第 8 条真根因）：源名**不再**是写死常量 ——
@@ -1438,9 +1438,9 @@ class OutputPanel(QWidget):
             txt = self.lbl_ndi_name.text() or ""
             need = self.lbl_ndi_name.fontMetrics().horizontalAdvance(txt)
             chk = max(0, self.chk_ndi.sizeHint().width())
-            #
+            # 面板宽 - 复选框 - 面板左右留白（实测 10 + 18）- 间距 8 - 安全余量 6
             # ⚠ 那 6px 不是多余的：`horizontalAdvance` 与实际绘制可能差 1~2px（不同
-            #
+            #   字体/DPI 缩放），贴着边界时末尾字符会被裁掉。实测 380px 宽时正好卡在
             #   "需要 212 / 可用 214"，看着就是字顶到右边缘。
             avail = self.width() - chk - 42
             if getattr(self, "_ndi_stacked", False):
@@ -1460,7 +1460,7 @@ class OutputPanel(QWidget):
                     room = avail
                 self._ndi_stacked = want
                 # ⚠ 行高自己钉死：`QGridLayout` 对 hasHeightForWidth 的 item 会退回
-                #
+                #   用 `sizeHint().height()`（实测 32px = 两行），于是并排时那一格
                 #   凭空多出一行高度、文本飘在中间。按"当前实际可用宽度"算才对。
                 hh = self.lbl_ndi_name.heightForWidth(max(40, int(room)))
                 if hh > 0:

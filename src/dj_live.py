@@ -10,7 +10,8 @@ import time
 import uuid
 
 from dj_follow import DeckFrame, FollowSession
-from dj_identity import TrackIdentity, VersionMatch, contradicts, resolve_version
+from dj_identity import (TrackIdentity, VersionMatch, contradicts, flac_audio_id,
+                         resolve_version)
 from dj_receiver import Receiver, numeric
 from dj_selection import DeckState
 from song_identity import local_song_id
@@ -169,7 +170,9 @@ class LiveInput:
         self.session_bindings = {}
         self.library, self.covers = {}, {}
         self.lookup = {}
+        self.heard = {}             # path -> song ids found by sound, None while listening
         self.refresh = True
+        self.relook = False
         self._catalog_sig = None
         self._catalog_check = 0.0
         self.status = "starting"
@@ -252,6 +255,7 @@ class LiveInput:
                         self._catalog_sig = sig
                         self.library, self.covers = catalog(self.cfg)
                         self.lookup.clear()
+                        self.heard = {}
                         self.images.clear()
                 try:
                     raw = provider.snapshot()
@@ -302,9 +306,69 @@ class LiveInput:
                     return VersionMatch("exact", manual, min(identity.duration_s, item.duration_s))
             return VersionMatch("conflict")
         # The remote path never reaches file I/O. Only the local catalog provides cover paths.
-        return resolve_version(identity, self.library)
+        version = resolve_version(identity, self.library)
+        if version.status in ("exact", "ambiguous") or self.settings["mode"] == "lan":
+            return version
+        return self._same_audio(identity) or self._same_sound(identity) or version
+
+    def _same_audio(self, identity):
+        """The same recording in another file, whatever its tags say."""
+        from dj.artwork import _local_audio
+
+        def audio_id(path):
+            try:
+                local = _local_audio(path) if path.lower().endswith(".flac") else None
+                return flac_audio_id(local) if local else b""
+            except (OSError, ValueError):
+                return b""
+        current = audio_id(identity.path) if identity.duration_s else b""
+        if not current:
+            return None
+        hits = [sid for sid, item in self.library.items()
+                if item.duration_s and abs(item.duration_s - identity.duration_s) <= 1.0
+                and audio_id(item.path) == current]
+        if len(hits) != 1:
+            return VersionMatch("ambiguous") if hits else None
+        return VersionMatch("exact", hits[0],
+                            min(identity.duration_s, self.library[hits[0]].duration_s))
+
+    def _same_sound(self, identity):
+        """Fingerprints cover every format. They take about a second, so listen aside
+        and let the deck be matched again when the answer is in."""
+        path, length = identity.path, identity.duration_s
+        wanted = {sid for sid, item in self.library.items() if length and item.duration_s
+                  and abs(item.duration_s - length) <= 1.0}
+        if not path or not wanted:
+            return None
+        if path not in self.heard:
+            self.heard[path] = None
+            threading.Thread(target=self._listen, args=(path, wanted, self.heard),
+                             name="DJ recording", daemon=True).start()
+        hits = [sid for sid in self.heard[path] or () if sid in wanted]
+        if len(hits) != 1:
+            return VersionMatch("ambiguous") if hits else None
+        return VersionMatch("exact", hits[0], min(length, self.library[hits[0]].duration_s))
+
+    def _listen(self, path, wanted, heard):
+        from app_paths import runtime_root, storage_join
+        from dj.artwork import _local_audio
+        from dj_recording import same_recording
+        found = []
+        try:
+            local = _local_audio(path)
+            if local:
+                found = same_recording(local, wanted,
+                                       storage_join(runtime_root(), "fingerprints.db"))
+        except Exception:
+            LOG.warning("DJ track could not be compared by sound", exc_info=True)
+        heard[path] = found
+        if found and heard is self.heard:
+            self.relook = True
 
     def consume(self, raw, now):
+        if self.relook:
+            self.relook = False
+            self.lookup.clear()
         session = raw.get("session")
         if session != self.session or not hasattr(self, "follow"):
             self.session = session
@@ -353,3 +417,4 @@ class LiveInput:
             return
         live_decks = tuple(n for n, frame in frames.items() if frame.state.live is True)
         self.latest = (now, decision, cue, current, tuple(rows), matches, live_decks)
+

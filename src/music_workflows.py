@@ -645,7 +645,7 @@ class MusicWorkflowController:
         """
         win = self.win
         # 计时：现场「点清除后卡死」（2026-10-30 02:06）就是这段慢到 3 分钟。
-        #
+        # 现在 `purge_except` 改成重建表（实测 0.16 秒 / 146 万行），但**留着这行日志**：
         # 库规模是用户环境变量，下次变慢要能一眼看到是哪一步。
         _t_all = time.perf_counter()
         # ★★★ 白名单必须在**动 `music_meta` 之前**算：四级反查要用里面的
@@ -710,7 +710,7 @@ class MusicWorkflowController:
         except Exception as _e:                                  # noqa: BLE001
             print("[曲库] 清除后重建识别器失败：%s: %s" % (type(_e).__name__, _e))
         _dt = time.perf_counter() - _t_all
-        #
+        # 阈值 5 秒：重建表要"搬保留的行 + 重建两个索引"，259 万行的真实库实测 3.98 秒
         # （146 万行时 1.9 秒）⇒ 按库规模正常增长，不该报"偏慢"。超过 5 秒才值得看。
         print("[曲库] 清除分析数据完成：%.2f 秒%s"
               % (_dt, "  ⚠ 偏慢，检查库规模/磁盘" if _dt > 5.0 else ""))

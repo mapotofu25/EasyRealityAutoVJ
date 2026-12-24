@@ -222,3 +222,4 @@ class Controls:
             self.monitor.raise_()
         elif self.monitor:
             self.monitor.hide()
+

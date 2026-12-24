@@ -24,3 +24,4 @@ def test_cue_backup_only_suppressed_by_playable_exact_match(tmp_path):
         db.execute("DELETE FROM fingerprints")
         db.commit()
         assert lib.cue_aliases(base, songs) == {}
+

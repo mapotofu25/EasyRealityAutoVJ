@@ -30,7 +30,7 @@ except Exception:                                          # noqa: BLE001
     glfw = None
 
 from PySide6.QtGui import QImage
-from gpu_frames import BcFrame
+from gpu_frames import BcFrame, Nv12Frame
 
 _LAYER_VERT = """
 #version 330 core
@@ -67,6 +67,7 @@ in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform sampler2D u_lut;
 uniform float u_use_lut;
+uniform bool u_lut_gray;
 uniform bool u_mapping_alpha;
 out vec4 o_color;
 void main() {
@@ -75,6 +76,8 @@ void main() {
         // Match ColorRenderer.apply_bgra_inplace: LUT the stored channels,
         // preserve alpha, and address integer LUT entries without interpolation.
         ivec3 index = ivec3(round(clamp(c.rgb,0.0,1.0)*255.0));
+        // Duotone maps the luminance; the coefficients are cv2.COLOR_BGR2GRAY's.
+        if (u_lut_gray) index = ivec3(round(dot(vec3(index),vec3(0.299,0.587,0.114))));
         c.r = texelFetch(u_lut,ivec2(index.r,0),0).r;
         c.g = texelFetch(u_lut,ivec2(index.g,0),0).g;
         c.b = texelFetch(u_lut,ivec2(index.b,0),0).b;
@@ -197,6 +200,8 @@ class SceneStage:
         self._fbo_out_key = None
         self._tex_slots = {}
         self._bc_textures = None
+        self._nv12_textures = None
+        self._subtract = None
         self._lut_tex = None
         self._lut_key = None
         self._tid = None
@@ -352,6 +357,10 @@ class SceneStage:
                 self._bc_textures = BcTextures(self._ctx)
             except Exception:                                  # noqa: BLE001
                 pass
+            from gpu_blend import SubtractBlend
+            from gpu_nv12_texture import Nv12Textures
+            self._nv12_textures = Nv12Textures(self._ctx)
+            self._subtract = SubtractBlend(self._ctx)
             try:
                 info = self._ctx.info
                 self._log("GPU 场景合成已启用（moderngl）：%s %s，初始化 %.0fms"
@@ -415,6 +424,8 @@ class SceneStage:
             # 8-bit premultiplication before any layer transform/filtering.
             tex = self._bc_textures.upload(slot, img)
             return tex, 0, 0
+        if isinstance(img, Nv12Frame):
+            return self._nv12_textures.upload(slot, img), 0, 0
         try:
             ck = int(version) if version is not None else int(img.cacheKey())
         except Exception:                                      # noqa: BLE001
@@ -863,15 +874,26 @@ class SceneStage:
             # 每层 glBufferSubData 等待上一层 draw 完成（真机 50ms 的根因）。
             self._build_index = 0
             draws = []
+            # 「减少」按 CPU 的规则最后算：先画完所有普通图层，再逐个图层相减。
+            subtract = {}
             for lay in reversed(layers):
-                draws.extend(self._layer_quads(lay, mapping_alpha=mapping_alpha))
-            if self._bc_textures is not None:
+                quads = self._layer_quads(lay, mapping_alpha=mapping_alpha)
+                if "subtract" in lay:
+                    subtract.setdefault(lay["subtract_group"], (lay["subtract"], []))[1].extend(quads)
+                else:
+                    draws.extend(quads)
+            normal = len(draws)
+            for _op, quads in subtract.values():
+                draws.extend(quads)
+            for textures, kind in ((self._bc_textures, BcFrame), (self._nv12_textures, Nv12Frame)):
+                if textures is None:
+                    continue
                 active_slots = {str(lay.get('slot') or ('L:%d' % id(lay.get('img')))) for lay in layers
-                                if isinstance(lay.get('img'), BcFrame)}
-                for slot in list(self._bc_textures.slots):
+                                if isinstance(lay.get('img'), kind)}
+                for slot in list(textures.slots):
                     if slot not in active_slots:
-                        self._bc_textures.release_slot(slot)
-            # BC normalization uses its own FBO/viewport and disables blending.
+                        textures.release_slot(slot)
+            # BC/NV12 normalization uses its own FBO/viewport and disables blending.
             fbo_a.use()
             self._ctx.viewport = (0, 0, w, h)
             self._ctx.enable(moderngl.BLEND)
@@ -885,7 +907,7 @@ class SceneStage:
                     for i in range(0, len(blobs), 128):
                         chunk = b''.join(blobs[i:i + 128])
                         self._vbo.write(chunk, offset=i * 64)
-                for i, (tex, bgra, premul, op, blend, _blob) in enumerate(draws):
+                for i, (tex, bgra, premul, op, blend, _blob) in enumerate(draws[:normal]):
                     if blend in ("lighten", "darken", "multiply"):
                         if self._destination_blend is None:
                             from gpu_blend import DestinationBlend
@@ -903,6 +925,20 @@ class SceneStage:
                     self._set_blend(blend)
                     self._vao.render(moderngl.TRIANGLE_STRIP, 4, i * 4)
                 self._ctx.blend_equation = moderngl.FUNC_ADD
+            first = normal
+            for strength, quads in subtract.values():
+                self._subtract.begin((w, h))
+                self._set_blend("normal")
+                for tex, bgra, premul, op, _blend, _blob in quads:
+                    self._prog['u_tex'].value = 0
+                    self._prog['u_opacity'].value = op
+                    self._prog['u_bgra'].value = int(bgra)
+                    self._prog['u_premul'].value = int(premul)
+                    tex.use(0)
+                    self._vao.render(moderngl.TRIANGLE_STRIP, 4, first * 4)
+                    first += 1
+                self._subtract.apply(fbo_a, fbo_b, strength)
+                fbo_a, fbo_b = fbo_b, fbo_a
             if bool(scene.get("blackout")):
                 self._ctx.clear(0.0, 0.0, 0.0, 1.0)
             lut_img = scene.get("lut")
@@ -937,6 +973,7 @@ class SceneStage:
             if lut_tex is not None:
                 lut_tex.use(1)
                 self._final['u_use_lut'].value = 1.0
+                self._final['u_lut_gray'].value = bool(scene.get("lut_gray"))
             else:
                 self._final['u_use_lut'].value = 0.0
             self._vao_final.render(moderngl.TRIANGLE_STRIP)
@@ -1067,6 +1104,7 @@ class SceneStage:
                 "readback_bytes": self._readback_bytes,
                 "bc_uploads": self._bc_textures.uploads if self._bc_textures else 0,
                 "bc_bytes": self._bc_textures.bytes_uploaded if self._bc_textures else 0,
+                "nv12_uploads": self._nv12_textures.uploads if self._nv12_textures else 0,
                 "max_tex": self._max_tex,
                 "parts": dict(getattr(self, "_parts", {}) or {})}
 
@@ -1079,6 +1117,12 @@ class SceneStage:
             if self._bc_textures is not None:
                 self._bc_textures.close()
                 self._bc_textures = None
+            if self._nv12_textures is not None:
+                self._nv12_textures.close()
+                self._nv12_textures = None
+            if self._subtract is not None:
+                self._subtract.close()
+                self._subtract = None
             if self._destination_blend is not None:
                 self._destination_blend.close()
                 self._destination_blend = None

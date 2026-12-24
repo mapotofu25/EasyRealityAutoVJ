@@ -681,7 +681,7 @@ class MusicScanThread(QThread):
                 r["fp_id"] = fp_sig
                 # ★ 文件字节 md5（码表认歌 ⓪ 级）：「同一个文件是确定判据」，与 ① 级**互补**
                 #   —— ① 抗改名/换容器（同一段音频重编码仍命中），⓪ 抗"指纹算不出来 /
-                #
+                #   指纹算法版本变了"。成本实测 0.079s/首（534 MB/s，38~51MB 的 flac）。
                 #   ⚠ 老歌已有就直接搬（`old_md5` 快照），重复扫描不重复读盘。
                 fmd5 = str(old_md5.get(p) or "")
                 if not fmd5:
@@ -702,7 +702,7 @@ class MusicScanThread(QThread):
                 except Exception:
                     pass
                 # ★ 歌曲封面（列表左侧那张图）：**在建库时离线取一次**入库。
-                #
+                #   演出中列表只读缓存路径，绝不为了封面去开容器/解码（实测 12~18ms/首）。
                 #   ⚠ 单独 try：取不到封面（无内嵌也无同目录图）不能影响曲风/网格入库。
                 try:
                     import music_cover as _mcover

@@ -637,3 +637,4 @@ if __name__=='__main__':
   from erlib.drop_dip import annotations
   rows=analyze(path,g)
   print(json.dumps(dict(bpm=g['bpm'],sections=rows,energy_dips=annotations(rows,x,sr,g['bpm']))))
+

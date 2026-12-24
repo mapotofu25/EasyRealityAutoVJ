@@ -7,7 +7,7 @@ import numpy as np
 from PySide6.QtGui import QImage
 
 
-ALPHA_PIXFMT_MARKS = ("rgba", "bgra", "yuva", "argb", "abgr", "ya8", "pal8")
+ALPHA_PIXFMT_MARKS = ("rgba", "bgra", "yuva", "gbrap", "argb", "abgr", "ya8", "pal8")
 ALPHA_SCAN_FRAMES = 24
 ALPHA_SCAN_STEP = 4
 

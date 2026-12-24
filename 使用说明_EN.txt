@@ -1,6 +1,6 @@
-Easy Reality AutoVJ 1.5 fix2 — User Guide
+Easy Reality AutoVJ 1.6 fix — User Guide
 ====================================
-Version 2026.12.07.01
+Version 2026.12.23.05
 
 1. What this is
 ---------------
@@ -88,12 +88,13 @@ Cue Sheets — import .ercue cue-sheet packages and bind them to layers.
   move away to stop. You can also right-click "Live preview". Images/GIF use static thumbnails.
 - Video thumbnails travel in the adjacent .eravjmeta file. Copy it with the video to reuse analysis and thumbnails on another computer.
 - What "Scan clips" does:
-    1) Detects ultra-wide clips (aspect ratio >= 2.2) — not transcoded, only listed;
-    2) Transcodes when needed: no alpha -> DXV, alpha -> ProRes 4444;
+    1) Detects ultra-wide clips (aspect ratio >= 2.2); they keep their resolution;
+    2) Offers DXV conversion for clips the graphics card cannot decode.
+       Clips with alpha below 4K are kept as they are;
     3) Tags motion, flicker, coverage and role.
   "Rescan all" clears old tags and recomputes everything.
 - GPU decode: with "GPU decode" enabled, DXV clips are decompressed on the GPU,
-  using much less CPU. Unsupported cards/clips fall back automatically — never
+  using much less CPU. NVIDIA cards also decode H.264, HEVC, VP8, VP9, AV1 and MPEG clips. Unsupported cards/clips fall back automatically — never
   a black screen.
 
 

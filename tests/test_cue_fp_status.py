@@ -15,7 +15,7 @@ def test_cue_import_status(locale, local, added, empty):
     set_lang(locale)
     try:
         def status(**result):
-            job = SimpleNamespace(kind='ingest', pkg='Sample87.ercue', result=result)
+            job = SimpleNamespace(kind='ingest', pkg='R87.ercue', result=result)
             return CueSheetPanel._fp_text(job)
 
         old = dict(path='', n_query=0)
@@ -23,7 +23,7 @@ def test_cue_import_status(locale, local, added, empty):
         new = dict(path='', n_query=50)
         same = {'fp2-1': 'track.mp3'}
         full = status(tracks=0, hashes=0, same=same, same_tracks=[hit])
-        assert local in full and empty not in full and 'Sample87.ercue' in full
+        assert local in full and empty not in full and 'R87.ercue' in full
         partial = status(tracks=1, hashes=42, same=same, same_tracks=[hit, new, old])
         assert local in partial and added in partial
         assert empty in status(tracks=0, hashes=0, same={}, same_tracks=[old])

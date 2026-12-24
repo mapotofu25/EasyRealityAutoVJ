@@ -133,3 +133,4 @@ def test_busy_gpu_skips_cpu_postfx_for_that_frame():
                         _postfx_reset_trails=lambda key: None)
     h._apply_postfx = AutoVJEngine._apply_postfx.__get__(h)
     assert h._apply_postfx({}, canvas=object()) is None
+

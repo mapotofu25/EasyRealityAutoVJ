@@ -59,6 +59,10 @@ def _publish_proxy(tmp, dst):
         os.unlink(tmp)
 
 
+def _careful(job):
+    return bool(job.get("careful") or job.get("uhd"))
+
+
 def _source_identity(path):
     stat = os.stat(path)
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
@@ -149,6 +153,8 @@ def _iter_bgra(job):
     c = av.open(src, metadata_errors="replace")
     try:
         for fr in c.decode(video=0):
+            if fr.rotation:
+                raise RuntimeError("素材带旋转标记，转码后方向会错，已保留原片")
             try:
                 yield fr.to_ndarray(format="bgra")
             except Exception:                                  # noqa: BLE001
@@ -170,10 +176,10 @@ class ProxyConvertWorker(QThread):
         self.lib_dir = lib_dir
         self._stop = False
         self._last_warn = ""
-        #
+        # ★ 2026-11-21：多文件并行。DXV 编码器本身是单线程（实测 1080p 只有
         #   ~16 fps，threads/thread_type 都不起作用），单文件串行时整机 CPU
         #   只有 10~15% —— 16 核里 14 核在闲着。改成多个文件同时转，
-        #
+        #   实测 2 路 1.8×、4 路 2.9×（CPU 允许时）。文件源/目标同盘时受磁盘限制，
         #   所以上限压到 3 路。
         self._lock = threading.Lock()
         self._done = 0
@@ -257,8 +263,8 @@ class ProxyConvertWorker(QThread):
             except PermissionError:
                 pass  # A player can open the source between the check and replace.
         if overwrite:
-            dst = (_uhd_proxy_dst if job.get("uhd") else _proxy_dst)(src, self.lib_dir)
-        if job.get("uhd"):
+            dst = (_uhd_proxy_dst if _careful(job) else _proxy_dst)(src, self.lib_dir)
+        if _careful(job):
             _publish_proxy(tmp, dst)
         else:
             os.replace(tmp, dst)
@@ -270,7 +276,7 @@ class ProxyConvertWorker(QThread):
         fps = max(1.0, float(job.get("fps") or 30.0))
         tw, th = int(job["tw"]), int(job["th"])
         alpha = bool(job.get("alpha", False))
-        uhd = bool(job.get("uhd"))
+        uhd = _careful(job)
         source_stat = _source_identity(src) if uhd else None
         overwrite = may_replace(job["item"], src, self.lib_dir, self._path_in_use)
         dst = src if overwrite else (
@@ -303,7 +309,7 @@ class ProxyConvertWorker(QThread):
                 except StopIteration:
                     break
                 except Exception as exc:                       # noqa: BLE001
-                    #
+                    # 源文件尾部损坏（实测 1 (22).mov 第 2324/2375 帧起
                     # `avcodec_send_packet() Invalid data`）：已经转好的
                     # 部分仍然可用，别把整个代理丢掉。
                     if uhd or n <= 0:
@@ -319,6 +325,9 @@ class ProxyConvertWorker(QThread):
                     raise RuntimeError("已取消")
                 if uhd and n % 12 == 0:
                     self._check_space(directory)
+                # 透明探测只看开头几帧；DXV 写不出透明，中途才出现的在这里拦下。
+                if not alpha and bgra[:, :, 3].min() < 255:
+                    raise RuntimeError("第 %d 帧有透明，转 DXV 会丢失，已保留原片" % (n + 1))
                 if bgra.shape[1] != tw or bgra.shape[0] != th:
                     bgra = cv2.resize(bgra, (tw, th), interpolation=cv2.INTER_AREA)
                 vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(bgra), format="bgra")

@@ -481,7 +481,7 @@ class FingerprintDB:
                          就拿 `int`，行为与改动前**逐值一致**。
         """
         # 重扫时先删该曲旧指纹，防止库膨胀、匹配变慢（DELETE+INSERT 同一隐式事务）
-        #
+        # ★ `idx_song` 索引让这条 DELETE 从"全表扫描"变成按索引定位（2026-09-26 实测 0.000s）。
         self.conn.execute("DELETE FROM fingerprints WHERE song_id=?", (song_id,))
         hs = hashes if hashes is not None else fingerprint_audio(sig, sr)
         rows = [(h, song_id, off) for h, off in hs]
@@ -587,7 +587,7 @@ class FingerprintDB:
                 #   它把真实位置（182 票）挤掉 ⇒ `raw` 在 29/34/1 之间跳 ⇒
                 #   电荷条的"每拍 +0.5s"判据永远不成立 ⇒ 永不确认。
                 #   判据取 `max(3, 全局最高票 × 10%)`：
-                #
+                #     · 同一段音频在歌里出现两次 ⇒ 两处票数同量级（实测 35 vs 58 = 60%）
                 #       ⇒ 仍然会被选中，**原有"防重复段落挑错位置"的能力不受影响**；
                 #     · 纯噪声候选只有 1~3 票 ⇒ 被拒 ⇒ 退回全局众数（等于没有 hint）。
                 #   ⚠ 早先 QA 结论是"投票比区分不了 hint 正确但弱 / hint 错误"——
@@ -664,7 +664,7 @@ class FingerprintDB:
         # ★ 2026-10-25：**命中哈希率**（有多少查询哈希在库里出现过，不看白名单）。
         #   为什么要它：DJ 混音视频里的歌常被 beatmatch 调速（保留音高、只改速度），
         #   谱峰频率不变 ⇒ 哈希照样命中，但**位置整体漂移** ⇒ 单对齐票被打散、
-        #
+        #   过不了「单点 ≥80」的门槛。命中率高（实测 85~91%）说明"库里就是这段录音"，
         #   这比单点票更可靠地区分「同一首歌被变速」与「另一首相似的歌」。
         seen = set()
         # 批量 IN 查询（分块避开 SQLite 999 变量上限）

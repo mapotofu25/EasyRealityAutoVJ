@@ -1,4 +1,4 @@
-from types import SimpleNamespace as NS
+﻿from types import SimpleNamespace as NS
 
 import pytest
 from PySide6.QtCore import QEvent, Qt

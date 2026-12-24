@@ -1,4 +1,4 @@
-"""Only background jobs with an engine pause gate should say they are paused."""
+﻿"""Only background jobs with an engine pause gate should say they are paused."""
 from types import SimpleNamespace as NS
 
 import pytest

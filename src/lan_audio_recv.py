@@ -393,7 +393,7 @@ class LanDevice:
         #   广播；如果我们只是被动等，就永远等不到 —— 现场症状正是"对面明明在发，
         #   这台就是收不到"。主动宣告 = 告诉对方"我在这，把音频发给我"。
         # ⚠⚠ 宣告**不在本线程做**（`arp -a` 要 150ms+，会把出块间隔 P99 拖炸，
-        #
+        #   实测 23ms → 160ms）。这里只等节拍，实际发送在 `_announce_worker`。
         while not self._stop.is_set():
             try:
                 buf, addr = self._sock.recvfrom(65536)

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """VirtualDJ 适配器：Network Control HTTP 主路径，OSC 被动兜底。
 
 VDJ 侧：扩展插件安装 Network Control，默认 HTTP 80；无需改端口。
@@ -596,3 +596,5 @@ class VirtualDjAdapter(Adapter):
         except Exception:                                        # noqa: BLE001
             self.stats["errors"] += 1
         return text
+
+

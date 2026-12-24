@@ -2052,7 +2052,7 @@ ZH2EN.update({
     "主屏「{}」与单屏共用设置，自动前景图层 {} 个。": "Main screen “{}” shares single-screen settings. Automatic foreground layers: {}.",
     "当前屏幕「{}」，自动前景图层 {} 个。": "Current screen “{}”. Automatic foreground layers: {}.",
     "Build Up 演出 · {}拍（点击确定）": "Build Up performance section · {} beats (click to confirm)",
-    "4K 转 1080p 后，复制或移动入库的文件会被覆盖，仅引用或正在使用的文件会另存代理。转码后文件可能更大，可分批选择或仅打标。": "Converting 4K to 1080p replaces files copied or moved into the library. Linked files and files in use get separate proxies. Converted files may be larger. You can select batches or just tag the clips.",
+    "转码后，复制或移动入库的文件会被覆盖，仅引用或正在使用的文件会另存代理。转码后文件可能更大，可分批选择或仅打标。": "Converting replaces files copied or moved into the library. Linked files and files in use get separate proxies. Converted files may be larger. You can select batches or just tag the clips.",
     "Build Up 演出": "Build Up performance section",
     "Build Up 演出 · {}拍": "Build Up performance section · {} beats",
     "Build Up 演出：{} · {}拍": "Build Up performance section: {} · {} beats",

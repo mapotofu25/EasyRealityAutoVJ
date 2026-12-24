@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from PySide6.QtGui import QImage
 
-from gpu_frames import BcFrame
+from gpu_frames import BcFrame, Nv12Frame
 from gpu_frame_transport import InputBuffers
 from gpu_stage_mgl import SceneStage
 
@@ -82,6 +82,31 @@ def test_bc_matches_legacy_decoder_resize_alpha_and_crop(fmt, alpha, flatten, cr
         assert stage.stats()['bc_uploads'] == 2
         stage.compose(scene(img))
         assert not stage._bc_textures.slots
+    finally:
+        stage.close()
+
+
+@pytest.mark.parametrize('full_range', [False, True])
+@pytest.mark.parametrize('crop', [False, True])
+def test_nv12_matches_cpu_conversion(full_range, crop):
+    y, x = np.mgrid[0:48, 0:64]
+    luma = (30 + 2*x + 1.5*y).astype(np.uint8)
+    chroma = np.stack([90 + x[::2, ::2], 170 - y[::2, ::2]], 2).astype(np.uint8)
+    nv12 = Nv12Frame('clip', 1, 64, 48, luma.tobytes() + chroma.tobytes(), full_range)
+    if crop:
+        nv12 = nv12.copy(6, 4, 32, 24)
+    stage = SceneStage()
+    assert stage.ensure(), stage.last_error
+    try:
+        w, h = nv12.width(), nv12.height()
+        def render(img, slot):
+            return pixels(stage.compose(dict(w=w, h=h, layers=[dict(img=img, w=w, h=h, slot=slot)])))
+        delta = np.abs(render(nv12, 'gpu').astype(int) - render(nv12.to_image(), 'cpu').astype(int))
+        assert delta.max() <= 4 and delta.mean() < 1.5, (delta.max(), delta.mean())
+        assert not stage._nv12_textures.slots       # replaced by the QImage scene
+        render(nv12, 'gpu')
+        render(nv12, 'gpu')
+        assert stage.stats()['nv12_uploads'] == 2   # an unchanged frame is not uploaded again
     finally:
         stage.close()
 
@@ -195,6 +220,19 @@ def test_stalled_renderer_times_out_without_reusing_leased_inputs():
     client._last_ack_at = time.monotonic()-5
     assert not client.submit([dict(sid='stalled')])
     assert client._pending == {1}
+    client.close()
+
+
+def test_engine_freeze_is_not_blamed_on_the_renderer():
+    from gpu_render_client import GpuRenderClient
+    client = GpuRenderClient()
+    client.alive = lambda: True
+    client._pending.update((1, 2, 3))
+    client._got_ack = True
+    client._last_ack_at = client._last_submit_at = time.monotonic()-20
+    assert client.submit([dict(sid='resumed')])
+    client._last_ack_at = time.monotonic()-5
+    assert not client.submit([dict(sid='stalled')])
     client.close()
 
 

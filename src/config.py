@@ -142,7 +142,7 @@ DEFAULTS = {
         # ⚠ 默认关闭：实测引擎定时器下只能跑 ~24fps（GPU 回读/上下文同步），
         #   而 CPU 路径可稳定 30fps。需要“省 CPU 优先于帧率”的静态图场景可手动开。
         "gpu_compose": False,
-        #
+        # 视频图层是否也走 GPU 合成。实测 720p 下 Qt GL 的逐帧纹理上传比 CPU
         # QPainter 慢，默认只让静态图/GIF 走 GPU；4K 或特殊素材可自行打开。
         "gpu_compose_video": False,
         # GPU 后处理（预留；当前 CPU 后处理已做专项优化，未启用时为 False）
@@ -638,7 +638,7 @@ class Config:
             # ★★ 2026-12-04（用户：点一下界面卡一下，视频预览也停）：
             #   非强制保存一律交给后台合并写入线程，GUI 线程**绝不做 fsync**。
             #   实测 split state 单次 save = 242~275ms（其中 6 次 fsync ≈ 219ms；
-            #
+            #   见 .agent/2026-12-04-03-20 的 benchmark）。旧逻辑只合并 0.4s 内的连续
             #   调用：正常一秒点一下，每次都会在 GUI 线程真写一次 ⇒ 整窗 + 预览一起停。
             #   `request_save()` 只标脏并起 0.45s 定时器，定时器线程再 `save(force=True)`。
             #   退出/导出/迁移等需要“立刻落盘”的路径仍显式走 `flush()` / `save(force=True)`。

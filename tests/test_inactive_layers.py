@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """单屏模式下「当前输出用不到的图层」不解码/不报警（2026-11-30 B1）。"""
 import sys
 from types import SimpleNamespace

@@ -37,3 +37,4 @@ def test_overlap_excludes_muted_deck_and_keeps_loop_distinct():
         header = dj_display(source, t)["dj_header"]
         assert (T("叠歌中") in header) == bool(level)
         assert "Loop" not in header
+

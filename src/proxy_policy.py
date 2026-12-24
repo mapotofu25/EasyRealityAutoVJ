@@ -117,20 +117,40 @@ def _target_size(w, h):
     return _even(w * s), _even(h * s)
 
 
-def recommend_proxy(m, alpha):
-    """只根据媒体属性选择输出格式。已有代理由调用方检查。"""
+_NAMES = {"h264": "H.264", "hevc": "HEVC", "vp8": "VP8", "vp9": "VP9", "av1": "AV1",
+          "libdav1d": "AV1", "mjpeg": "MJPEG", "prores": "ProRes", "dnxhd": "DNxHD",
+          "cfhd": "CineForm", "qtrle": "QuickTime Animation", "hap": "HAP", "png": "PNG",
+          "rawvideo": "RAW"}
+_LIGHT = ("h264", "hevc", "vp9", "av1", "libdav1d")
+
+
+def recommend_proxy(m, alpha, gpu=None):
+    """只根据媒体属性选择输出格式。已有代理由调用方检查。
+
+    `gpu`：显卡能否直接解码这个素材（`media_manager.nvdec_supports`）；None = 没开 GPU 解码。
+    能解的不转，解不了的转 DXV。DXV 不走 NVDEC，由下面的分支判断能不能走 GPU。
+    """
     codec, pf = m["codec"], m["pf"]
+    old_dxv = codec == "dxv" and m.get("tag") == "DXDI"
     w, h, dur = m["w"], m["h"], m["dur"]
     if w <= 0 or h <= 0:
         return None, "分辨率未知"
     px = w * h
-    if w / h >= 2.2:
+    wide = w / h >= 2.2
+    if m.get("hidden_alpha"):
+        return None, "透明层在独立数据里，转码会丢失，保留原片"
+    if wide and (gpu is not False or alpha or codec == "dxv" and not (
+            old_dxv or "yuv" in pf or w % 4 or h % 4)):
         return None, "超宽素材：保持原分辨率，不转码"
+    if gpu:
+        return None, "显卡可以直接解码"
 
-    # UHD and DCI 4K also need a proxy option on hardware-decodable sources.
     # Classify by source dimensions before the codec-specific shortcuts.
-    uhd = max(w, h) >= 3840 and min(w, h) >= 2160
-    if uhd:
+    uhd = not wide and max(w, h) >= 3840 and min(w, h) >= 2160
+    if wide:
+        target, category = "dxv", "显卡不能解码的超宽素材"
+        reason = "转 DXV 走 GPU，保持原分辨率。转码文件可能比原片大很多。"
+    elif uhd:
         alpha = alpha or pf.startswith(("yuva", "gbrap", "argb", "bgra", "ya"))
         target = "prores" if alpha else "dxv"
         category = "4K 带 Alpha" if alpha else "4K 降 1080p"
@@ -143,6 +163,12 @@ def recommend_proxy(m, alpha):
             category = "DXV-YUV 带 Alpha" if alpha else "DXV-YUV 格式"
             reason = ("DXV-YUV 带 alpha：只能 CPU 软解，转 ProRes 保透明"
                       if alpha else "DXV-YUV 只能 CPU 软解，转 DXV 走 GPU")
+        elif old_dxv:
+            # DXV 1/2 的压缩块不是 BC 纹理，播放器只能软解。
+            if alpha:
+                return None, "旧版 DXV 带 alpha：转 ProRes 后仍用 CPU，保留原片"
+            target, category = "dxv", "旧版 DXV 格式"
+            reason = "旧版 DXV 只能 CPU 软解，转新版 DXV 走 GPU"
         elif px > PX_1080 * 1.02:
             target = "prores" if alpha else "dxv"
             category = "高分辨率 DXV 带 Alpha" if alpha else "高分辨率 DXV 降 1080p"
@@ -159,21 +185,20 @@ def recommend_proxy(m, alpha):
                       "DXV 尺寸不是 4 的倍数，GPU 会退回 CPU；pad 到 4 倍数走 GPU")
         else:
             return None, "1080p DXV 已走 GPU"
-    elif codec == "mjpeg":
-        if px > 1280 * 720 * 1.02:
-            target = "dxv"
-            category = "MJPEG 格式"
-            reason = "MJPEG 只能 CPU 解码，转 DXV 走 GPU"
-        else:
-            return None, "720p MJPEG 解码便宜"
-    elif codec == "qtrle":
-        return None, "qtrle 解码快，保留 alpha"
-    elif codec in ("h264", "hevc", "vp9", "av1"):
-        return None, "H.264/HEVC 可不转（NVDEC）"
+    elif not codec:
+        return None, "编码未知"
+    elif alpha:
+        # 自带的 DXV 编码器写不出透明，ProRes 又比多数原片更吃 CPU。
+        return None, "带透明：转 ProRes 后仍用 CPU，保留原片"
+    elif gpu is None and codec in _LIGHT:
+        return None, "没开 GPU 解码，4K 以下不转"
     else:
-        return None, "格式 %s 不在转码规则内" % (codec or "?")
+        name = _NAMES.get(codec, codec.upper())
+        target = "dxv"
+        category = ("显卡不能解码的 %s" if codec in _LIGHT else "%s 格式") % name
+        reason = "显卡不能解码，只能用 CPU；转 DXV 走 GPU"
 
-    tw, th = _target_size(w, h)
+    tw, th = (_even(w), _even(h)) if wide else _target_size(w, h)
     if target == "dxv" and (tw % 4 or th % 4):
         tw = (int(tw) + 3) // 4 * 4
         th = (int(th) + 3) // 4 * 4
@@ -183,9 +208,11 @@ def recommend_proxy(m, alpha):
     else:
         speed = 0.31 if px > PX_1080 * 1.02 else 1.20
     eta = dur / max(0.05, speed) + 0.4
-    out_mb = dur * (5.0 if target == "dxv" else 34.0)
+    out_mb = dur * (5.0 if target == "dxv" else 34.0) * max(1.0, tw * th / PX_1080)
     return {
         "uhd": uhd,
+        # 除原有的几类外，都按 4K 的流程校验帧数和源文件后才替换原片。
+        "careful": uhd or wide or old_dxv or codec not in ("dxv", "mjpeg"),
         "source_frames": m.get("frames", 0),
         "codec": codec,
         "pf": pf,

@@ -186,7 +186,7 @@ class OutputWindow(QWidget):
             self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
 
         # ---- 画面子控件：按缩放倍率自动选择 CPU / GPU ----
-        #
+        # 1:1 或小幅缩放时用 CPU（1280x720 输出实测 0.08~0.2ms/帧，比上传
         # GPU 纹理更稳，也能绕开某些虚拟显示器/采集卡驱动的 OpenGL 卡顿）；
         # 只有真正需要放大（例如 720p 画布全屏到 1080p/4K）才启用 GPU。
         self._layout = QVBoxLayout(self)

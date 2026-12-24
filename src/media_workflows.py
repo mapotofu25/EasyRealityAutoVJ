@@ -1098,8 +1098,8 @@ class MediaWorkflowController:
             pass
         lay.addWidget(head)
 
-        if any(j.get("uhd") for j in plan.get("jobs", ())):
-            info = QLabel("4K 转 1080p 后，复制或移动入库的文件会被覆盖，仅引用或正在使用的文件会另存代理。转码后文件可能更大，可分批选择或仅打标。")
+        if plan.get("jobs"):
+            info = QLabel("转码后，复制或移动入库的文件会被覆盖，仅引用或正在使用的文件会另存代理。转码后文件可能更大，可分批选择或仅打标。")
             info.setWordWrap(True)
             lay.addWidget(info)
 

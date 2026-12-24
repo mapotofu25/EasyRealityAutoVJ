@@ -46,3 +46,5 @@ def aggregate(m,e,x,b,segments):
         energy=np.average(raw,weights=weights)
         result.append((t,u,ty,round(float(energy),2)))
     return result
+
+

@@ -220,3 +220,4 @@ class Receiver:
         return dict(session=self.owner, decks=rows, source={"connected": bool(rows) and ok},
                     mix=self.mix.get("mix", {}) if fresh else {},
                     mixer=self.mix.get("mixer", {}) if fresh else {})
+

@@ -30,12 +30,13 @@ import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal, Qt, QRectF, Slot, QMetaObject
 from PySide6.QtGui import QImage, QPainter, QColor
 
+from dj_gpu_share import DjGpuShare
 from media_manager import make_player, _STALL_SECS
 from match_engine import match_clips, section_choices
 import build_up_timing
 import show_output
 import show_tick
-from layer_policy import (canvas_effect_layers, dip_opacity, effect_target, glitch_rows,
+from layer_policy import (canvas_effect_layers, crop_src_rect as _crop_src_rect, dip_opacity, effect_target, glitch_rows,
                           kv_transition, routed_layer_ids)
 from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
@@ -60,7 +61,7 @@ _HEAL_CLIP_COOLDOWN = 5.0     # 同一 (图层, 素材) 两次自动重建的最
 _HEAL_MAX_PER_CLIP = 3        # 同一素材累计自动重建次数上限（到顶后放弃，换素材重置）
 _HEAL_GLOBAL_INTERVAL = 2.0   # 全局：每这么久最多自动重建 1 次（秒）
 # 健康素材的看门狗**检查**节流：冷却闸门只在"重建过"后才闸得住，健康素材从不重建 ⇒
-#
+# 旧实现每 tick 都会走到 `stalled()`（QA 实测 30s@20Hz = 600 次）。这里每图层最多每
 # `_HEAL_CHECK_INTERVAL` 秒检查一次（20Hz 下 ≈ 2Hz），把热路径代价压下来。它只限检查频率，
 # **不是**冷却 —— 换素材时**不需要**重置（重置只会让换素材瞬间多放行一次，无意义）。
 _HEAL_CHECK_INTERVAL = 0.5
@@ -88,7 +89,7 @@ _SILENT_ENDED_EVERY = 5.0    # "有帧前就 ended" 这类：每这么久记一�
 #   （每图层 ≥2s 一次、同素材累计 ≤3 次），到顶只记一行日志、不再重建（避免重建风暴）。
 _NOFRAME_GRACE = 2.2        # 可见 + 当前素材 + `_frames==0` 持续这么久 ⇒ 判定"解不出首帧"
 # ★★ 大素材宽限（2026-10-29 现场「无帧重建」翻案）：同样的判据对 4K / 大文件太紧。
-#
+#   HDD 上冷打开实测 127~543ms（tools/_probe_cv2_vs_av.py：`2020.5.13.mov` 542.6ms、
 #   `搬运工 (38).mov` 126.9ms），再叠加首帧解码就很容易越过 2.2s ⇒ 被误判成"解不出
 #   首帧" ⇒ 重建解码器 ⇒ **又要把同一份数据从机械盘重新读一遍** ⇒ 越治越卡
 #   （现场 ui_stall.log：同一素材 2.2s/2.2s/2.3s 连判三次）。
@@ -1172,35 +1173,6 @@ class Layer:
                 "clip_xforms": [dict(x) for x in self.clip_xforms]}
 
 
-def _crop_src_rect(image, crop):
-    """归一化 `crop=[x, y, w, h]`（0~1）→ 源图像素矩形 `QRectF`；非法/None ⇒ `None`。
-
-    取整与钳位**逐字对齐 Cue 端 `render/compositor._crop_src_rect`**（它当初也是照抄演出端）：
-      · `cw/ch` 四舍五入且至少 1 像素；`cx/cy` 钳到 `[0, iw-1]/[0, ih-1]`；
-      · 越界时收缩到 `iw-cx` / `ih-cy`（不越出图像）；
-      · 任何异常 ⇒ `None`（= 不裁），**绝不抛**（这是热路径）。
-    ⚠ 定义在**模块级**而不是方法：`_draw_layer` 可能被无 `self` 的测试直接调用
-      （`tools/cue_pixel_diff_guard.py` 就是这样做的）。
-    """
-    if image is None or image.isNull() or not crop:
-        return None
-    try:
-        if len(crop) != 4:
-            return None
-        fw, fh = image.width(), image.height()
-        cw = max(1, int(round(float(crop[2]) * fw)))
-        ch = max(1, int(round(float(crop[3]) * fh)))
-        cx = max(0, min(fw - 1, int(round(float(crop[0]) * fw))))
-        cy = max(0, min(fh - 1, int(round(float(crop[1]) * fh))))
-        cw = min(cw, fw - cx)
-        ch = min(ch, fh - cy)
-        if cw <= 0 or ch <= 0:
-            return None
-        return QRectF(cx, cy, cw, ch)
-    except (TypeError, ValueError, IndexError):
-        return None
-
-
 
 class _CueItemStub:
     """`MediaItem` 构造失败时的兜底（只为让 `make_player` 能跑；不含任何播放逻辑）。
@@ -1249,7 +1221,7 @@ CUE_LEAD_SEC = 0.50
 # ==========================================================================
 # 现场 2026-12-01 10:48:47 / 10:50:55：歌才放到第 2~8 秒，副屏「测试11」层就把《揽月》
 # 的 BGA（at_beats=446.9 ⇒ 191.5s）画出来了。取证：指纹在歌开头给出**离群 offset**
-#
+# （实测 191.84 / 191.89 / 430.03 秒，同窗 chroma 复核分只有 0.16~0.22），
 # `CuePositionTracker` 的**首次锁定**直接采用该值 ⇒ pb≈447~475 拍恰好落进 BGA 窗
 # （446.86~778.07 拍）⇒ 提前出画约 6 秒（直到 CUE_SEEK_DEBOUNCE 纠正）。
 # 已锁定曲目上的离群样本由 tracker 自己的远跳判据消化，**只有"建立位置"这一刻致命**。
@@ -1569,6 +1541,7 @@ class AutoVJEngine(QObject):
         self._cue_tick_fail = 0     # _cuesheet_tick 连续失败次数（异常安全用）
         self._cue_err_at = 0.0      # 上次写码表错误日志的时刻（限流用）
         self.running = False
+        self._dj_gpu_share = DjGpuShare()
         self.blackout = False
         self.freeze = False
         self.pause_auto = False
@@ -1657,7 +1630,7 @@ class AutoVJEngine(QObject):
         self._display_frames = {}
         self._display_t = 0.0
         # ★ 2026-11-25（两块屏都要 30fps）：显示窗口帧不再每 tick `QImage.copy()`
-        #
+        #   （1080p×2 实测 7~9ms，是 tick 40ms 里最大的一块）。
         #   改成 3 张预分配缓冲轮换 + numpy memcpy（~0.45ms/张，释放 GIL）；
         #   3 张保证 GUI 还拿着上一两张时不会被下一帧覆盖。
         self._display_bufs = {}
@@ -1672,7 +1645,7 @@ class AutoVJEngine(QObject):
         self._scene_cpu_i = 0
         self._gpu_luts = {}
         self._gpu_lut_img = None
-        self._gpu_color_unsupported = False
+        self._gpu_lut_gray = False        # 双色调：LUT 按亮度查，而不是逐通道查
         self._combined_key = None
         self._spout = None
         self._spout_fail = False       # True=当前处于"失败退避"态（ui_main 置 False ⇒ 立即重试）
@@ -3325,7 +3298,7 @@ class AutoVJEngine(QObject):
                 pass
         # ★★ 只认**段索引变化**（2026-10-28 真机验收修复）：
         #   原来还带了 `or prev_tier != cur["tier"]`，而 `_sec_tier` 会在「位置短暂失效」
-        #
+        #   分支被清成 None ⇒ 位置一恢复 `None != "mid"` 就再切一次 ⇒ 实测 150 秒内
         #   重复切了 15 次（同一段在 88/91/93 秒反复切，间隔正好是位置层的 STALE 节奏）。
         #   档位由段决定（tier 是段里的字段），同一段不会变档位，所以那个条件本来就多余。
         if i != self._sec_applied_idx:
@@ -5457,7 +5430,7 @@ class AutoVJEngine(QObject):
         # 现在低能量照常按拍位切换：节奏自然变慢（_current_interval 在低能量取 hi 端 =
         # 常规 16 拍 / 快切 8 拍），选材由 _candidate_indices 按低能量偏好挑低动态素材。
         # ⚠ 因此下面「欠账钳位」必须保留：没有它，静音期积压的切换点在能量恢复瞬间会被
-        #
+        #   逐帧追赶（实测 30s→14 次/秒、120s→50 次/秒的抽搐）。
 
         due = self._next_switch_due(snap)
         if due is None:
@@ -8248,7 +8221,7 @@ class AutoVJEngine(QObject):
             except (TypeError, ValueError):
                 _off_feed = off
         # ★★★ 2026-12-01（回归修复：歌才放到 2~8 秒，副屏「测试11」层就把《揽月》BGA 画了）：
-        #
+        #   指纹偶发**离群 offset**（现场实测 191.84 / 191.89 / 430.03 秒，真值 2~8 秒），
         #   tracker 首次锁定直接采信 ⇒ pb≈447~475 拍正好落进 BGA 窗（446.9 起）⇒ 提前出画
         #   约 6 秒。修法：**还没锁定这首歌**时，位置必须由两个独立识别窗互相印证才建立
         #   （`_cue_pos_trusted`，判据同 `_grid_observe`）。未印证 ⇒ 本帧不喂 tracker、
@@ -9578,7 +9551,7 @@ class AutoVJEngine(QObject):
         if not alpha or canvas is None:
             return
         # ★ 2026-11-25 真机（多屏 20 帧的隐藏大头）：Build Up 闪白原来用
-        #
+        #   `QPainter.fillRect` 整幅叠白，1080p 单块画布实测 4~8ms；多屏还要
         #   对每块屏再刷一次，直接吃掉 8~15ms/帧。
         #   改为 cv2 4 通道原地混合（预乘口径正确）：1080p 实测 **1.6ms/块**，
         #   而且释放 GIL；失败才退回 QPainter。
@@ -9655,6 +9628,8 @@ class AutoVJEngine(QObject):
                                     advance=_adv, lut_only=lut_only)
             _POST_ACC["color"] = (time.perf_counter() - _t_c) * 1000.0
             if lut_only:
+                if getattr(self, "_gpu_lut_gray", False):   # 旧输出视图的着色器只会逐通道查表
+                    self._gpu_lut_img = None
                 return bgr
             if bgr is None:
                 _POST_ACC["inplace"] = int(_POST_ACC.get("inplace", 0)) + 1
@@ -9747,13 +9722,15 @@ class AutoVJEngine(QObject):
         return False
 
     def _make_lut_image(self, cfx, cfg, strength):
-        """生成给 GPU 输出视图用的 256x1 RGBA LUT（BGR→RGBA 重排）。"""
+        """生成给 GPU 用的 256x1 RGBA LUT（BGR→RGBA 重排）；双色调的表按亮度查。"""
         try:
             import colorfx
             import numpy as _np
             col = cfx.color_for_cfg(cfg)
-            lut3, _ = colorfx.build_lut(col, float(strength), "lut")
+            lut3, gray = colorfx.build_lut(col, float(strength), cfg.get("mode", "lut"))
             a = _np.asarray(lut3).reshape(256, 3)
+            if gray is not None:
+                a = a[gray]
             out = _np.empty((1, 256, 4), dtype=_np.uint8)
             out[0, :, 0] = a[:, 2]      # R
             out[0, :, 1] = a[:, 1]      # G
@@ -9812,9 +9789,8 @@ class AutoVJEngine(QObject):
                 if lut_only:
                     # ★ 2026-11-25：GPU 输出视图负责最终调色，这里只推进颜色状态
                     #   并生成 256x1 LUT 纹理，不在 CPU 画布上做 LUT。
-                    self._gpu_lut_img = (self._make_lut_image(cfx, cfg, s)
-                                         if str(_mode) == "lut" else None)
-                    self._gpu_color_unsupported = (str(_mode) != "lut")
+                    self._gpu_lut_img = self._make_lut_image(cfx, cfg, s)
+                    self._gpu_lut_gray = _mode == "duotone"
                     return bgr
                 # ★ 2026-11-11（用户：多屏播放音乐时界面/预览卡）：**原地 LUT 快路径**。
                 #   旧链路 = 读回转 BGR（2ms）+ LUT 新数组（3.7ms）+ 写回（7ms），
@@ -10503,6 +10479,7 @@ class AutoVJEngine(QObject):
         try:
             self._render_active = True
             self._render_fail = 0
+            self._render_ok_at = time.perf_counter()
             # 图层按性能设置解码（默认 1080p 输出 → 2/3 = 720p），
             # 渲染进程 FBO 仍按输出 1080p 合成，由 GPU 放大。
             self._render_scale = self._resolve_render_scale()
@@ -10526,7 +10503,7 @@ class AutoVJEngine(QObject):
             self._render_active = False
             self._render_note("初始化异常，保持 CPU：%s" % e)
 
-    def _close_render_client(self, why=""):
+    def _close_render_client(self, why="", wait=None):
         self._render_retry_at = 0.0
         self._render_cpu_handoff = None
         clis = list((getattr(self, "_render_clients", None) or {}).values())
@@ -10547,7 +10524,7 @@ class AutoVJEngine(QObject):
             if cli is None:
                 continue
             try:
-                cli.close()
+                cli.close() if wait is None else cli.close(wait)
             except Exception:                                  # noqa: BLE001
                 pass
         if why:
@@ -10557,6 +10534,53 @@ class AutoVJEngine(QObject):
                 self.native_display_changed.emit(False)
             except Exception:                                  # noqa: BLE001
                 pass
+
+    def _render_lost(self, why):
+        """渲染进程卡死或退出：先由 CPU 顶上，稍后自动重启，不再整场停在 CPU。
+
+        别的程序（如 VirtualDJ 实时分轨）占满显卡时，渲染进程会被拖住数秒。
+        连续失败时间隔加倍，最长 30 秒。
+        """
+        self._render_fail = int(getattr(self, "_render_fail", 0) or 0) + 1
+        delay = min(30.0, 2.0 ** self._render_fail)
+        self._close_render_client("%s；%d 秒后重启" % (why, delay), wait=0.1)
+        self._render_retry_at = time.perf_counter() + delay
+        self._render_warm_at = 0.0
+
+    def _render_warm(self, plan, jobs):
+        """重启后先让每屏子进程画完一帧黑场；全部就绪前由 CPU 继续输出。"""
+        from gpu_render_client import GpuRenderClient
+        now = time.perf_counter()
+        if not getattr(self, "_render_warm_at", 0.0):
+            self._render_warm_at = now
+        ready = True
+        for job in jobs:
+            sid, cv = job["sid"], job["canvas"]
+            ow, oh = output_model.effective_size(plan, job["screen"])
+            want = (bool(job.get("display")), int(job.get("display_monitor") or 0),
+                    int(ow), int(oh))
+            cli = self._render_clients.get(sid)
+            if cli is not None and self._render_clients_cfg.get(sid) != want:
+                self._render_clients.pop(sid).close(0.1)
+                cli = None
+            if cli is None:
+                cli = GpuRenderClient(log=self._render_note,
+                                      name="autovj_render_%s" % sid[:10])
+                if not cli.start() or not cli.submit([{
+                        "sid": sid, "w": int(cv.width()), "h": int(cv.height()),
+                        "out_w": want[2], "out_h": want[3], "display": want[0],
+                        "display_monitor": want[1], "blackout": True,
+                        "thumbnail": False, "layers": []}]):
+                    cli.close(0.1)
+                    self._render_lost("子进程启动失败 %s" % sid)
+                    return False
+                self._render_clients[sid] = cli
+                self._render_clients_cfg[sid] = want
+                return False                # 每 tick 只启动一个，避免 CPU 输出卡顿
+            ready = cli.ready() and ready
+        if not ready and now - self._render_warm_at > 15.0:
+            self._render_lost("子进程未就绪")
+        return ready
 
     def _defer_render_scene(self, reason):
         """A scene limitation can disappear; release native output, then probe
@@ -10764,6 +10788,7 @@ class AutoVJEngine(QObject):
                 "capture": True,
                 "blackout": bool(getattr(self, "blackout", False)),
                 "layers": desc, "lut": lut_img, "postfx": postfx,
+                "lut_gray": getattr(self, "_gpu_lut_gray", False),
             }
             _lp_t5 = time.perf_counter() if _lp_on else 0.0
             if not cli.submit([sc]):
@@ -10834,9 +10859,13 @@ class AutoVJEngine(QObject):
         if not (getattr(self, "_render_active", False)
                 or getattr(self, "_render_retry_at", 0.0)):
             return False
+        recovering = bool(getattr(self, "_render_fail", 0)
+                          and not getattr(self, "_render_active", False))
+        if recovering and time.perf_counter() < self._render_retry_at:
+            return False
         for c in list((getattr(self, "_render_clients", None) or {}).values()):
             if c is not None and not c.alive():
-                self._close_render_client("子进程已退出")
+                self._render_lost("子进程已退出")
                 return False
         plan = getattr(self, "_out_cfg", None)
         if not plan:
@@ -10933,6 +10962,8 @@ class AutoVJEngine(QObject):
                                             or {}).get(sid, False))})
             if not jobs:
                 return False
+            if recovering and not self._render_warm(plan, jobs):
+                return False
             if _rp is not None:
                 _n = time.perf_counter()
                 _rp[0] += _n - _rpt
@@ -10961,9 +10992,6 @@ class AutoVJEngine(QObject):
                                     if (s or {}).get("params") else None)
                 except Exception:                             # noqa: BLE001
                     self._cp_cfg = None
-                _col = (self._cp_cfg or self.cfg)["color"] or {}
-                if bool(_col.get("on", False)) and str(_col.get("mode", "lut")) != "lut":
-                    return self._defer_render_scene("screen=%s 非 LUT 调色暂未接入" % job["sid"])
                 cv = job["canvas"]
                 # 图层坐标/脉冲仍按 CPU 画布（默认 720p）收集，再整体放大到输出
                 # 1080p。这样用户保存的 img_x/img_scale 不会因为内部倍率变化而缩水。
@@ -11045,6 +11073,7 @@ class AutoVJEngine(QObject):
                     self._apply_color(snap, lut_only=True, canvas=job["canvas"],
                                       advance=bool(job["main"]))
                     sc["lut"] = getattr(self, "_gpu_lut_img", None)
+                    sc["lut_gray"] = getattr(self, "_gpu_lut_gray", False)
                 controls = (self._prepare_postfx(snap, canvas=job["canvas"],
                                                state_key="main" if job["main"] else job["sid"])
                             if sc["flash"] < 160 else None)
@@ -11090,14 +11119,14 @@ class AutoVJEngine(QObject):
                     cli = GpuRenderClient(log=self._render_note,
                                           name="autovj_render_%s" % sid[:10])
                     if not cli.start():
-                        self._close_render_client("子进程启动失败 %s" % sid)
+                        self._render_lost("子进程启动失败 %s" % sid)
                         return False
                     self._render_clients[sid] = cli
                     self._render_clients_cfg[sid] = _want
                     self._render_note("启动渲染子进程 sid=%s pid=%s display=%s"
                                       % (sid, getattr(cli._proc, "pid", "?"), _want))
                 if not cli.submit([sc]):
-                    self._close_render_client("提交失败 %s" % sid)
+                    self._render_lost("提交失败 %s" % sid)
                     return False
                 if sc.get("preview"):
                     main_cli = cli
@@ -11123,6 +11152,9 @@ class AutoVJEngine(QObject):
                 self._gpu_native = any(sc.get("display") for sc in screens)
                 self.native_display_changed.emit(self._gpu_native)
                 self._render_note("场景已恢复 GPU 合成")
+                self._render_ok_at = t0
+            if getattr(self, "_render_fail", 0) and t0 - self._render_ok_at > 60.0:
+                self._render_fail = 0
             self._render_retry_at = 0.0
             # 记录本 tick 已交给子进程的屏：这些屏的 Spout 由子进程直接发，引擎
             # 不再重复建同名 SpoutOut（见 _send_multi_routes 的 staged 判定）。
@@ -11145,7 +11177,7 @@ class AutoVJEngine(QObject):
                                      self._gpu_stage_frames, _rendered))
             return True
         except Exception as e:                                 # noqa: BLE001
-            self._close_render_client("tick 异常：%s" % e)
+            self._render_lost("tick 异常：%s" % e)
             return False
         finally:
             self._cp_cfg = None
@@ -11641,8 +11673,7 @@ class AutoVJEngine(QObject):
                     _col = (self._cp_cfg or self.cfg)["color"]
                 except Exception:                             # noqa: BLE001
                     _col = {}
-                if bool(_col.get("on", False)) and str(
-                        _col.get("mode", "lut")) == "lut":
+                if bool(_col.get("on", False)):
                     _tl0 = time.perf_counter()
                     try:
                         self._apply_color(snap, lut_only=True, canvas=cv,
@@ -11654,6 +11685,7 @@ class AutoVJEngine(QObject):
                         job["gpu_lut"] = False
                     _t_lut += (time.perf_counter() - _tl0) * 1000.0
                 job["lut"] = lut
+                job["lut_gray"] = getattr(self, "_gpu_lut_gray", False)
                 self._cp_cfg = None
             # 2) GPU 逐屏合成（全部成功才开始贴回画布）
             for job in jobs:
@@ -11663,6 +11695,7 @@ class AutoVJEngine(QObject):
                          "display": bool(job.get("display")),
                          "spout": bool(job.get("spout")),
                          "layers": job["desc"], "lut": job["lut"],
+                         "lut_gray": job["lut_gray"],
                          "mapping_alpha": (plan or {}).get("mode") == "single",
                          "alpha": bool(job["alpha"]),
                          "blackout": bool(getattr(self, "blackout", False))}
@@ -13026,7 +13059,7 @@ class AutoVJEngine(QObject):
         # ★★★ 2026-11-11（用户：多屏预览比 OBS 掉帧多）：这里曾把 ≥4 屏的缩略图
         #   降到 10fps（每 3 tick 一次）。但 OBS 的 Spout 发的是**每 tick 的全帧**，
         #   于是 OBS 30fps、软件内预览只有 10fps 内容 —— 用户看到的正是"预览掉帧"。
-        #
+        #   320px 缩略图实测 0.3~0.5ms/屏，5 屏每 tick 约 2~3ms，换来预览与输出同速。
         #   是否生成仍由 `_route_thumb_consumers`（输出页是否可见）控制。
         do_thumbs = (bool(getattr(self, "_route_thumb_consumers", True))
                      and not bool(getattr(self, "_gui_covered", False))
@@ -13778,7 +13811,7 @@ class AutoVJEngine(QObject):
         for _li, lay in enumerate(reversed(layers)):
             _tl = time.perf_counter()
             # ★★★ 2026-11-11（现场：预览/主线程 150~630ms 停顿）：`_draw_layer`
-            #
+            #   里的 QPainter 在 PySide 下**整段持 GIL**。实测 10 层连续画，
             #   另一个 Python 线程最长被饿 **57ms**；每层后 `sleep(0)` 后降到 **3.8ms**。
             #   旧实现每 4 层才让一次 ⇒ GUI 仍可能被挡 4 层的时长。现在**每层都让**。
             if _li and not bool(getattr(self, "_gui_covered", False)):
@@ -13905,7 +13938,7 @@ class AutoVJEngine(QObject):
             blend = getattr(lay, "blend", "normal") or "normal"
             if blend == "subtract":
                 # Qt 无原生"减少"：先渲染到临时图，p.end() 后逐像素相减
-                #
+                # ⚠ 临时图**按图层缓存复用**：每帧 `QImage(W,H)` + `fill()` 实测 1.78 ms，
                 #   每个"减少"图层每帧白烧一次（3 层 = 5.3 ms/帧）。
                 tmp = getattr(lay, "_sub_tmp", None)
                 if tmp is None or tmp.width() != W or tmp.height() != H:
@@ -14303,6 +14336,9 @@ class AutoVJEngine(QObject):
         if self.running:
             # 静音待机从“开始”重新计时：给 8s 正常预览，别一开就 2fps
             self._silent_low_since = time.perf_counter()
+            self._dj_gpu_share.start()
+        else:
+            self._dj_gpu_share.stop()
         pos = self._beat_pos(self.audio.snapshot())
         self.switch_pos = pos
         self._next_due = None
@@ -14350,6 +14386,7 @@ class AutoVJEngine(QObject):
         except Exception:                                         # noqa: BLE001
             pass
         self.timer.stop()
+        self._dj_gpu_share.stop()
         if getattr(self, "_wide_worker", None) is not None:
             self._wide_worker.shutdown(wait=True, cancel_futures=True)
             self._wide_worker = self._wide_preview = self._wide_preview_key = None

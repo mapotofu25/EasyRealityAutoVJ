@@ -30,9 +30,11 @@ except Exception:                      # 源码模式 / 未经打包
 #   （与 ERLIB/引擎同一份 type/name），无段表/位置时回退实时音源估计。
 # ★ 2026-12-07：1.5 fix2 —— 修正 144 BPM 曲目被 8 分音符踢腿误判成 288 BPM；
 #   扫描完成/演出中扫描后立即可见波形，不再需要重启。
+# ★ 2026-12-23：1.6 fix —— 显卡能解的视频全部交给显卡解码，双色调调色和减去混合
+#   也在显卡上合成；转码规则改为只列显卡解不了的素材。
 APP_OFFICIAL = True
 APP_CHANNEL = ""
-APP_VERSION = "1.6"
+APP_VERSION = "1.6 fix"
 APP_VERSION_NUM = BUILD_VER or "dev"     # 仅供版本比较/日志，不直接展示
 APP_BUILD = BUILD_DATE or ""
 APP_SEQ = BUILD_SEQ

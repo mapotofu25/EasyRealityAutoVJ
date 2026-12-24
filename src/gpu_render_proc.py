@@ -37,7 +37,7 @@ import numpy as np
 import cv2
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
-from gpu_frames import BcFrame
+from gpu_frames import BcFrame, Nv12Frame
 
 _PREVIEW_W, _PREVIEW_H = 480, 270
 
@@ -112,6 +112,11 @@ class _ShmImages:
                                w, h, desc['bc_fmt'], shm.buf[:expected],
                                desc['display_w'], desc['display_h'],
                                desc['source_alpha'], desc.get('crop'), desc.get('flatten', False))
+            if desc.get('kind') == 'nv12':
+                need = w * h * 3 // 2
+                shm = self._shm(name, need)
+                return Nv12Frame(desc['source'], desc['seq'], w, h, shm.buf[:need],
+                                 desc['full_range'], desc.get('crop'))
             shm = self._shm(name, need)
             mv = memoryview(shm.buf)[:need]
             img = QImage(mv, w, h, w * 4,
@@ -126,8 +131,8 @@ class _ShmImages:
         except Exception as e:                                 # noqa: BLE001
             _log(storage_join(str(data_root()), "gpu_render.log"),
                  "共享内存帧包装失败 %s：%s" % (name, e))
-            if desc.get('kind') == 'bc':
-                raise RuntimeError('invalid BC input: %s' % name) from e
+            if desc.get('kind') in ('bc', 'nv12'):
+                raise RuntimeError('invalid video input: %s' % name) from e
             return None
 
     def finish_job(self):
@@ -465,6 +470,7 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
                                       and not sc.get("ndi") and len(screens) == 1 else None),
                          "blackout": bool(sc.get("blackout")),
                          "layers": layers, "lut": lut,
+                         "lut_gray": bool(sc.get("lut_gray")),
                          "postfx": sc.get("postfx")}
                 # Native display consumes the FBO directly. Only CPU consumers
                 # need a full output frame; interface previews read a small FBO.

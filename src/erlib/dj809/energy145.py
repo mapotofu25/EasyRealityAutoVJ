@@ -88,3 +88,5 @@ def calibrate(base,h,a,z,d):
  core=(base>67)&(base<72)&(h=='groove')&(a[:,0]>65)&(z[:,0]>61)&(a[:,1]>.2)&(a[:,2]<.35)
  v=np.where(core,74.,v)
  return v
+
+

@@ -6,6 +6,7 @@ from PySide6.QtCore import QThread, Signal
 
 import av
 
+import media_manager as mm
 from proxy_policy import PX_1080, recommend_proxy
 
 
@@ -52,6 +53,8 @@ def _meta(it):
             "codec": st.codec_context.name,
             "frames": int(st.frames or 0),
             "pf": st.codec_context.pix_fmt or "",
+            "tag": str(st.codec_context.codec_tag or ""),
+            "hidden_alpha": st.metadata.get("alpha_mode") == "1",
             "w": int(st.width or 0),
             "h": int(st.height or 0),
             "dur": max(0.0, dur),
@@ -75,7 +78,8 @@ def _classify(it):
         m = _meta(it)
     except Exception as e:                                     # noqa: BLE001
         return None, "无法探测：%s" % type(e).__name__
-    job, reason = recommend_proxy(m, _alpha(it, m["pf"]))
+    job, reason = recommend_proxy(m, _alpha(it, m["pf"]),
+                                  mm.nvdec_supports(m["codec"], m["pf"], m["w"], m["h"]))
     if job is not None:
         job.update(item=it, path=it.path, excluded=bool(getattr(it, "excluded", False)))
     return job, reason

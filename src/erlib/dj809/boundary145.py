@@ -63,3 +63,4 @@ def partition(e,y,beatdata,x,b):
   j-=prev[j]
  if np.median(x[:,8])>-4 and np.median(x[:,6])>-10:return [0.]+cuts[::-1]
  return [0.]+snap(e,cuts[:0:-1],beatdata,b)+[float(e[-1])]
+

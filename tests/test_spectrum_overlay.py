@@ -34,3 +34,4 @@ def test_full_mirror_preserves_center(width):
     out = postprocess.fx_mirror(frame, 1)
     np.testing.assert_array_equal(out, out[:, ::-1])
     np.testing.assert_array_equal(out[:, :(width+1)//2], frame[:, :(width+1)//2])
+

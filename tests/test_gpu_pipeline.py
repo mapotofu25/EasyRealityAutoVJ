@@ -286,10 +286,67 @@ def test_collection_accepts_alpha_lighten_and_reports_other_limits():
     assert collect(host, [layer], {}, 103,67)[0]['opacity'] == 0.4
     layer.opacity = 0.0
     assert collect(host, [layer], {}, 103,67)[0]['opacity'] == 0.0
-    layer.blend = 'subtract'
+    layer.blend = 'difference'
     reasons = []
     assert collect(host, [layer], {}, 103,67, diagnostics=reasons) is None
-    assert 'layer=alpha subtract opacity=0.0' in reasons
+    assert 'layer=alpha blend=difference unsupported' in reasons
+
+
+@pytest.mark.parametrize('strength', [1.0, 0.63])
+def test_subtract_matches_cpu_after_all_normal_layers(stage, strength):
+    from engine import AutoVJEngine
+    from gpu_compose_layers import collect
+    def layer(name, img, blend, opacity=1.0):
+        return SimpleNamespace(lid=name, blend=blend, opacity=opacity, cur=-1, clips=[],
+                               player=SimpleNamespace(current=lambda: img))
+    base, taken, over = image(sample()), image(np.roll(sample(alpha=True), 5, axis=1)), image(
+        np.roll(sample(alpha=True), 11, axis=0))
+    # The subtracting layer lies in the middle, yet the CPU applies it last.
+    layers = [layer('over', over, 'normal'), layer('taken', taken, 'subtract', strength),
+              layer('base', base, 'normal')]
+    host = SimpleNamespace(cfg={'auto': {}, 'mode': {}}, _cp_cfg=None)
+    expected = base.copy()
+    painter = QPainter(expected)
+    painter.drawImage(0, 0, over)
+    painter.end()
+    operand = QImage(base.size(), QImage.Format_ARGB32)
+    operand.fill(0)
+    painter = QPainter(operand)
+    painter.setOpacity(strength)
+    painter.drawImage(0, 0, taken)
+    painter.end()
+    AutoVJEngine._apply_subtract(SimpleNamespace(_np_view=AutoVJEngine._np_view), expected,
+                                 [(operand, strength)])
+    actual = pixels(stage.compose(dict(w=103, h=67, alpha=True, layers=collect(host, layers, {}, 103, 67))))
+    assert stage.available, stage.last_error
+    solid = pixels(operand)[:, :, 3] > 40     # straight colour is undefined where alpha vanishes
+    error = np.abs(actual.astype(int) - pixels(expected).astype(int))[solid]
+    assert error.mean() < 1 and np.percentile(error, 99) <= 4, (error.mean(), error.max())
+
+
+def test_duotone_matches_cpu(stage):
+    from colorfx import ColorRenderer
+    from engine import AutoVJEngine
+    original = sample()
+    colors = ColorRenderer()
+    colors.color = (168.0, 85.0, 247.0)
+    expected = colors.apply_to_bgr(original[:, :, :3].copy(), 'duotone', strength=0.8)
+    lut = AutoVJEngine._make_lut_image(None, colors, {'mode': 'duotone'}, 0.8)
+    actual = pixels(stage.compose(scene(image(original), lut=lut, lut_gray=True)))
+    error = np.abs(actual[:, :, :3].astype(int) - expected.astype(int))
+    assert error.max() <= 3 and error.mean() < 0.5, (error.max(), error.mean())
+
+
+def test_cue_crop_is_a_fraction_of_the_picture():
+    from gpu_compose_layers import collect
+    img = image(sample(100, 60))
+    state = SimpleNamespace(active=True, missing=False, clip_path='x', opacity=1.0, alpha=1.0,
+                            xform=None, trans='cut', trans_p=1.0, crop=[0.05, 0.5, 0.9, 0.5])
+    layer = SimpleNamespace(lid='cue', is_cuesheet=True, cs_active=True, opacity=1.0, cs_states=[state])
+    host = SimpleNamespace(cfg={'auto': {}, 'mode': {}}, _cp_cfg=None,
+                           _cue_frame=lambda lay, ps, gpu: img, _cue_item=lambda *a: None)
+    cropped = collect(host, [layer], {}, 100, 60)[0]['img']
+    np.testing.assert_array_equal(pixels(cropped), pixels(img)[30:60, 5:95])
 
 
 def test_scene_retry_does_not_restart_children_on_every_frame():
@@ -300,9 +357,9 @@ def test_scene_retry_does_not_restart_children_on_every_frame():
         calls.append('close: '+reason)
         host._render_active = False
     host._close_render_client = close
-    AutoVJEngine._defer_render_scene(host, 'unsupported subtract')
+    AutoVJEngine._defer_render_scene(host, 'unsupported blend')
     first_retry = host._render_retry_at
-    AutoVJEngine._defer_render_scene(host, 'unsupported subtract')
+    AutoVJEngine._defer_render_scene(host, 'unsupported blend')
     assert len([line for line in calls if line.startswith('close:')]) == 1
     assert host._render_retry_at >= first_retry > time.perf_counter()
 
@@ -322,7 +379,7 @@ def test_supported_scene_recovers_after_temporary_fallback(monkeypatch):
         def close(self): pass
     monkeypatch.setattr(gpu_render_client,'GpuRenderClient',Client)
     img = image(sample(32,32,alpha=True))
-    layer = SimpleNamespace(lid='alpha',blend='subtract',opacity=0.37,
+    layer = SimpleNamespace(lid='alpha',blend='difference',opacity=0.37,
                             player=SimpleNamespace(current=lambda: img),cur=-1,clips=[])
     plan = {'mode':'multi','screens':[{'id':'main','type':'main','display':-2,
                                      'width':32,'height':32}]}
@@ -346,6 +403,53 @@ def test_supported_scene_recovers_after_temporary_fallback(monkeypatch):
     assert AutoVJEngine._render_proc_tick(host,{})
     assert host._render_active and host._render_retry_at == 0
     assert len(submissions) == 1 and submissions[0]['layers'][0]['blend'] == 'lighten'
+
+
+def test_lost_renderer_restarts_and_takes_over_only_when_ready(monkeypatch):
+    from engine import AutoVJEngine
+    import gpu_render_client
+    clients = []
+    class Client:
+        def __init__(self, **kwargs):
+            self._proc = SimpleNamespace(pid=123)
+            self.scenes, self.is_ready, self.accepts = [], False, True
+            clients.append(self)
+        def alive(self): return True
+        def start(self): return True
+        def ready(self): return self.is_ready
+        def submit(self, scenes):
+            self.scenes.extend(scenes)
+            return self.accepts
+        def close(self, wait=1.0): pass
+    monkeypatch.setattr(gpu_render_client, 'GpuRenderClient', Client)
+    img = image(sample(32, 32, alpha=True))
+    layer = SimpleNamespace(lid='a', blend='normal', opacity=1.0,
+                            player=SimpleNamespace(current=lambda: img), cur=-1, clips=[])
+    plan = {'mode': 'multi', 'screens': [{'id': 'main', 'type': 'main', 'display': -2,
+                                          'width': 32, 'height': 32}]}
+    host = SimpleNamespace(_render_active=True, _render_clients={}, _render_clients_cfg={},
+        _render_ok_at=time.perf_counter(), _render_client=None, _out_cfg=plan, layers=[layer],
+        canvas=img, cfg={'auto': {}, 'mode': {}, 'color': {}}, _cp_cfg=None, running=True,
+        _route_specs=lambda: [], _consumed_sources=lambda: {'main'},
+        _main_screen_layers=lambda: [layer], _cue_sheet_view=lambda w, h, *a: None,
+        _cue_layer_for_screen=lambda sid: None,
+        _render_note=lambda msg: None, native_display_changed=SimpleNamespace(emit=lambda on: None),
+        _apply_color=lambda *a, **k: None, _prepare_postfx=lambda *a, **k: None)
+    for name in ('_close_render_client', '_defer_render_scene', '_render_engine_frame_sids',
+                 '_render_lost', '_render_warm'):
+        setattr(host, name, MethodType(getattr(AutoVJEngine, name), host))
+    tick = lambda: AutoVJEngine._render_proc_tick(host, {})
+    assert tick() and len(clients) == 1
+    clients[0].accepts = False
+    assert not tick() and not host._render_active       # CPU takes over
+    assert not tick() and len(clients) == 1             # and holds until the delay is over
+    host._render_retry_at = time.perf_counter()
+    assert not tick() and len(clients) == 2
+    assert not tick() and not host._render_active       # child is not ready yet
+    assert [s['layers'] for s in clients[1].scenes] == [[]]
+    clients[1].is_ready = True
+    assert tick() and host._render_active and len(clients) == 2
+    assert clients[1].scenes[-1]['layers']
 
 
 def test_shared_controls_keep_auto_effects_and_per_screen_stop_resets():

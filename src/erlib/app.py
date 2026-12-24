@@ -395,7 +395,7 @@ class ErlibWindow(QMainWindow):
             if spare < self.MIN_COL_W:
                 # 窗口太窄：按比例压缩固定列（**不写回** _user_w，拉宽能恢复）
                 # ⚠ 必须**迭代**：每列都有 MIN 下限，按比例压一次后可能仍超出
-                #
+                #   （实测 700 宽窗口压完还差 111px ⇒ 冒横向滚动条、后面的列被推出视口）。
                 scale = max(0.25, (vw - 2 - self.MIN_COL_W) / float(max(1, tot)))
                 for _ in range(24):
                     tot = 0

@@ -1,4 +1,4 @@
-from types import SimpleNamespace
+﻿from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
 import engine
@@ -33,3 +33,4 @@ def test_other_position_sources_do_not_move(src):
 def test_no_position_is_not_reacquired_between_polls():
     assert sample(10.1, _cue_pos_beats=None) is None
     assert sample(10.1, _cue_manual_clock=True) == 24.
+

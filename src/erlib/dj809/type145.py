@@ -82,3 +82,4 @@ def decode(rows,s,w=.25,q=0.,v=.12,r=1.05):
  return [[l,u,str(classes[k]),v] for (l,u,_,v),k in zip(rows,best[::-1])]
 def predict(m,e,x,b,rows):
  return decode(rows,scores(m,e,x,b,rows))
+

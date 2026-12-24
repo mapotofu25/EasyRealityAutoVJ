@@ -68,3 +68,4 @@ def test_first_poll_identity_and_pause_then_unload(monkeypatch):
     assert live.latest[1].selection.action == "fade"
     assert not states[2]["decks"][0]["loaded"]
     assert not states[2]["decks"][0]["track"]["path"]
+

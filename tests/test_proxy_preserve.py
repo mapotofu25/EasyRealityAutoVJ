@@ -22,7 +22,9 @@ def setup(tmp_path, monkeypatch):
     worker = pc.ProxyConvertWorker([job], NS(engine=NS(running=False)), str(tmp_path / "lib"))
     def frames(job):
         for i in range(3):
-            yield np.full((12, 16, 4), i * 50, np.uint8)
+            frame = np.full((12, 16, 4), i * 50, np.uint8)
+            frame[..., 3] = 255
+            yield frame
     monkeypatch.setattr(pc, "_iter_bgra", frames)
     yield src, worker, job
     assert src.read_bytes() == b"keep original"
@@ -47,7 +49,7 @@ def test_proxy_separate_and_reusable(setup):
     assert Path(dst).read_bytes() == previous
 
 
-@pytest.mark.parametrize("failure", ["space", "cancel", "short", "decoder"])
+@pytest.mark.parametrize("failure", ["space", "cancel", "short", "decoder", "late_alpha"])
 def test_no_partial_proxy(setup, failure, monkeypatch):
     src, worker, job = setup
     if failure == "space":
@@ -57,9 +59,14 @@ def test_no_partial_proxy(setup, failure, monkeypatch):
         worker.stop()
     elif failure == "short":
         job["source_frames"] += 1
+    elif failure == "late_alpha":
+        def late(job):
+            yield np.full((12, 16, 4), 255, np.uint8)
+            yield np.full((12, 16, 4), 90, np.uint8)
+        monkeypatch.setattr(pc, "_iter_bgra", late)
     else:
         def corrupt(job):
-            yield np.zeros((12, 16, 4), np.uint8)
+            yield np.full((12, 16, 4), 255, np.uint8)
             raise ValueError("bad frame")
         monkeypatch.setattr(pc, "_iter_bgra", corrupt)
     with pytest.raises((OSError, RuntimeError, ValueError)):
@@ -84,7 +91,7 @@ def test_library_policy(tmp_path, monkeypatch, mode):
     worker = pc.ProxyConvertWorker([job], NS(engine=NS(running=False)), str(tmp_path))
     busy = iter((mode == "busy", mode == "late_busy"))
     monkeypatch.setattr(worker, "_path_in_use", lambda _: next(busy))
-    monkeypatch.setattr(pc, "_iter_bgra", lambda _: iter([np.ones((8, 8, 4), dtype=np.uint8)]))
+    monkeypatch.setattr(pc, "_iter_bgra", lambda _: iter([np.full((8, 8, 4), 255, np.uint8)]))
     ok, _, dst, meta = worker._run_one(0, job)
     assert ok, meta
     expected = mode in ("copy", "move", "legacy")

@@ -25,7 +25,7 @@ from multiprocessing import shared_memory
 
 import numpy as np
 from PySide6.QtGui import QImage
-from gpu_frames import BcFrame
+from gpu_frames import BcFrame, Nv12Frame
 from gpu_frame_transport import InputBuffers, gil_memmove
 
 _PREVIEW_W, _PREVIEW_H = 480, 270
@@ -132,7 +132,7 @@ class GpuRenderClient:
         self._acks = None
         self._pending = set()
         self._job_seq = 0
-        self._last_ack_at = time.monotonic()
+        self._last_ack_at = self._last_submit_at = time.monotonic()
         self._got_ack = False
         self._sinks = {}
         self._thumbs = {}
@@ -172,7 +172,7 @@ class GpuRenderClient:
         return bool(self._started and self._proc is not None
                     and self._proc.is_alive())
 
-    def close(self):
+    def close(self, wait=1.0):
         try:
             if self._q is not None:
                 try:
@@ -181,7 +181,7 @@ class GpuRenderClient:
                     pass
             if self._proc is not None:
                 try:
-                    self._proc.join(timeout=1.0)
+                    self._proc.join(timeout=wait)
                 except Exception:                              # noqa: BLE001
                     pass
                 try:
@@ -222,6 +222,11 @@ class GpuRenderClient:
             self._preview = None
         self._started = False
 
+    def ready(self):
+        """The child has finished everything submitted so far, at least one job."""
+        self._drain_acks()
+        return self._got_ack and not self._pending
+
     # ------------------------------------------------------------------ 共享内存槽
     def _drain_acks(self):
         # One FIFO producer and one consumer. Completed and superseded jobs
@@ -249,6 +254,10 @@ class GpuRenderClient:
                         bc_fmt=img.fmt, display_w=img.display_w, display_h=img.display_h,
                         source_alpha=img.alpha, crop=img.crop, flatten=img.flatten)
             return self._inputs.write(key, img.key, img.data, meta, job)
+        if isinstance(img, Nv12Frame):
+            return self._inputs.write(key, img.key, img.data, dict(
+                kind='nv12', source=img.source, seq=img.seq, tex_w=img.w, tex_h=img.h,
+                full_range=img.full_range, crop=img.crop), job)
         bgra, premul = _fmt_of(img)
         if bgra is None:
             img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
@@ -338,7 +347,7 @@ class GpuRenderClient:
     # ------------------------------------------------------------------ 提交
     def submit(self, screens):
         """screens: [{'sid','w','h','alpha','display','spout','layers',
-        'lut','blackout'}], layers 的 img 为 QImage 或 BcFrame。"""
+        'lut','blackout'}], layers 的 img 为 QImage、BcFrame 或 Nv12Frame。"""
         if not self.alive():
             try:
                 self._log("提交失败：渲染进程不存活 started=%s exitcode=%s"
@@ -348,6 +357,11 @@ class GpuRenderClient:
                 pass
             return False
         self._drain_acks()
+        # Time in which the engine itself was frozen says nothing about the child.
+        now, previous = time.monotonic(), self._last_submit_at
+        self._last_submit_at = now
+        if now - previous > 1.0:
+            self._last_ack_at = now
         if not screens:
             return True
         if self._pending and time.monotonic() - self._last_ack_at > (
@@ -418,6 +432,7 @@ class GpuRenderClient:
                             "thumb": thumb,
                             "postfx": sc.get("postfx"),
                             "layers": layers, "lut": lut,
+                            "lut_gray": bool(sc.get("lut_gray")),
                             "blackout": bool(sc.get("blackout"))})
             job = {"seq": job_id, "screens": out, "submitted": time.monotonic()}
             if not self._pending:

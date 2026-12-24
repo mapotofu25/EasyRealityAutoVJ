@@ -250,7 +250,7 @@ class OutputPreview(QWidget):
         self._render_thread = None
         # ★★★ 2026-11-11（OBS 对照）：预览卡片改为**每屏一个 QLabel + QPixmap**。
         #   OBS 的预览是原生 GPU display，Qt 不参与逐帧绘制；Python 侧每帧画 5 张卡
-        #
+        #   即使放到后台线程也会长期持 GIL（实测 6~30ms/帧），反过来拖慢引擎。
         #   现在图片缩放/贴图交给 Qt C++（QLabel.setPixmap），Python 只在缩略图
         #   更新时 setPixmap 一次；父控件只画棋盘格/边框/文字，不再逐帧 QPainter 画图。
         self._card_labels = {}

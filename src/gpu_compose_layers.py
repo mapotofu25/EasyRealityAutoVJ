@@ -15,8 +15,8 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import replace
-from gpu_frames import BcFrame, current_for_gpu
-from layer_policy import dip_opacity, effect_target, kv_transition
+from gpu_frames import BcFrame, Nv12Frame, current_for_gpu
+from layer_policy import crop_src_rect, dip_opacity, effect_target, kv_transition
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
@@ -140,22 +140,21 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             except Exception:                                  # noqa: BLE001
                 return img
 
-        def guard(lay, blend, op, img):
+        def guard(lay, blend):
             """GPU 无法精确复刻的组合 ⇒ 整帧回退 CPU。"""
             if blend not in _SUPPORTED_BLENDS:
                 if diagnostics is not None:
                     diagnostics.append("layer=%s blend=%s unsupported" %
                                        (getattr(lay, "lid", "?"), blend))
                 return False
-            # CPU subtract is deferred until ALL ordinary layers are painted,
-            # preserving destination alpha. Per-layer GL reverse-subtract cannot
-            # reproduce either its ordering or its opacity rules.
-            if blend == "subtract":
-                if diagnostics is not None:
-                    diagnostics.append("layer=%s subtract opacity=%s" %
-                                       (getattr(lay, "lid", "?"), op))
-                return False
             return True
+
+        def subtracted(descs, group, strength):
+            """标记「减少」图层：同组先合成一张图，等普通图层全画完再按 strength 相减。"""
+            for desc in descs:
+                if desc is not None:
+                    desc["subtract"] = max(0.0, min(1.0, float(strength)))
+                    desc["subtract_group"] = group
 
         out = []
         reveal_in = 0.0
@@ -198,15 +197,10 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                         prog = 1.0
                     crop = getattr(ps, "crop", None)
                     if crop:
-                        try:
-                            cx, cy, cw, ch = [int(round(float(v))) for v in crop]
-                            if cw > 0 and ch > 0:
-                                img = img.copy(cx, cy, cw, ch)
-                        except ValueError:
-                            if isinstance(img, BcFrame):
-                                if diagnostics is not None:
-                                    diagnostics.append('BC crop requires CPU padding')
-                                return None
+                        rect = crop_src_rect(img, crop)      # 0~1 比例 → 图内像素
+                        if rect is not None:
+                            img = img.copy(int(rect.x()), int(rect.y()),
+                                           int(rect.width()), int(rect.height()))
                     slot = "C:%s:%s" % (getattr(lay, "lid", "") or id(lay),
                                         ps.clip_path)
                     # 码表子层不做能量脉冲（CPU `_draw_cuesheet_layer` 传 1.0）
@@ -219,9 +213,12 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                         d["y"] += cue_dy
                     b = getattr(ps, "blend", "normal")
                     b = b if b in _SUPPORTED_BLENDS else "normal"
-                    if not guard(lay, b, op, img):
+                    if not guard(lay, b):
                         return None
                     d["blend"] = b
+                    if b == "subtract":
+                        subtracted([d], slot, base_op * float(getattr(ps, "opacity", 1.0) or 0.0)
+                                   * float(getattr(ps, "alpha", 1.0) or 0.0))
                     out_dir = bool(getattr(ps, "trans_is_out", False))
                     sgn = -1.0 if out_dir else 1.0
                     if tr == "fade" and prog < 1.0:
@@ -261,7 +258,7 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             op = max(0.0, min(1.0, op))
             lpulse = 1.0 if (is_kv or getattr(lay, "lock_motion", False)) else pulse
             blend = str(getattr(lay, "blend", "normal") or "normal")
-            if not guard(lay, blend, op, img):
+            if not guard(lay, blend):
                 return None
 
             if not is_kv and getattr(lay, "trans_active", False):
@@ -327,6 +324,9 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                             dprev["blend"] = blend
                         if dcur is not None:
                             dcur["blend"] = blend
+                        if blend == "subtract":
+                            subtracted([dprev, dcur], "L:%s" % (getattr(lay, "lid", "") or id(lay)),
+                                       getattr(lay, "opacity", 1.0))
                         # 列表从上到下：当前层在上一帧之上
                         if dcur is not None:
                             out.append(dcur)
@@ -337,6 +337,8 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
             d = make(lay, img, item, xf, op, pulse_override=lpulse)
             if d is not None:
                 d["blend"] = blend
+                if blend == "subtract":
+                    subtracted([d], d["slot"], getattr(lay, "opacity", 1.0))
                 if is_kv and kv_progress < 1.:
                     if kv_kind == "zoom":
                         zoom_center(d, .7 + .3 * kv_progress)
@@ -347,7 +349,8 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                 if (is_kv and kv_progress == 1. and not out and op == 1.0 and blend == "normal"
                         and not getattr(lay, "kv_trans_active", False)
                         and not getattr(lay, "trans_active", False)
-                        and isinstance(img, QImage) and img.format() == QImage.Format_RGB32
+                        and (isinstance(img, Nv12Frame) or isinstance(img, QImage)
+                             and img.format() == QImage.Format_RGB32)
                         and d["rot"] == 0.0 and d["x"] <= 0 and d["y"] <= 0
                         and d["x"] + d["w"] >= W and d["y"] + d["h"] >= H):
                     reveal_in = float(getattr(lay, "_kv_reveal_in", 0.0))

@@ -1,4 +1,6 @@
 """Screen ownership and effect scope shared by the renderer and settings."""
+from PySide6.QtCore import QRectF
+
 import output_model
 
 
@@ -80,3 +82,32 @@ def canvas_effect_layers(layers, plan, screen):
     return [layer for layer in stack if getattr(layer, "visible", True)
             and (not solo or getattr(layer, "solo", False))
             and float(getattr(layer, "opacity", 1.0)) > 0.]
+
+
+def crop_src_rect(image, crop):
+    """归一化 `crop=[x, y, w, h]`（0~1）→ 源图像素矩形 `QRectF`；非法/None ⇒ `None`。
+
+    取整与钳位**逐字对齐 Cue 端 `render/compositor._crop_src_rect`**（它当初也是照抄演出端）：
+      · `cw/ch` 四舍五入且至少 1 像素；`cx/cy` 钳到 `[0, iw-1]/[0, ih-1]`；
+      · 越界时收缩到 `iw-cx` / `ih-cy`（不越出图像）；
+      · 任何异常 ⇒ `None`（= 不裁），**绝不抛**（这是热路径）。
+    ⚠ 定义在**模块级**而不是方法：`_draw_layer` 可能被无 `self` 的测试直接调用
+      （`tools/cue_pixel_diff_guard.py` 就是这样做的）。
+    """
+    if image is None or image.isNull() or not crop:
+        return None
+    try:
+        if len(crop) != 4:
+            return None
+        fw, fh = image.width(), image.height()
+        cw = max(1, int(round(float(crop[2]) * fw)))
+        ch = max(1, int(round(float(crop[3]) * fh)))
+        cx = max(0, min(fw - 1, int(round(float(crop[0]) * fw))))
+        cy = max(0, min(fh - 1, int(round(float(crop[1]) * fh))))
+        cw = min(cw, fw - cx)
+        ch = min(ch, fh - cy)
+        if cw <= 0 or ch <= 0:
+            return None
+        return QRectF(cx, cy, cw, ch)
+    except (TypeError, ValueError, IndexError):
+        return None

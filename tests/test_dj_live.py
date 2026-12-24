@@ -1,5 +1,6 @@
 import base64
 import socket
+import threading
 
 import pytest
 
@@ -284,3 +285,59 @@ def test_seek_scratch_and_recovery_do_not_rewind_auto_switch_clock():
     assert tick(1.5, 10.1, 16.2)["dj_cue"] == (0, 10.1)
     d.pop("revision")
     assert tick(1.6, 10.2, 16.4)["dj_cue"] is None
+
+
+def test_other_format_matches_by_sound_only_on_the_same_timeline(tmp_path, monkeypatch):
+    import app_paths
+    import numpy as np
+    import soundfile as sf
+    from fp import FingerprintDB
+    rate, rng = 44100, np.random.default_rng(3)
+
+    def song(seconds=40):
+        notes = rng.uniform(200, 4000, (seconds * 4, 3))
+        t = np.arange(rate // 4) / rate
+        fade = np.linspace(1, 0, len(t)) ** 2
+        return np.concatenate([sum(np.sin(2 * np.pi * f * t) for f in n) * fade / 4
+                               for n in notes]).astype("float32")
+    known, other = song(), song()
+    db = FingerprintDB(str(tmp_path / "fingerprints.db"))
+    db.add_song(7, known, rate)
+    db.add_song(8, song(), rate)
+    db.close()
+    monkeypatch.setattr(app_paths, "runtime_root", lambda: tmp_path)
+    monkeypatch.setattr(app_paths, "storage_join", lambda *parts: str(tmp_path / parts[-1]))
+    live = LiveInput({"mode": "virtualdj", "port": 0}, {})
+    live.library = {n: TrackIdentity(str(n), "Circle", 40.0) for n in (7, 8)}
+
+    def match(name, audio):
+        path = str(tmp_path / name)
+        sf.write(path, audio, rate)
+        deck = dict(track=dict(title="Untitled", duration=40.0, path=path))
+        assert live._match(deck, "key").status == "unknown"
+        for thread in threading.enumerate():
+            if thread.name == "DJ recording":
+                thread.join(30)
+        return live._match(deck, "key")
+    found = match("copy.mp3", known)
+    assert (found.status, found.song_id) == ("exact", 7)
+    assert live.relook
+    assert match("other.mp3", other).status == "unknown"
+    assert match("shifted.mp3", np.roll(known, 3 * rate)).status == "unknown"
+
+
+def test_retagged_copy_matches_by_audio_but_other_audio_does_not(tmp_path):
+    def flac(name, audio, tags):
+        head = b"fLaC" + b"\0\0\0\x22" + bytes(10) + b"\x0a\xc4\x42\xf0" + bytes(4)
+        (tmp_path / name).write_bytes(head + audio * 16 + tags)
+        return str(tmp_path / name)
+    local = flac("a.flac", b"\1", b"circle")
+    live = LiveInput({"mode": "virtualdj", "port": 0}, {})
+    live.library = {7: TrackIdentity("Song", "Circle", 236.347, file_md5="a" * 32, path=local)}
+    def match(path):
+        return live._match(dict(track=dict(title="Song", artist="Composer", duration=236.347,
+                                           file_md5="b" * 32, path=path)), "key")
+    found = match(flac("b.flac", b"\1", b"composer"))
+    assert (found.status, found.song_id) == ("exact", 7)
+    assert match(flac("c.flac", b"\2", b"composer")).status != "exact"
+    assert match(flac("d.flac", b"\0", b"composer")).status != "exact"

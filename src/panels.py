@@ -49,7 +49,7 @@ HEADER_W_MAX = 760      # 左列最宽（别把素材格挤到看不见）
 #  ⚠ 图层头有**两个尺寸档**（见 `LayerStackPanel._apply_row_metrics`）：
 #      · 标准档（行高 ≥ `HEADER_COMPACT_H`）：2×2 按钮 20 高 + 边距/边框 ⇒ 实测头高 55
 #      · 紧凑档（行高 <  `HEADER_COMPACT_H`）：按钮 16 高 + 边距收窄 ⇒ 实测头高 37
-#
+#    ⇒ 下限取 **38**（紧凑档实测 37，留 1px 余量给不同 DPI 取整）。
 #    用户 2026-11-06：「行高最小想再小一点，38 那么小」。
 HEADER_MIN_H = 38
 #: 行高 **小于** 该值 ⇒ 图层头切「紧凑档」（否则标准档 55 高会把整行撑住、2×2 被裁）。
@@ -1640,7 +1640,7 @@ class MusicLibraryPanel(QWidget):
             # -2：给 header 边框留 2px 余量，避免"差 1px 就冒出横向滚动条"
             # ⚠ 最小宽必须与 `_drag_to` 里的 MIN_COL_W **一致**：
             #   这里原来是 120，拖动那边是 60 ⇒ 拖窄邻居列到 60 后，`_fit_cols`
-            #
+            #   又把它顶回 120，总宽直接撑破 viewport（实测 1234 → 1294），
             #   用户看到的就是"拖一条线，右边那列反而变宽了 + 冒出横向滚动条"。
             _we = max(MIN_COL_W, _avail - _fixed)
             if int(self.list.columnWidth(_els)) != _we:
@@ -2603,7 +2603,7 @@ class MusicLibraryPanel(QWidget):
         # ★★ 2026-10-31（用户「识别不到」的真正机理）：**清理与本机重复的导入副本**。
         #   为什么必须有这个入口：重复行已被 `_dedupe_imported` 隐去 ⇒ 用户**右键点不到**
         #   那几行，没法用「从导入库移除」自救；而库里那两套指纹还在，`match()` 分票
-        #
+        #   50/50（现场实测 6236:6236）⇒ 这两首永远认不出来。
         #   ⚠ 判据/数据源都取自 `imported_meta.db` **全体**（不是可见行）。
         clean_dup = None
         try:
@@ -6139,7 +6139,7 @@ class PreviewPanel(QWidget):
         if tgt.width() <= 1 or tgt.height() <= 1:
             return
         # ★ 2026-11-08（码表演出掉帧）：先缩到预览尺寸，再 QPixmap.fromImage；
-        #
+        #   旧顺序是「整张 1080p QImage → QPixmap（实测 3~4ms）→ 再缩两次」，
         #   每帧白烧 5~10ms GUI 线程，和输出窗口抢主线程。
         img = self._img
         if res < 0.999:
@@ -6995,7 +6995,7 @@ QPushButton#ghostButton:hover {{ border-color: {v('accent_border')}; }}
         sr_map = {"0": 0, "44100": 1, "48000": 2, "96000": 3}
         self.rate.setCurrentIndex(sr_map.get(str(int(a.get("sample_rate", 0) or 0)), 0))
         # ⚠ 「增益」已移除（2026-09-25）：它从来没接进分析链路（死代码），
-        #
+        #   而且算法两层自适应归一化天生对整体增益免疫（实测 0.5~4x 能量完全相同）。
         #   配置键 audio.gain 保留只为兼容旧配置，不再读取。
         self.chk_mono.setChecked(bool(a.get("mono", True)))
         # ★ 1.2 Beta1：手动增益开关/数值

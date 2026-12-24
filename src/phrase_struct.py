@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Phrase-level section types and conservative defragmentation.
 
 This module is part of the MIT ERLIB/AutoVJ codebase. It uses only our own

@@ -64,3 +64,4 @@ def song_line(snap, library, genres):
         extra = "·".join((meta.get("genres") or [])[:3]) or meta.get("artist") or ""
         return f"{T('曲目')}  {title}  {extra}".rstrip()
     return f"{T('曲目')}  {'·'.join(genres[:3])}" if genres else ""
+

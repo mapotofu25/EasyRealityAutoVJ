@@ -15,7 +15,7 @@ def release(tag, *assets, **extra):
 
 
 def test_version_sort_no_build_dates():
-    versions = ["1.5 正式版", "1.5 fix2", "v1.5fix10", "1.6", "1.6.1"]
+    versions = ["1.5 正式版", "1.5 fix2", "v1.5fix10", "1.6", "1.6 fix", "1.6 fix2", "1.6.1"]
     assert sorted(reversed(versions), key=rc.version_key) == versions
     for value in ("2026.12.01.19", "1.6-rc1", "1.6 beta", "", None):
         assert rc.version_key(value) is None
@@ -36,6 +36,16 @@ def test_local_test_edition_upgrades_to_same_stable_version_only():
         release("v1.6测试版", "AutoVJ_1.6.zip"),
         release("v1.6", "AutoVJ_1.6测试版.zip"),
         release("v1.7", "AutoVJ_1.7.zip", prerelease=True)])
+
+
+def test_fix_without_a_number_is_newer_than_its_base_version():
+    base = rc.published_versions([release("v1.6", "EasyRealityAutoVJ_1.6.zip")])
+    fix = rc.published_versions([release("v1.6fix", "EasyRealityAutoVJ_1.6fix.zip")])
+    second = rc.published_versions([release("v1.6fix2", "EasyRealityAutoVJ_1.6fix2.zip")])
+    assert set(rc.available_updates(fix, {"AutoVJ": "1.6"}, {})) == {"AutoVJ"}
+    assert not rc.available_updates(base, {"AutoVJ": "1.6 fix"}, {})
+    assert not rc.available_updates(fix, {"AutoVJ": "1.6 fix"}, {})
+    assert set(rc.available_updates(second, {"AutoVJ": "1.6 fix"}, {})) == {"AutoVJ"}
 
 
 def test_renamed_companions_keep_existing_product_keys():

@@ -96,3 +96,4 @@ def screen_title(label, screen, detail):
     label.setTextFormat(Qt.PlainText)
     label.setText(name + "  ·  " + T(category))
     label.setToolTip(detail)
+

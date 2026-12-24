@@ -1,4 +1,4 @@
-"""Immutable DXV frames. PTS is source-video seconds, never song position."""
+"""Immutable frames for the GPU renderer. PTS is source-video seconds, never song position."""
 from dataclasses import dataclass, replace
 import math
 import time
@@ -59,6 +59,60 @@ class BcFrame:
             raise ValueError('BC crop requires CPU padding')
         ox, oy = self.crop[:2] if self.crop else (0, 0)
         return replace(self, crop=(ox+x, oy+y, w, h))
+
+
+@dataclass(frozen=True)
+class Nv12Frame:
+    """Opaque 8-bit 4:2:0 picture: w*h luma bytes, then w*h/2 interleaved chroma bytes."""
+    source: str
+    seq: int
+    w: int
+    h: int
+    data: bytes | memoryview
+    full_range: bool = False
+    crop: tuple | None = None
+
+    def __post_init__(self):
+        if (min(self.w, self.h) <= 0 or self.w % 2 or self.h % 2 or max(self.w, self.h) > 16384
+                or len(self.data) != self.w * self.h * 3 // 2 or self.seq < 0):
+            raise ValueError('invalid NV12 frame')
+        if self.crop is not None:
+            x, y, w, h = self.crop
+            if min(x, y) < 0 or min(w, h) <= 0 or x+w > self.w or y+h > self.h:
+                raise ValueError('NV12 crop outside decoded frame')
+
+    @property
+    def key(self):
+        return (self.source, self.seq, self.w, self.h, self.full_range, self.crop)
+
+    def width(self):
+        return self.crop[2] if self.crop else self.w
+
+    def height(self):
+        return self.crop[3] if self.crop else self.h
+
+    def isNull(self):
+        return False
+
+    def hasAlphaChannel(self):
+        return False
+
+    def copy(self, x, y, w, h):
+        ox, oy = self.crop[:2] if self.crop else (0, 0)
+        return replace(self, crop=(ox+x, oy+y, w, h))
+
+    def to_image(self):
+        """RGB32 QImage for CPU consumers. BT.601 whatever the tags say, like OpenCV."""
+        import av
+        import numpy as np
+        from PySide6.QtGui import QImage
+        planes = np.frombuffer(self.data, np.uint8).reshape(self.h * 3 // 2, self.w)
+        pixels = av.VideoFrame.from_ndarray(planes, format='nv12').reformat(
+            format='bgra', src_colorspace='ITU601', dst_colorspace='ITU601',
+            src_color_range='JPEG' if self.full_range else 'MPEG',
+            dst_color_range='JPEG').to_ndarray()
+        img = QImage(pixels.data, self.w, self.h, self.w * 4, QImage.Format_RGB32)
+        return img.copy(*self.crop) if self.crop else img.copy()
 
 
 def current_for_gpu(player):

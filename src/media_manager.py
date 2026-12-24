@@ -9,6 +9,7 @@ import _thread
 import logging
 import uuid
 from frame_sampling import FrameSampler
+from gpu_frames import Nv12Frame
 from thumbnail_generation import (ALPHA_PIXFMT_MARKS as _ALPHA_PIXFMT_MARKS,
                                   ALPHA_SCAN_FRAMES as _ALPHA_SCAN_FRAMES,
                                   ALPHA_SCAN_STEP as _ALPHA_SCAN_STEP,
@@ -44,6 +45,8 @@ except Exception:
 #   原实现（v26）让普通视频默认走 PyAV 以规避 cv2 的 native 崩溃，代价 3 路约 +1.8 核；
 #   用户选择用 CPU 换速度 ⇒ 普通视频恢复 OpenCV `VideoCapture`（下面 make_player 的分支）。
 #   ⚠ 带 alpha 的视频仍然必须走 PyAV（OpenCV 会丢 alpha），那条分支保留。
+#   ★ 2026-12-23 用户要求「能让 GPU 干的都给 GPU」：打开「GPU 解码」时，显卡能解的
+#     普通视频改走 NVDEC（`_AvVideoCapture`），OpenCV 只接显卡解不了的编码。
 
 
 VIDEO_EXT = (".mp4", ".mov", ".webm", ".avi", ".mkv")
@@ -1233,8 +1236,281 @@ class _Pacer:
             time.sleep(d)
 
 
+# OpenCV 取帧时在解码线程里把整幅画面转成 BGR：1080p 约 7ms，4K 约 37ms（4K60 必掉帧），
+# 而且 H.264 不走显卡。「GPU 解码」打开时改由 NVDEC 解码并直接缩到画布大小，帧以 NV12
+# 交给渲染进程的着色器转颜色；两段 4K60 的 CPU 从 2.7 核降到约 0.1 核（RTX 3070 Ti 实测）。
+_LARGE_SOURCE_PIXELS = 1920 * 1200
+_GPU_DECODERS = {"h264": "h264_cuvid", "hevc": "hevc_cuvid", "vp9": "vp9_cuvid",
+                 "libdav1d": "av1_cuvid", "av1": "av1_cuvid",
+                 "vp8": "vp8_cuvid", "mjpeg": "mjpeg_cuvid", "vc1": "vc1_cuvid",
+                 "mpeg1video": "mpeg1_cuvid", "mpeg2video": "mpeg2_cuvid", "mpeg4": "mpeg4_cuvid"}
+# 这几种让 NVDEC 顺带缩放会得到错误画面 ⇒ 按原尺寸取出，缩放留给合成着色器。
+_GPU_FULL_SIZE = ("mpeg1video", "mpeg2video", "mpeg4", "vc1")
+_GPU_PIXEL_FORMATS = ("yuv420p", "yuvj420p", "yuv420p10le")
+_nvdec_caps = {}           # (编码, 像素格式, 宽, 高) → 驱动答复
+_GPU_IDLE_SECS = 20.0      # 每个硬解器占 100~200MB 显存，闲置这么久就先还回去
+
+
+def _nvdec_candidate(codec, pix_fmt, w, h):
+    return codec in _GPU_DECODERS and pix_fmt in _GPU_PIXEL_FORMATS and not (w | h) & 1
+
+
+def nvdec_supports(codec, pix_fmt, w, h):
+    """显卡能否解码这种素材；没开「GPU 解码」时返回 None。
+
+    型号之间差别大（10 位 H.264、AV1、尺寸上限），所以直接问驱动，不维护型号表。
+    首次约 80 ms，结果缓存；只在后台线程调用。
+    """
+    if not gpu_decode_enabled():
+        return None
+    if not _nvdec_candidate(codec, pix_fmt, w, h):
+        return False
+    key = (codec, pix_fmt, w, h)
+    if key not in _nvdec_caps:
+        import av
+        from av.codec.hwaccel import HWAccel
+        try:
+            dec = av.CodecContext.create(_GPU_DECODERS[codec], "r", hwaccel=HWAccel(
+                "cuda", allow_software_fallback=False, is_hw_owned=True))
+            dec.width, dec.height, dec.pix_fmt = w, h, pix_fmt
+            dec.open()
+            _nvdec_caps[key] = True
+        except ValueError:                 # 驱动明确答复不支持
+            _nvdec_caps[key] = False
+        except Exception as exc:                               # noqa: BLE001
+            logging.info("查询显卡解码能力失败：%s", type(exc).__name__)
+            return False                   # 可能只是暂时失败，不缓存
+    return _nvdec_caps[key]
+
+
+class _AvVideoCapture:
+    """PyAV 读取器，提供 `VideoPlayer._loop` 用到的 cv2.VideoCapture 接口。
+
+    `retrieve()` 给出已缩到 `limit()` 以内的画面：硬解是 `Nv12Frame`，软解是 BGRA 数组。
+    软解只用于大于 1080p 的素材，以及硬解中途失败之后。
+    """
+
+    def __init__(self, path, limit):
+        import av
+        self._c = av.open(path, metadata_errors="replace")
+        self._limit = limit
+        self._source = uuid.uuid4().hex
+        self._seq = 0
+        self._frame = None
+        self._frames = None
+        self._skip_until = None        # 只能落到关键帧 ⇒ 前向补齐的目标位置（秒）
+        self._hw = False               # 走硬解（解码器本身按需创建，见 _next）
+        self._decoder = None
+        self._size = None
+        try:
+            self._st = self._c.streams.video[0]
+            self._start = self._st.start_time or 0
+            self._tb = float(self._st.time_base)
+            self._st.thread_type = "AUTO"
+            _cap_decode_threads(self._st)
+        except Exception:
+            self._c.close()
+            raise
+
+    @classmethod
+    def open(cls, path, limit, any_size=False):
+        """素材能硬解，或大于 1080p 且 PyAV 能正确处理时返回读取器；否则返回 None（由 OpenCV 播放）。
+
+        `any_size`：OpenCV 已经确认读不了这个素材 ⇒ 不论大小都用 PyAV 软解。
+        """
+        try:
+            cap = cls(path, limit)
+        except Exception as exc:                               # noqa: BLE001
+            logging.warning("PyAV 打不开视频，改用 OpenCV：%s", type(exc).__name__)
+            return None
+        ctx = cap._st.codec_context
+        w, h = ctx.width or 0, ctx.height or 0
+        cap._hw = gpu_decode_enabled() and _nvdec_candidate(ctx.name, ctx.pix_fmt, w, h)
+        if cap._hw:
+            try:
+                cap._hw = cap._next()
+            except Exception as exc:                           # noqa: BLE001
+                logging.info("素材不能硬解，改用软解：%s", type(exc).__name__)
+                cap._hw = False
+        if not cap._hw:
+            cap.park()
+            if w * h <= _LARGE_SOURCE_PIXELS and not any_size:
+                cap.release()
+                return None
+        # 带旋转标记的素材 OpenCV 会自动转正，PyAV 不会；首帧解不出来的也交回 OpenCV。
+        if not cls._upright(path):
+            cap.release()
+            logging.warning("视频带旋转标记或首帧无法解码，改用 OpenCV")
+            return None
+        cap._rewind(0.0)
+        return cap
+
+    @staticmethod
+    def _upright(path):
+        """软解首帧（单独开容器，看完即关，不留下软解器的线程和内存）。"""
+        import av
+        try:
+            with av.open(path, metadata_errors="replace") as container:
+                container.streams.video[0].codec_context.thread_count = 1
+                return not next(container.decode(video=0)).rotation
+        except Exception:                                      # noqa: BLE001
+            return False
+
+    def _target(self):
+        """硬解输出尺寸：按 limit() 等比缩小并取偶数（NV12 的要求），不放大。"""
+        w, h = self._st.codec_context.width, self._st.codec_context.height
+        if self._st.codec_context.name in _GPU_FULL_SIZE:
+            return w, h
+        mw, mh = self._limit()
+        sc = min(1.0, mw / w, mh / h) if mw and mh else 1.0
+        return max(2, round(w * sc / 2) * 2), max(2, round(h * sc / 2) * 2)
+
+    def _open_decoder(self, size):
+        import av
+        from av.codec.hwaccel import HWAccel
+        ctx = self._st.codec_context
+        # is_hw_owned：帧留在显存里，只有真正要显示的那几帧才下载；所有解码器共用一个 CUDA 环境。
+        dec = av.CodecContext.create(_GPU_DECODERS[ctx.name], "r", hwaccel=HWAccel(
+            "cuda", allow_software_fallback=False, is_hw_owned=True))
+        dec.extradata = ctx.extradata
+        dec.width, dec.height = ctx.width, ctx.height
+        dec.pix_fmt = ctx.pix_fmt      # 不写的话驱动按 4:4:4 探测，直接报不支持
+        if size != (ctx.width, ctx.height):
+            dec.options = {"resize": "%dx%d" % size}
+        self._decoder, self._size = dec, size
+
+    def park(self):
+        """归还硬解器占用的显存；下次取帧自动重建，从最近的关键帧继续。"""
+        if self._decoder is not None:
+            sec = self._position()
+            self._decoder = None
+            self._rewind(sec)
+            self._skip_until = None
+
+    def _position(self):
+        if self._skip_until is not None:
+            return self._skip_until
+        return (self._seconds(self._frame) if self._frame is not None else None) or 0.0
+
+    def _rewind(self, sec):
+        self._c.seek(int(round(sec / self._tb)) + self._start, stream=self._st, backward=True)
+        if self._decoder is not None and self._decoder.is_open:
+            self._decoder.flush_buffers()
+        self._frames = None
+        self._frame = None
+        self._skip_until = sec if sec > 0.0 else None
+
+    def _seconds(self, frame):
+        return None if frame.pts is None else (frame.pts - self._start) * self._tb
+
+    def grab(self):
+        try:
+            return self._next()
+        except Exception as exc:                               # noqa: BLE001
+            if not self._hw:
+                logging.warning("视频解码出错：%s", type(exc).__name__)
+                self._frame = None
+                return False
+            # 硬解中途失败（显存不足、驱动重置）⇒ 从当前位置换软解继续，不中断画面。
+            logging.warning("硬解出错，改用软解：%s", type(exc).__name__)
+            return self._fall_back()
+
+    def _fall_back(self):
+        sec = self._position()
+        self._hw = False
+        self._decoder = None
+        self._rewind(sec)
+        return self._next()
+
+    def _decode_gpu(self):
+        for packet in self._c.demux(self._st):
+            yield from self._decoder.decode(packet)
+
+    def _next(self):
+        if self._hw:
+            size = self._target()
+            if self._decoder is None:
+                self._open_decoder(size)
+            elif size != self._size:                           # 画布尺寸变了
+                sec = self._position()
+                self._open_decoder(size)
+                self._rewind(sec)
+        if self._frames is None:
+            self._frames = self._decode_gpu() if self._hw else self._c.decode(self._st)
+        for frame in self._frames:
+            if self._skip_until is not None:
+                sec = self._seconds(frame)
+                if sec is not None and sec < self._skip_until - 1e-6:
+                    continue
+                self._skip_until = None
+            self._frame = frame
+            return True
+        self._frame = None
+        return False
+
+    def retrieve(self):
+        if self._frame is None:
+            return False, None
+        if not self._hw:
+            return True, self._bgra(self._frame)
+        try:
+            return True, self._nv12(self._frame)
+        except Exception as exc:                               # noqa: BLE001
+            logging.warning("硬解帧下载出错，改用软解：%s", type(exc).__name__)
+            return self.retrieve() if self._fall_back() else (False, None)
+
+    def _nv12(self, frame):
+        full_range = int(frame.color_range) == 2
+        frame = frame.reformat(format="nv12")                  # 从显存下载；10 位的同时转 8 位
+        w, h = frame.width, frame.height
+        data = np.empty((h * 3 // 2, w), np.uint8)
+        row = 0
+        for plane in frame.planes:
+            rows = np.frombuffer(plane, np.uint8).reshape(-1, plane.line_size)
+            data[row:row + plane.height] = rows[:plane.height, :w]
+            row += plane.height
+        self._seq += 1
+        return Nv12Frame(self._source, self._seq, w, h, data.data.cast("B"), full_range)
+
+    def _bgra(self, frame):
+        w, h = frame.width, frame.height
+        mw, mh = self._limit()
+        sc = min(1.0, mw / w, mh / h) if mw and mh else 1.0
+        # 固定用 601 矩阵：OpenCV 不看素材的色彩标记，一律按 601 转换，这里保持同样的颜色。
+        return frame.reformat(
+            max(1, int(w * sc)), max(1, int(h * sc)), "bgra", interpolation="AREA",
+            src_colorspace="ITU601", dst_colorspace="ITU601").to_ndarray()
+
+    def read(self):
+        return self.retrieve() if self.grab() else (False, None)
+
+    def set(self, prop, value):
+        if prop == cv2.CAP_PROP_POS_MSEC:
+            self._rewind(max(0.0, float(value) / 1000.0))
+        elif prop == cv2.CAP_PROP_POS_FRAMES and value == 0:
+            self._rewind(0.0)
+        else:
+            return False
+        return True
+
+    def get(self, prop):
+        if prop == cv2.CAP_PROP_FPS:
+            return float(self._st.average_rate or 0)
+        if prop == cv2.CAP_PROP_POS_MSEC and self._frame is not None:
+            sec = self._seconds(self._frame)
+            if sec is not None:
+                return sec * 1000.0
+        return 0.0
+
+    def release(self):
+        self._frame = self._frames = self._decoder = None
+        self._c.close()
+
+
 class VideoPlayer(_DecoderHealth):
-    """OpenCV 视频循环播放线程，提供最新帧；非活跃时挂起省 CPU。
+    """视频循环播放线程，提供最新帧；非活跃时挂起省 CPU。
+
+    「GPU 解码」打开且显卡能解的编码走 `_AvVideoCapture`（NVDEC），其余走 OpenCV。
 
     **容器必须在解码线程里打开**：`cv2.VideoCapture(path)` 对 4K/DXV 素材要 60~250ms，
     放在构造函数里 = 在**渲染线程**同步等这么久（60fps 下就是 4~15 帧卡顿）。
@@ -1249,7 +1525,8 @@ class VideoPlayer(_DecoderHealth):
         self.cap = None        # 由解码线程打开
         self.fps = 30.0        # 打开容器后才拿到真实帧率
         self.speed = 1.0
-        self._img = None
+        self._img = None        # QImage 或 Nv12Frame
+        self._converted = None  # (Nv12Frame, 转好的 QImage)
         self._active = False    # 默认不活跃：打开不立即解码首帧（预加载/缓存中的解码器不抢 CPU）；
                                 # 只有 _tick_locked 把「当前/过渡中的 player」置 active 才真正解码。
         self._warm = 0          # >0 = 预热请求：不活跃时也解出首帧（见 warm_up）
@@ -1263,6 +1540,7 @@ class VideoPlayer(_DecoderHealth):
         # `_seek_req` 待处理的定位请求（秒）：渲染线程写入、解码线程消费
         self._pts = None
         self._seek_req = None
+        self._opencv_failed = False     # OpenCV 打不开或一帧都读不出 ⇒ 改用 PyAV
         self._init_health()             # 产帧计数 / 卡帧判据（见 _DecoderHealth）
         _start_decoder_thread(self._loop, name="autovj-dec")
 
@@ -1315,8 +1593,22 @@ class VideoPlayer(_DecoderHealth):
 
     def _open(self):
         """打开容器（只在解码线程里调用）。失败返回 None。"""
-        cap = cv2.VideoCapture(self.path)
-        if not cap.isOpened():
+        def limit():
+            return self._max_w, self._max_h
+
+        cap = _AvVideoCapture.open(self.path, limit, self._opencv_failed)
+        opened = cap is not None
+        if not opened:
+            cap = cv2.VideoCapture(self.path)
+            opened = cap.isOpened()
+            if not opened and not self._opencv_failed:         # 如 PNG 编码的 MOV
+                cap.release()
+                self._opencv_failed = True
+                cap = _AvVideoCapture.open(self.path, limit, True)
+                if cap is None:
+                    return None
+                opened = True
+        if not opened:
             try:
                 cap.release()
             except Exception:
@@ -1363,15 +1655,22 @@ class VideoPlayer(_DecoderHealth):
             pacer = _Pacer()
             pacer.reset()
             fail = 0
+            idle_since = None
             try:
                 while not self._dead and self.cap is not None:
                     if not self._active:
                         if self._warm <= 0:
+                            if idle_since is None:
+                                idle_since = time.perf_counter()
+                            elif (isinstance(self.cap, _AvVideoCapture)
+                                    and time.perf_counter() - idle_since > _GPU_IDLE_SECS):
+                                self.cap.park()
                             time.sleep(0.05)
                             if self._cue_timing:
                                 pacer.reset()
                             continue
                         self._warm -= 1  # 预热：不活跃也只解这一帧，解完回到挂起
+                    idle_since = None
                     # ★ cue 定位：请求由**解码线程**消费（绝不在渲染线程等，见 seek() 说明）
                     req = self._seek_req
                     if req is not None:
@@ -1406,25 +1705,31 @@ class VideoPlayer(_DecoderHealth):
                             continue
                     fail = 0
                     if frame is not None:
-                        if self._max_w and self._max_h:
-                            fh, fw = frame.shape[:2]
-                            sc = min(self._max_w / fw, self._max_h / fh)
-                            if sc < 1.0:
-                                frame = cv2.resize(
-                                    frame, (max(1, int(fw * sc)), max(1, int(fh * sc))),
-                                    interpolation=_RESIZE_INTERP)
-                        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
-                        h, w, _ = rgb.shape
+                        if isinstance(frame, Nv12Frame) or frame.shape[2] == 4:
+                            rgb = frame                # _AvVideoCapture：已缩放好的 NV12 / BGRA
+                        else:
+                            if self._max_w and self._max_h:
+                                fh, fw = frame.shape[:2]
+                                sc = min(self._max_w / fw, self._max_h / fh)
+                                if sc < 1.0:
+                                    frame = cv2.resize(
+                                        frame, (max(1, int(fw * sc)), max(1, int(fh * sc))),
+                                        interpolation=_RESIZE_INTERP)
+                            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
                         # ★ 2026-11-08：输出 BGRA/RGB32，而不是 RGB888。
                         #   QPainter 对 RGB888 源每帧都要在合成时做一次格式转换：
-                        #
+                        #   实测 1080p 3 层 14.2ms vs RGB32 4.2ms（3.4 倍）。
                         #   解码线程多做一次 BGR→BGRA（本来就要 BGR→RGB）几乎免费，
                         #   却把每帧的合成成本砍掉一大截。
-                        if os.environ.get("AUTO_VJ_RGB888") == "1":
+                        if isinstance(rgb, Nv12Frame):
+                            self._img = rgb            # 颜色转换留给渲染进程的着色器
+                        elif os.environ.get("AUTO_VJ_RGB888") == "1":
+                            h, w = rgb.shape[:2]
                             rgb = cv2.cvtColor(rgb, cv2.COLOR_BGRA2RGB)
                             img = QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888)
                             self._img = img.copy()
                         else:
+                            h, w = rgb.shape[:2]
                             self._img = _qimage_owned(rgb, w, h, QImage.Format_RGB32)
                         # ★ pts 与 _img 同源（position() 只读它；取不到就给 None）
                         try:
@@ -1440,6 +1745,7 @@ class VideoPlayer(_DecoderHealth):
             if self._dead:
                 break
             tries = 0 if ever else tries + 1   # ★ 出过帧 ⇒ 计数清零，不放弃
+            self._opencv_failed = self._opencv_failed or not ever
             if (not ever) and tries >= _REOPEN_MAX:
                 self._ended = True
                 self.gave_up_reason = "连续 %d 轮取不到帧" % tries
@@ -1457,6 +1763,17 @@ class VideoPlayer(_DecoderHealth):
             self.cap = None
 
     def current(self) -> QImage:
+        """给 CPU 合成/预览用的 QImage；NV12 帧在这里才转换，同一帧只转一次。"""
+        img = self._img
+        if not isinstance(img, Nv12Frame):
+            return img
+        done = self._converted
+        if done is None or done[0] is not img:
+            done = self._converted = (img, img.to_image())
+        return done[1]
+
+    def current_gpu(self):
+        """给 GPU 合成用：QImage 或 Nv12Frame，不做任何像素转换。"""
         return self._img
 
     def close(self):
@@ -2994,7 +3311,7 @@ class GpuDxvPlayer(_DecoderHealth):
 
 
 def create_video_player(item, cue=False):
-    """视频播放器工厂：带 alpha 的视频用 PyAV 解码（保留透明），其余走 OpenCV。
+    """视频播放器工厂：带 alpha 的视频用 PyAV 解码（保留透明），其余走 VideoPlayer。
 
     `cue`（**关键字，默认 False**）：这是不是**码表（cue）场景**的播放器。
       · DXV 现在两条路径都支持 `position()` / `seek()`（GpuDxvPlayer 也补了），

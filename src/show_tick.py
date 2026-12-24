@@ -323,7 +323,7 @@ def update_players(self, snap, speed, _standby):
 
 def advance_sections(self, snap, _prof_m, apply_position):
     # 码表：先把「本帧拍位」解释成「每个码表图层该显示什么」（**只算，不画**）。
-    #
+    # · 没有码表图层时直接返回（实测 0.41µs/帧，见 tools/cue_tick_test.py）；
     # · 内部异常已被吞掉（清空本帧 + 限流记日志），绝不影响下面的合成。
     self._dj_loop_active = bool(snap.get("dj_loop"))
     if not apply_position(self, snap):

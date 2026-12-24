@@ -169,3 +169,4 @@ def apply_position(engine, snap):
     engine._cue_pos_bl = 1.0
     engine.set_cue_position(position, "dj")
     return True
+

@@ -62,6 +62,19 @@ def _evidence(track):
             fp if re.fullmatch("fp2-[0-9a-f]{16}", fp) else "")
 
 
+def flac_audio_id(path) -> bytes:
+    """Sample format, length and MD5 of the decoded audio, from the FLAC header.
+
+    Unlike a whole-file digest it survives edited tags, artwork and re-compression.
+    Empty when the file is not FLAC or its encoder left the digest unset.
+    """
+    with open(path, "rb") as source:
+        head = source.read(42)
+    if len(head) < 42 or head[:4] != b"fLaC" or head[4] & 127 or not any(head[26:]):
+        return b""
+    return head[18:]
+
+
 def contradicts(left: TrackIdentity, right: TrackIdentity) -> bool:
     """A previous association must not overrule new content or edition evidence."""
     pairs = [(a, b) for a, b in zip(_evidence(left), _evidence(right)) if a and b]
