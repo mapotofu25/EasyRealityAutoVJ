@@ -213,7 +213,7 @@ def test_ersnd_combinations_and_restore(audio_host, qtbot, monkeypatch):
     def show():
         dlg = open_dialog(qtbot, host)
         assert dlg.tabs.count() == 3 and dlg.tabs.tabText(2) == "Easy Reality Send"
-        assert dlg.source.count() == 6 and dlg.dj_page.mode.count() == 4
+        assert dlg.source.count() == 6 and dlg.dj_page.mode.count() == 5
         assert "HTTP" in dlg.source.itemText(4)
         assert "Easy Reality Send" in dlg.source.itemText(5)
         assert "Easy Reality Send" in dlg.dj_page.mode.itemText(3)
@@ -364,13 +364,17 @@ def test_analysis_panel_grouping_and_dj_source_hints(audio_host, qtbot):
         "djay Pro 只需一个 OSC 接收端口（默认 10000）。")
     assert dialog.dj_page.port.isVisible() and not dialog.dj_page.back.isVisible()
     assert not dialog.dj_page.http.isVisible()
+    dialog.dj_page.mode.setCurrentIndex(4)
+    assert dialog.dj_page.settings()["mode"] == "prodjlink"
+    assert not dialog.dj_page.port.isVisible() and not dialog.dj_page.back.isVisible()
+    assert not dialog.btn_tutorial.isVisible()
 
     # Switching right-side DJ options must not move the left-side layout.
     from PySide6.QtCore import QPoint
     dialog.layout().activate()
     left_top = dialog.source.mapTo(dialog, QPoint(0, 0)).y()
     left_x = dialog.audio_card.x()
-    for index in (1, 2, 3, 0):
+    for index in (1, 2, 3, 4, 0):
         dialog.dj_page.mode.setCurrentIndex(index)
         dialog.layout().activate()
         assert dialog.source.mapTo(dialog, QPoint(0, 0)).y() == left_top

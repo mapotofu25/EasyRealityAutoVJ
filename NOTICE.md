@@ -41,6 +41,17 @@ required by their respective licenses.
   This project references the **ideas only**; **no source code was taken**
   (upstream is GPL-3.0, implemented independently here).
 
+### 4. python-prodj-link — Frank Flesniak
+- 用途：ProDJ Link `dbserver` 二进制消息与曲目元数据字段解码（改编为只读最小子集）
+- Usage: dbserver binary message schema and metadata field decoding for the
+  read-only ProDJ Link adapter (minimal subset, adapted)
+- 出处 / Source: https://github.com/flesniak/python-prodj-link
+- 参考版本 / Reference revision: `b08921e91a72f0f170916f425ad79e8ed4bd153b`
+- 许可 / License: **Apache-2.0**；许可原文与改动说明在
+  [`third_party/prodjlink/`](third_party/prodjlink/README.md)
+- 协议参考：Deep Symmetry *DJ Link Ecosystem Analysis*；VJVision 的 ProDJ Link
+  握手/计时调优（无 GPL/EPL 源码被复制进本功能）
+
 ---
 
 ## 二、模型权重
@@ -77,6 +88,7 @@ required by their respective licenses.
 | **SpoutGL (Spout SDK)** | BSD-3-Clause | Spout 输出 |
 | **GLFW** | MIT (zlib/libpng) | GPU 解码的离屏 OpenGL 上下文 |
 | **Pillow** | MIT-CMU | 缩略图处理 |
+| **construct** | MIT | ProDJ Link dbserver 二进制包解析（纯 Python） |
 | **cffi** | MIT-0 | SoundCard 的底层绑定 |
 | **PyInstaller** | GPL-2.0-or-later（含打包例外） | 打包为 exe |
 | `cyndilib` | Apache-2.0 | NDI 输出 |

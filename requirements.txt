@@ -25,3 +25,4 @@ SpoutGL==0.1.1               # Spout 输出（发给 OBS / Resolume）
 onnxruntime==1.30.0          # Beat This! 小节检测的推理后端
 mutagen==1.48.1              # 音乐元数据 + 封面（⚠ GPL-2.0-or-later，见 NOTICE.md）
 pillow==12.3.0               # 缩略图 / 封面缩放
+construct==2.10.70           # ProDJ Link dbserver 二进制区块解析（纯 Python，MIT；见 NOTICE.md）
