@@ -40,7 +40,7 @@ def status_packet(player=2, track_id=101, title=None, playing=True, on_air=True,
     flags = (0x40 if playing else 0) | (0x08 if on_air else 0)
     flags |= 0x20 if on_air_master else 0
     data[0x89] = flags
-    struct.pack_into(">I", data, 0x8D, pitch)
+    struct.pack_into(">I", data, 0x8C, pitch)
     struct.pack_into(">H", data, 0x92, bpm)
     struct.pack_into(">I", data, 0xA0, beat_number)
     data[0xA6] = 2
@@ -174,6 +174,21 @@ def test_claim_conflict_yields_the_number_for_retry():
     adapter.handle_packet(packet, ("192.168.31.131", 50000), now=5.0)
     assert adapter._claimed is False and adapter._number == 0
     assert adapter._devices[1]["ip"] == "192.168.31.131"
+
+
+def test_metadata_waits_for_claim_and_retries_after_failure():
+    hub = DjHub("s", "prodjlink", clock=lambda: 1.0)
+    adapter = ProDjLinkAdapter(hub, metadata=True, artwork=False, clock=lambda: 1.0)
+    adapter.handle_packet(status_packet(), ADDR, now=1.0)
+    assert adapter._meta_queue.empty()
+    adapter._claimed = True
+    adapter._number = 1
+    adapter.handle_packet(status_packet(), ADDR, now=2.0)
+    assert adapter._meta_queue.get_nowait()[0] == 2
+    adapter.handle_packet(status_packet(), ADDR, now=3.0)
+    assert adapter._meta_queue.empty()
+    adapter.handle_packet(status_packet(), ADDR, now=13.0)
+    assert adapter._meta_queue.get_nowait()[0] == 2
 
 
 class FakeDbServer:

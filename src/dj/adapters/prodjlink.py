@@ -143,7 +143,13 @@ def parse_status(data, addr):
         playing = play_state in (3, 4) or (play_state == 9 and play_state2 in (0x6A, 0x7A, 0xFA))
     bpm_raw = struct.unpack_from(">H", data, 0x92)[0] if len(data) >= 0x94 else 0
     bpm = bpm_raw / 100.0 if 0 < bpm_raw < 0xFFFF else None
-    pitch_raw = struct.unpack_from(">I", data, 0x8D)[0] if len(data) >= 0x91 else 0
+    # CDJ-3000X puts the physical tempo slider here.  The reference BeatLink
+    # parser reads 0x8d, which on this firmware picks up a shifted garbage
+    # value (ca. 254x); 0x8c was verified against two live CDJ-3000X decks.
+    pitch_raw = struct.unpack_from(">I", data, 0x8C)[0] if len(data) >= 0x90 else 0
+    if not pitch_raw and len(data) >= 0x9C:
+        # Older/alternate status layouts may only populate actual_pitch.
+        pitch_raw = struct.unpack_from(">I", data, 0x98)[0]
     pitch = pitch_raw / 1048576.0 if pitch_raw else 1.0
     beat_number_raw = struct.unpack_from(">I", data, 0xA0)[0] if len(data) >= 0xA4 else 0xFFFFFFFF
     track_type = data[0x2A]
@@ -232,7 +238,7 @@ class ProDjLinkAdapter(Adapter):
         self._last_key = {}
         self._zero_since = {}
         self._meta = {}
-        self._meta_seen = set()
+        self._meta_seen = {}
         self._art = {}
         self._meta_queue = queue.Queue(maxsize=48)
         self._lock = threading.Lock()
@@ -412,13 +418,18 @@ class ProDjLinkAdapter(Adapter):
         return False
 
     def _queue_metadata(self, number, item, now):
-        if not item.get("trackId") or item.get("trackType") not in (1, 2, 5):
+        if (not self._claimed or not 1 <= self._number <= 15
+                or not item.get("trackId") or item.get("trackType") not in (1, 2, 5)):
             return
         key = (item["sourcePlayer"], item["slot"], item["trackId"], item["trackType"])
         # Dedupe per deck, not globally: two decks sharing one USB source must
         # each receive the metadata for their own snapshot.
         seen_key = (number,) + key
-        if seen_key in self._meta_seen:
+        current = self._meta.get(number)
+        if current and current[0] == key:
+            return
+        last = self._meta_seen.get(seen_key)
+        if last is not None and now - last < 10.0:
             return
         source = item["sourcePlayer"] if item["sourcePlayer"] in self._devices else number
         device = self._devices.get(source) or self._devices.get(number)
@@ -426,12 +437,12 @@ class ProDjLinkAdapter(Adapter):
             device = {"ip": item.get("ip")}
         if not device.get("ip"):
             return
-        self._meta_seen.add(seen_key)
+        self._meta_seen[seen_key] = now
         try:
             self._meta_queue.put_nowait((number, key, device["ip"], item["slot"],
                                          item["trackId"], item["trackType"]))
         except queue.Full:
-            self._meta_seen.discard(seen_key)
+            self._meta_seen.pop(seen_key, None)
 
     # ---------------- main worker ----------------
     def _run(self):

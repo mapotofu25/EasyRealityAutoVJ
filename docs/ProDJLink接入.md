@@ -26,10 +26,12 @@ Windows 防火墙需允许 AutoVJ 在专用网络收发 UDP **50000–50002**。
 - 先被动监听约 3 秒再选空闲 1–4 号机；1–4 都被占用时回退到 5–9 号，状态仍可接收但不保证元数据查询。
 - CDJ-3000X 刚加入虚拟播放器后可能短暂上报 `trackId=0`：适配器对同一 Deck 保留上一份元数据最多 10 秒，避免丢封面/曲名；切到真正的新曲目或超时后立即清空，不用上一首位置驱动新曲。
 - dbserver 按 **Deck + 来源槽位 + 曲目** 去重，同一 U 盘在两台 CDJ 上共用时可分别取得元数据；会话使用认领到的虚拟播放器号作为客户端号。
+- 只有认领完成后才查询 dbserver；失败允许 10 秒后退避重试，避免 CDJ 启动瞬态把一首歌的元数据永久标记为失败。
 - 依赖：新增纯 Python 的 `construct==2.10.70`（MIT）用于 dbserver 二进制布局；dbserver schema / 元数据字段解码改编自 Apache-2.0 的 `python-prodj-link`，署名与许可在 [`third_party/prodjlink/`](../third_party/prodjlink/README.md) 与 [`NOTICE.md`](../NOTICE.md)。
 
 ## 验证范围
 
 - 已做离线测试：状态包字段、绝对位置、握手包形状/机号选择、Hub 发布、DJ normalize/Follow 跟随、`trackId=0` 缓冲，以及本机 TCP loopback 假 dbserver 的元数据 + 封面完整往返（`tests/test_prodjlink.py`）。
 - 已做适配器后台线程 + loopback 假播放器端到端测试：自动发现 → 认领 → 状态 → 元数据/封面 → Hub → Follow。
-- 本机当时没有可连接的 CDJ/XDJ，因此**尚未完成真机网络验收**；首次真机使用请按上面的步骤确认 On Air、绝对位置、封面与具体固件行为。
+- **2026-12-25 真机验收通过**（两台 CDJ-3000X，Dell 笔记本同一局域网，局域网内另有 rekordbox 提供 Collection 的 dbserver）：自动认领机号 1；Deck 3 播放 `LAPSE — Alstroemeria Records`（专辑 `Nachtansicht`、House、2A、273 s、3960 字节封面）时跟随判定为 `follow / leading`，BPM 随 pitch 从 127.36 到 128.00，进度连续推进；暂停后变为 `fade / paused` 且进度冻结，恢复后重新 `follow`。两台同时播放同曲时保持当前 Deck（`no_clear_lead`），Deck 3 停止后切到 Deck 2 并 `follow`；Deck 2 换曲后立即清掉旧曲并读到 `Visions — ayame`（`POP | CULTURE 4`、House、3B、285 s、4195 字节封面、BPM≈128.32），0.5 s 左右即进入跟随。
+- 该次真机发现并修正了两个仅在真实设备出现的问题：CDJ-3000X 的 pitch 实际在状态包 `0x8c`（参考解析的 `0x8d` 会读出约 254× 的速度）；认领前的 dbserver 请求失败后必须有重试窗口。修正后复测通过；无关旧款 CDJ 的未验证固件行为仍需单独确认。
