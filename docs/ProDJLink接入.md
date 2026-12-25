@@ -13,7 +13,7 @@ Windows 防火墙需允许 AutoVJ 在专用网络收发 UDP **50000–50002**。
 
 ## 读取内容与边界
 
-- 状态：播放 / 暂停、已加载、On Air、Tempo Master、Sync、BPM、pitch、拍号 / 小节内拍位、track ID、来源槽位（CD / SD / USB 1 / USB 2 / Collection）。
+- 状态：播放 / 暂停、已加载、On Air、Tempo Master、Sync、BPM、pitch、拍号 / 小节内拍位、Loop（开/关、拍数、起止位置）、track ID、来源槽位（CD / SD / USB 1 / USB 2 / Collection）。Loop 只在 CDJ-3000 扩展状态（>= 0x1ca）中读取：起点 `0x1b6`、终点 `0x1be`、拍数 `0x1c8`，终点非零判定为激活。
 - 元数据：通过播放器 dbserver 读取曲名、艺人、专辑、流派、调性、时长、BPM，并异步获取封面 JPEG/PNG。仅在曲目变化时请求，未使用的媒体列表 / Cue / 波形查询不会发送，避免启动时冲刷播放器。
 - 位置：CDJ-3000 系列使用 UDP 50001 的绝对位置包，并在两次包之间按当前拍速外推；旧款无绝对位置包时仍可读曲名/BPM/播放状态，但不会猜测精确播放位置。
 - AutoVJ 的 DJ 模型是四 Deck，因此只显示 **播放器 1–4**；5–6 号播放器仍参与占用号检测，但不会出现在监视器。

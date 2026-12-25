@@ -153,6 +153,20 @@ def parse_status(data, addr):
     pitch = pitch_raw / 1048576.0 if pitch_raw else 1.0
     beat_number_raw = struct.unpack_from(">I", data, 0xA0)[0] if len(data) >= 0xA4 else 0xFFFFFFFF
     track_type = data[0x2A]
+    loop_on = False
+    loop_start_ms = loop_end_ms = None
+    loop_beats = None
+    # CDJ-3000 extended status (>= 0x1ca): Beat Link's documented offsets.
+    # The raw boundary unit is 65536/1000 ms; end == 0 means no active loop.
+    if len(data) >= 0x1CA:
+        loop_start_raw = struct.unpack_from(">I", data, 0x1B6)[0]
+        loop_end_raw = struct.unpack_from(">I", data, 0x1BE)[0]
+        loop_beats_raw = struct.unpack_from(">H", data, 0x1C8)[0]
+        if loop_end_raw:
+            loop_on = True
+            loop_start_ms = loop_start_raw * 65.536
+            loop_end_ms = loop_end_raw * 65.536
+            loop_beats = loop_beats_raw or None
     return {
         "player": int(data[0x21]),
         "ip": str(addr[0]),
@@ -171,6 +185,10 @@ def parse_status(data, addr):
         "onAir": bool(flags & 0x08),
         "synced": bool(flags & 0x10),
         "master": bool(flags & 0x20),
+        "loopOn": loop_on,
+        "loopStartMs": loop_start_ms,
+        "loopEndMs": loop_end_ms,
+        "loopBeats": loop_beats,
     }
 
 
@@ -786,6 +804,13 @@ class ProDjLinkAdapter(Adapter):
                 pitch=(p.get("pitch") - 1.0) * 100.0 if p.get("pitch") is not None else None,
                 onAir=bool(p.get("onAir")), master=bool(p.get("master")),
                 synced=bool(p.get("synced")),
+            )
+            loop_start = p.get("loopStartMs")
+            loop_end = p.get("loopEndMs")
+            self.hub.set_loop(
+                number, t=now, on=bool(p.get("loopOn")), beats=p.get("loopBeats"),
+                **{"in": loop_start / 1000.0 if loop_start is not None else None,
+                   "out": loop_end / 1000.0 if loop_end is not None else None},
             )
 
     def decorate(self, raw):

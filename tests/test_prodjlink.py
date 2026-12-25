@@ -26,8 +26,9 @@ ADDR = ("192.168.31.110", 50002)
 
 def status_packet(player=2, track_id=101, title=None, playing=True, on_air=True,
                   slot=3, source_player=2, track_type=1, bpm=12800, pitch=1048576,
-                  beat_number=16, on_air_master=False):
-    data = bytearray(0x100)
+                  beat_number=16, on_air_master=False, loop_start_raw=0,
+                  loop_end_raw=0, loop_beats=0):
+    data = bytearray(0x1CA)
     data[:10] = MAGIC
     data[10] = 0x0A
     name = b"CDJ-3000X"
@@ -44,6 +45,9 @@ def status_packet(player=2, track_id=101, title=None, playing=True, on_air=True,
     struct.pack_into(">H", data, 0x92, bpm)
     struct.pack_into(">I", data, 0xA0, beat_number)
     data[0xA6] = 2
+    struct.pack_into(">I", data, 0x1B6, loop_start_raw)
+    struct.pack_into(">I", data, 0x1BE, loop_end_raw)
+    struct.pack_into(">H", data, 0x1C8, loop_beats)
     return bytes(data)
 
 
@@ -101,6 +105,10 @@ def test_cdj_status_and_position_are_decoded():
     assert st["trackId"] == 101 and st["slot"] == 3 and st["trackType"] == 1
     assert st["bpm"] == 128.0 and st["effectiveBpm"] == 128.0
     assert st["beatWithinBar"] == 2 and st["beatNumber"] == 16
+    looped = parse_status(status_packet(loop_start_raw=29, loop_end_raw=58, loop_beats=4), ADDR)
+    assert looped["loopOn"] is True and looped["loopBeats"] == 4
+    assert abs(looped["loopStartMs"] - 29 * 65.536) < 0.01
+    assert abs(looped["loopEndMs"] - 58 * 65.536) < 0.01
     pos = parse_position(position_packet(), ("192.168.31.110", 50001))
     assert pos["player"] == 2 and pos["playheadMs"] == 42000
     assert pos["pitch"] == 100.0 and pos["trackLengthMs"] == 300000
@@ -162,6 +170,24 @@ def test_track_zero_grace_keeps_last_metadata_for_ten_seconds():
     adapter.handle_packet(status_packet(track_id=0), ADDR, now=now[0] + 11.5)
     adapter._publish(now[0] + 11.5)
     assert hub.snapshot(now=now[0] + 11.5)["decks"][1]["track"]["title"] is None
+
+
+def test_active_loop_is_published_and_cleared_from_cdj_status():
+    now = [20.0]
+    hub = DjHub("s", "prodjlink", clock=lambda: now[0])
+    adapter = ProDjLinkAdapter(hub, metadata=False, artwork=False, clock=lambda: now[0])
+    adapter.handle_packet(status_packet(loop_start_raw=29, loop_end_raw=58, loop_beats=4),
+                          ADDR, now=now[0])
+    adapter._publish(now[0])
+    loop = hub.snapshot(now=now[0])["decks"][1]["loop"]
+    assert loop["on"] is True and loop["beats"] == 4
+    assert abs(loop["in"] - 29 * 65.536 / 1000.0) < 0.001
+    assert abs(loop["out"] - 58 * 65.536 / 1000.0) < 0.001
+    adapter.handle_packet(status_packet(), ADDR, now=now[0] + 0.5)
+    adapter._publish(now[0] + 0.5)
+    loop = hub.snapshot(now=now[0] + 0.5)["decks"][1]["loop"]
+    assert loop["on"] is False and loop["beats"] is None
+    assert loop["in"] is None and loop["out"] is None
 
 
 def test_claim_conflict_yields_the_number_for_retry():
