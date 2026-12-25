@@ -185,10 +185,25 @@ def test_metadata_waits_for_claim_and_retries_after_failure():
     adapter._number = 1
     adapter.handle_packet(status_packet(), ADDR, now=2.0)
     assert adapter._meta_queue.get_nowait()[0] == 2
-    adapter.handle_packet(status_packet(), ADDR, now=3.0)
+    adapter.handle_packet(status_packet(), ADDR, now=2.2)
     assert adapter._meta_queue.empty()
-    adapter.handle_packet(status_packet(), ADDR, now=13.0)
+    adapter.handle_packet(status_packet(), ADDR, now=2.6)
     assert adapter._meta_queue.get_nowait()[0] == 2
+    adapter.handle_packet(status_packet(), ADDR, now=2.8)
+    assert adapter._meta_queue.empty()
+
+
+def test_claim_becomes_ready_early_when_two_players_are_announcing():
+    hub = DjHub("s", "prodjlink", clock=lambda: 0.0)
+    adapter = ProDjLinkAdapter(hub, metadata=False, artwork=False, clock=lambda: 0.0)
+    adapter._started_at = 0.0
+    first = build_keepalive("CDJ-3000X", 2, "192.168.31.131", b"\x02" * 6)
+    second = build_keepalive("CDJ-3000X", 3, "192.168.31.110", b"\x03" * 6)
+    adapter.handle_packet(first, ("192.168.31.131", 50000), now=0.0)
+    assert not adapter._claim_ready(0.3)
+    assert adapter._claim_ready(1.2)
+    adapter.handle_packet(second, ("192.168.31.110", 50000), now=0.0)
+    assert adapter._claim_ready(0.3)
 
 
 class FakeDbServer:

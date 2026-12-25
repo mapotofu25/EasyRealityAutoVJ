@@ -22,11 +22,11 @@ Windows 防火墙需允许 AutoVJ 在专用网络收发 UDP **50000–50002**。
 
 ## 实现与调优
 
-- `src/dj/adapters/prodjlink.py`：UDP 发现、虚拟 CDJ 握手、状态/位置解析、dbserver 元数据 worker、控制台 Hub 发布。HELLO 后按 1→2→3 机号认领，认领步进 120 ms；周期公告使用 0x06 keep-alive 模板（而不是 0x0a HELLO）。这是 CDJ-3000X 上能收到完整状态的关键；与 VJVision 已调好的 ProDJ Link 行为一致。
-- 先被动监听约 3 秒再选空闲 1–4 号机；1–4 都被占用时回退到 5–9 号，状态仍可接收但不保证元数据查询。
+- `src/dj/adapters/prodjlink.py`：UDP 发现、虚拟 CDJ 握手、状态/位置解析、dbserver 元数据 worker、控制台 Hub 发布。HELLO 后按 1→2→3 机号认领，认领步进 90 ms；周期公告使用 0x06 keep-alive 模板（而不是 0x0a HELLO）。这是 CDJ-3000X 上能收到完整状态的关键；与 VJVision 已调好的 ProDJ Link 行为一致。
+- 先被动监听：看到两台 CDJ 即提前认领，否则约 1.2 秒后选空闲 1–4 号机；1–4 都被占用时回退到 5–9 号，状态仍可接收但不保证元数据查询。
 - CDJ-3000X 刚加入虚拟播放器后可能短暂上报 `trackId=0`：适配器对同一 Deck 保留上一份元数据最多 10 秒，避免丢封面/曲名；切到真正的新曲目或超时后立即清空，不用上一首位置驱动新曲。
 - dbserver 按 **Deck + 来源槽位 + 曲目** 去重，同一 U 盘在两台 CDJ 上共用时可分别取得元数据；会话使用认领到的虚拟播放器号作为客户端号。
-- 只有认领完成后才查询 dbserver；失败允许 10 秒后退避重试，避免 CDJ 启动瞬态把一首歌的元数据永久标记为失败。
+- 只有认领完成后才查询 dbserver；失败按 0.5 / 1 / 2 / 4 / 8 / 10 秒退避重试，避免 CDJ 启动瞬态把一首歌的元数据永久标记为失败。
 - 依赖：新增纯 Python 的 `construct==2.10.70`（MIT）用于 dbserver 二进制布局；dbserver schema / 元数据字段解码改编自 Apache-2.0 的 `python-prodj-link`，署名与许可在 [`third_party/prodjlink/`](../third_party/prodjlink/README.md) 与 [`NOTICE.md`](../NOTICE.md)。
 
 ## 验证范围

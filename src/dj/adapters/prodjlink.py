@@ -32,8 +32,8 @@ PORTS = (50000, 50001, 50002)
 PLAYER_NUMBERS = (1, 2, 3, 4)
 STALE_PLAYER_S = 3.0
 KEEPALIVE_S = 1.5
-CLAIM_STEP_S = 0.12
-DISCOVERY_S = 3.0
+CLAIM_STEP_S = 0.09
+DISCOVERY_S = 1.2
 TRACK_ZERO_GRACE_S = 10.0
 MAX_ART_BYTES = 2 * 1024 * 1024
 
@@ -239,6 +239,7 @@ class ProDjLinkAdapter(Adapter):
         self._zero_since = {}
         self._meta = {}
         self._meta_seen = {}
+        self._meta_attempts = {}
         self._art = {}
         self._meta_queue = queue.Queue(maxsize=48)
         self._lock = threading.Lock()
@@ -286,6 +287,7 @@ class ProDjLinkAdapter(Adapter):
         self._zero_since.clear()
         self._meta.clear()
         self._meta_seen.clear()
+        self._meta_attempts.clear()
         self._art.clear()
         self._connected = False
         self.stats = dict.fromkeys(self.stats, 0)
@@ -340,6 +342,12 @@ class ProDjLinkAdapter(Adapter):
     def _has_players(self, now):
         """True when a real player (not only rekordbox) is announcing."""
         return self._device_count(now) > 0
+
+    def _claim_ready(self, now):
+        """Claim once two players are known, or after the fallback window."""
+        return (self._has_players(now)
+                and (now - self._started_at >= self._discovery_s
+                     or self._device_count(now) >= 2))
 
     def _device_count(self, now):
         return sum(1 for number, item in list(self._devices.items())
@@ -429,7 +437,9 @@ class ProDjLinkAdapter(Adapter):
         if current and current[0] == key:
             return
         last = self._meta_seen.get(seen_key)
-        if last is not None and now - last < 10.0:
+        attempts = self._meta_attempts.get(seen_key, 0)
+        delay = min(10.0, 0.5 * (2 ** max(0, attempts - 1)))
+        if last is not None and now - last < delay:
             return
         source = item["sourcePlayer"] if item["sourcePlayer"] in self._devices else number
         device = self._devices.get(source) or self._devices.get(number)
@@ -438,11 +448,13 @@ class ProDjLinkAdapter(Adapter):
         if not device.get("ip"):
             return
         self._meta_seen[seen_key] = now
+        self._meta_attempts[seen_key] = attempts + 1
         try:
             self._meta_queue.put_nowait((number, key, device["ip"], item["slot"],
                                          item["trackId"], item["trackType"]))
         except queue.Full:
             self._meta_seen.pop(seen_key, None)
+            self._meta_attempts.pop(seen_key, None)
 
     # ---------------- main worker ----------------
     def _run(self):
@@ -473,8 +485,7 @@ class ProDjLinkAdapter(Adapter):
                     peer = next(iter(self._devices.values()))["ip"]
                     self._local = interface_for_peer(peer)
                     self._broadcast = broadcast_for(self._local)
-                if (not self._claimed and self._has_players(now)
-                        and now - self._started_at >= self._discovery_s):
+                if not self._claimed and self._claim_ready(now):
                     self._claim(now)
                 if self._claimed and now >= self._next_keepalive and self._local:
                     self._send_keepalive(now)
