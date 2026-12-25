@@ -40,6 +40,7 @@ Windows 的 ZIP 请完整解压后运行，Send 和 Library 的 EXE 可直接启
 ### DJ 联动
 
 - 可直连 VirtualDJ 或 djay Pro，也可接收 Send 转发的数据，音频和 DJ 数据能分别选来源。
+- 可在「音频与 DJ → DJ 数据源」选择 **ProDJ Link（CDJ / XDJ）** 只读接入：读取同一局域网内播放器的播放/暂停、On Air、BPM、节拍、Loop、播放位置、曲名/艺人/专辑/调性/时长与封面；不改曲库、不发送播放或推子控制。需退出 rekordbox 或占用 UDP 50000–50002 的程序，详见 [ProDJ Link 接入](docs/ProDJLink接入.md)。
 - 「DJ 数据监视器」可查看各 Deck 的曲目、进度、BPM、推子、EQ 和匹配结果。
 - 混音时自动跟随主路，也可以锁定 Deck、测量并调整时间偏移。
 - 确认歌曲版本一致后才自动启用码表，避免同名混音版误触发。

@@ -11,8 +11,8 @@ from dj_offset import OffsetMeasurement
 from dj_receiver import numeric
 from i18n import T, lang
 
-MODES = ("off", "virtualdj", "djay", "lan")
-PORTS = (0, 40100, 10000, 47812)
+MODES = ("off", "virtualdj", "djay", "lan", "prodjlink")
+PORTS = (0, 40100, 10000, 47812, 0)
 
 
 def text(zh, en):
@@ -103,6 +103,7 @@ class DJSourceSettings(QWidget):
         self.mode.addItems([T("仅音频"), "VirtualDJ / OSC", "djay Pro / OSC"])
         self.mode.addItem(text("Easy Reality Send（SND）", "Easy Reality Send (SND)") if ersnd is not None
                           else "Easy Reality Send / UDP")
+        self.mode.addItem(text("ProDJ Link（CDJ / XDJ）", "ProDJ Link (CDJ / XDJ)"))
         original = current.get("mode", "off")
         self._local_mode = "off"
         self._local_port = PORTS[0]
@@ -113,10 +114,11 @@ class DJSourceSettings(QWidget):
             self._local_port = int(lp) if numeric(lp) and 1 <= lp <= 65535 else PORTS[MODES.index(self._local_mode)]
             selected_index = MODES.index("lan")
         else:
-            selected_index = MODES.index(original) if original in MODES[:3] else 0
-            self._local_mode = MODES[selected_index]
+            selected_index = MODES.index(original) if original in MODES else 0
+            self._local_mode = MODES[selected_index] if selected_index in (1, 2) else "off"
             p = current.get("port")
-            self._local_port = int(p) if numeric(p) and 1 <= p <= 65535 else PORTS[selected_index]
+            default_port = PORTS[selected_index] or 40100
+            self._local_port = int(p) if numeric(p) and 1 <= p <= 65535 else default_port
         self.mode.setCurrentIndex(selected_index)
         form.addRow(T("来源"), self.mode)
         self.mode_hint = QLabel()
@@ -211,7 +213,7 @@ class DJSourceSettings(QWidget):
         form = self.layout()
         if hasattr(self, "previous"):
             p = self.previous
-            if p is not None and p != 3:
+            if p is not None and p not in (3, 4):
                 self.ports[p] = self.port.value()
                 self._local_mode = MODES[p]
                 self._local_port = self.port.value()
@@ -233,18 +235,20 @@ class DJSourceSettings(QWidget):
                 if self.ersnd is not None else
                 text("Easy Reality Send / UDP 接收端口（默认 47812）。",
                      "Easy Reality Send / UDP receive port (default 47812).")),
+            4: text("只读接入同一局域网内的 CDJ / XDJ。请退出 rekordbox 或占用 UDP 50000–50002 的软件；播放器首次可能提示确认未加密连接。",
+                    "Read-only hot-plug into CDJ / XDJ players on the same LAN. Close rekordbox or other software using UDP 50000–50002; players may first ask to confirm an unencrypted connection."),
         }
         self.mode_hint.setText(hints.get(i, ""))
         form.setRowVisible(self.mode_hint, True)
         for widget in (self.row, self.active, self.hint, self.measure, self.result):
             form.setRowVisible(widget, i != 0)
-        form.setRowVisible(self.port, i != 0 and not remote_lan)
+        form.setRowVisible(self.port, i != 0 and not remote_lan and i != 4)
         if getattr(self, "lan_port", None) is not None:
             form.setRowVisible(self.lan_port, remote_lan)
         form.setRowVisible(self.ip, lan)
         for widget in (self.http, self.back):
             form.setRowVisible(widget, i == 1)
-        if i and not remote_lan:
+        if i and not remote_lan and i != 4:
             self.port.setValue(self.ports[i])
         self.reset()
 
