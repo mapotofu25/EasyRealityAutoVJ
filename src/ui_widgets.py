@@ -7,9 +7,10 @@
 import ctypes
 import os
 import re
+import weakref
 
-from PySide6.QtCore import Qt, QTimer, QPoint, QObject, QEvent, QAbstractNativeEventFilter
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import Qt, QTimer, QPoint, QRectF, QObject, QEvent, QAbstractNativeEventFilter, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget, QLabel, QVBoxLayout, QHBoxLayout, QGridLayout,
     QComboBox, QPushButton, QSlider, QCheckBox, QGroupBox, QDialog,
@@ -41,6 +42,116 @@ _LIB_CATEGORY_TIP = (
     "「未扫描」= 还没有任何标签（没跑过「扫描素材」）的视频素材（图片/GIF 不扫描）；\n"
     "「文件丢失」= 磁盘上找不到文件的素材。\n"
     "分类按「文件丢失 → 排除扫描 → 已扫描 → 未扫描」互斥归类。")
+
+class _BorderFrame(QFrame):
+    """轻量自绘边框容器：通过 paintEvent 绘制圆角底色与边框，彻底避免 setStyleSheet() 触发子树 re-polish。"""
+
+    def __init__(self, parent=None, *, bg_token=None):
+        super().__init__(parent)
+        self._border_color: QColor | None = None
+        self._border_width: int = 0
+        self._border_radius: int = 6
+        self._bg_color: QColor | None = None
+        self._bg_token: str | None = bg_token
+        self._style_sig = None
+        _self_ref = weakref.ref(self)
+
+        def _theme_cb(_r=_self_ref):
+            obj = _r()
+            if obj is not None:
+                obj._on_theme_change()
+
+        theme.register(self, _theme_cb)
+
+    def _on_theme_change(self):
+        if self._bg_token is not None and (
+                self._border_color is not None or self._bg_color is not None):
+            try:
+                bgcol = QColor(theme.V(self._bg_token))
+                if bgcol.isValid():
+                    self._bg_color = bgcol
+                    self._style_sig = (
+                        self._border_color.rgba() if self._border_color is not None else None,
+                        self._border_width,
+                        self._border_radius,
+                        bgcol.rgba(),
+                    )
+            except Exception:                                  # noqa: BLE001
+                pass
+        try:
+            self.update()
+        except RuntimeError:
+            pass
+
+    def set_border_style(self, color, width=1, radius=6, bg=None):
+        if color is None or color == "" or int(width or 0) <= 0:
+            bcol = None
+            bw = 0
+        else:
+            bcol = color if isinstance(color, QColor) else QColor(str(color))
+            if not bcol.isValid():
+                bcol = None
+                bw = 0
+            else:
+                bw = max(1, int(width))
+        br = max(0, int(radius or 0))
+        if bg is None:
+            if bcol is not None and self._bg_token:
+                try:
+                    bgcol = QColor(theme.V(self._bg_token))
+                    if not bgcol.isValid():
+                        bgcol = None
+                except Exception:                              # noqa: BLE001
+                    bgcol = None
+            else:
+                bgcol = None
+        else:
+            bgcol = bg if isinstance(bg, QColor) else QColor(str(bg))
+            if not bgcol.isValid():
+                bgcol = None
+        sig = (
+            bcol.rgba() if bcol is not None else None,
+            bw,
+            br,
+            bgcol.rgba() if bgcol is not None else None,
+        )
+        if sig == self._style_sig:
+            return
+        self._style_sig = sig
+        self._border_color = bcol
+        self._border_width = bw
+        self._border_radius = br
+        self._bg_color = bgcol
+        self.update()
+
+    def paintEvent(self, ev):
+        if self._border_color is None and self._bg_color is None:
+            super().paintEvent(ev)
+            return
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            bw = self._border_width
+            half = bw * 0.5 if bw > 0 else 0.0
+            rect = QRectF(self.rect()).adjusted(half, half, -half, -half)
+            r = float(self._border_radius)
+            if self._bg_color is not None:
+                p.setBrush(self._bg_color)
+            else:
+                p.setBrush(Qt.NoBrush)
+            if self._border_color is not None and bw > 0:
+                pen = QPen(self._border_color, bw)
+                pen.setJoinStyle(Qt.RoundJoin)
+                p.setPen(pen)
+            else:
+                p.setPen(Qt.NoPen)
+            if r > 0:
+                p.drawRoundedRect(rect, r, r)
+            else:
+                p.drawRect(rect)
+        finally:
+            p.end()
+
 
 # 「清除分析数据」的确认文案 —— **提成模块级常量**，因为它是 i18n 的 key：
 #   中文原文即 key，与 `i18n_map.ZH2EN` 必须**逐字一致**，否则英文界面直接显示中文。
@@ -1206,14 +1317,25 @@ class OutputPanel(QWidget):
         except Exception:                                          # noqa: BLE001
             _old_display = -2
         try:
+            self._screens = QGuiApplication.screens()
+            _prim = QGuiApplication.primaryScreen()
+            _topo = tuple(
+                (str(sc.name()), sc.geometry().getRect(), sc == _prim)
+                for sc in self._screens
+            )
+            _occ_sig = tuple(sorted(occupied.items()))
+            _lang = i18n.lang() if hasattr(i18n, "lang") else ""
+            _combo_sig = (bool(_multi_on), _lang, _topo, _occ_sig)
+            if combo.count() > 0 and getattr(self, "_screen_combo_sig", None) == _combo_sig:
+                return
+            self._screen_combo_sig = _combo_sig
             combo.blockSignals(True)
             combo.clear()
             combo.addItem(T("关闭（不弹出输出窗口）"), -2)
             if not _multi_on:
                 combo.addItem(T("窗口模式（可拖动）"), -1)
-            self._screens = QGuiApplication.screens()
             for i, sc in enumerate(self._screens):
-                tag = T("（主）") if sc == QGuiApplication.primaryScreen() else ""
+                tag = T("（主）") if sc == _prim else ""
                 txt = Tf("显示器 {} 全屏{}  {}x{}",
                     i + 1, tag, sc.geometry().width(), sc.geometry().height())
                 if i in occupied:
@@ -1351,14 +1473,23 @@ class OutputPanel(QWidget):
         try:
             # ★ BUG-C：用户正在这个框里打字就别回填（否则光标/内容被重置）
             _le = self.resolution.lineEdit()
+            _res_txt = "%d x %d" % (w, h)
             if not (_le is not None and _le.hasFocus()):
-                self.resolution.setEditText("%d x %d" % (w, h))
+                if self.resolution.currentText() != _res_txt:
+                    self.resolution.setEditText(_res_txt)
             # 切分/复制屏尺寸由 UV/源屏推导，输出面板里的分辨率不可直接改
-            self.resolution.setEnabled(_type not in ("split", "copy"))
-            self.screen_combo.setCurrentIndex(max(0, self.screen_combo.findData(disp)))
-            self.chk_spout.setChecked(sp)
-            self.chk_ndi.setChecked(nd)
-            self.chk_alpha.setChecked(al)
+            _res_en = _type not in ("split", "copy")
+            if self.resolution.isEnabled() != _res_en:
+                self.resolution.setEnabled(_res_en)
+            _disp_idx = max(0, self.screen_combo.findData(disp))
+            if self.screen_combo.currentIndex() != _disp_idx:
+                self.screen_combo.setCurrentIndex(_disp_idx)
+            if self.chk_spout.isChecked() != sp:
+                self.chk_spout.setChecked(sp)
+            if self.chk_ndi.isChecked() != nd:
+                self.chk_ndi.setChecked(nd)
+            if self.chk_alpha.isChecked() != al:
+                self.chk_alpha.setChecked(al)
         except Exception:                                      # noqa: BLE001
             pass
         finally:
@@ -1388,15 +1519,17 @@ class OutputPanel(QWidget):
             sid = str((sc or {}).get("id") or "")
             nm = names.get(sid) or str((sc or {}).get("name") or "") or DEFAULT_SPOUT_NAME
             try:
-                self.lbl_spout_name.setText(nm)
+                if self.lbl_spout_name.text() != nm:
+                    self.lbl_spout_name.setText(nm)
             except Exception:                                      # noqa: BLE001
                 pass
             # NDI：`<本机名> (<源名>)`，与 `_update_ndi_full` 同格式
             try:
                 comp = str(os.environ.get("COMPUTERNAME") or "").strip()
                 full = ("%s (%s)" % (comp, nm)) if comp else nm
-                self.lbl_ndi_name.setText(full)
-                self._flow_ndi()
+                if self.lbl_ndi_name.text() != full:
+                    self.lbl_ndi_name.setText(full)
+                    self._flow_ndi()
             except Exception:                                      # noqa: BLE001
                 pass
         except Exception:                                          # noqa: BLE001
@@ -1483,6 +1616,7 @@ class OutputPanel(QWidget):
 
     def retranslate(self):
         """语言切换：重建含显示器名/分辨率的下拉项（这些项是动态拼出来的）"""
+        self._screen_combo_sig = None
         self._rebuild_screen_combo(getattr(self, "_screen", None))
 
 
@@ -2073,64 +2207,110 @@ class _SmoothWindowDragFilter(QAbstractNativeEventFilter):
     WM_CAPTURECHANGED = 0x0215
     HTCAPTION = 2
     SWP_FLAGS = 0x0001 | 0x0004 | 0x0010   # NOSIZE | NOZORDER | NOACTIVATE
+    _DRAG_MSGS = (WM_MOUSEMOVE, WM_LBUTTONUP, WM_NCLBUTTONUP,
+                  WM_CAPTURECHANGED, WM_NCLBUTTONDBLCLK)
 
     def __init__(self):
         super().__init__()
         self._drag = None   # (hwnd, cursor_x, cursor_y, win_left, win_top)
+        self._my_pid = os.getpid()
+        self._wt = None
+        self._user32 = None
+        self._msg_cls = None
+        if os.name == "nt":
+            try:
+                import ctypes.wintypes as wt
+                user32 = ctypes.WinDLL("user32")
+                user32.GetWindowThreadProcessId.argtypes = (
+                    wt.HWND, ctypes.POINTER(ctypes.c_ulong))
+                user32.GetWindowThreadProcessId.restype = wt.DWORD
+                user32.IsZoomed.argtypes = (wt.HWND,)
+                user32.IsZoomed.restype = wt.BOOL
+                user32.IsIconic.argtypes = (wt.HWND,)
+                user32.IsIconic.restype = wt.BOOL
+                user32.GetAncestor.argtypes = (wt.HWND, wt.UINT)
+                user32.GetAncestor.restype = ctypes.c_void_p
+                user32.GetWindowRect.argtypes = (wt.HWND, ctypes.POINTER(wt.RECT))
+                user32.GetWindowRect.restype = wt.BOOL
+                user32.GetCursorPos.argtypes = (ctypes.POINTER(wt.POINT),)
+                user32.GetCursorPos.restype = wt.BOOL
+                user32.SetForegroundWindow.argtypes = (wt.HWND,)
+                user32.SetForegroundWindow.restype = wt.BOOL
+                user32.SetCapture.argtypes = (wt.HWND,)
+                user32.SetCapture.restype = wt.HWND
+                user32.ReleaseCapture.argtypes = ()
+                user32.ReleaseCapture.restype = wt.BOOL
+                user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+                user32.GetAsyncKeyState.restype = ctypes.c_short
+                user32.SetWindowPos.argtypes = (
+                    wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int, wt.UINT)
+                user32.SetWindowPos.restype = wt.BOOL
+                self._wt = wt
+                self._user32 = user32
+                self._msg_cls = wt.MSG
+            except Exception:                                  # noqa: BLE001
+                self._wt = self._user32 = self._msg_cls = None
 
     def _release(self):
         if self._drag is not None:
             try:
-                import ctypes
-                ctypes.windll.user32.ReleaseCapture()
+                if self._user32 is not None:
+                    self._user32.ReleaseCapture()
             except Exception:                                  # noqa: BLE001
                 pass
             self._drag = None
 
     def nativeEventFilter(self, eventType, message):
-        if eventType != b"windows_generic_MSG":
+        user32 = self._user32
+        if user32 is None or eventType != b"windows_generic_MSG":
             return False, 0
         try:
-            import ctypes
-            import ctypes.wintypes as wt
-            user32 = ctypes.windll.user32
-            msg = wt.MSG.from_address(int(message))
-            # 只处理本进程窗口；原生过滤器也会收到其它进程的消息（极少）
-            pid = ctypes.c_ulong()
-            user32.GetWindowThreadProcessId(int(msg.hWnd), ctypes.byref(pid))
-            if pid.value != ctypes.windll.kernel32.GetCurrentProcessId():
+            msg = self._msg_cls.from_address(int(message))
+            msg_id = msg.message
+            # 热路径快速过滤：非拖拽态下 99.9% 的 WM_MOUSEMOVE/WM_PAINT/WM_TIMER
+            # 直接放行，绝不触发任何 Win32 API 或 ctypes 动态查找。
+            if self._drag is None:
+                if msg_id != self.WM_NCLBUTTONDOWN or int(msg.wParam) != self.HTCAPTION:
+                    return False, 0
+            elif msg_id not in self._DRAG_MSGS:
                 return False, 0
 
-            if msg.message == self.WM_NCLBUTTONDBLCLK and int(msg.wParam) == self.HTCAPTION:
+            wt = self._wt
+            msg_hwnd = int(msg.hWnd or 0)
+            # 只处理本进程窗口；拖拽中已确认同 hwnd 时免重复查 PID。
+            if self._drag is None or msg_hwnd != self._drag[0]:
+                pid = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(msg_hwnd, ctypes.byref(pid))
+                if pid.value != self._my_pid:
+                    return False, 0
+
+            if msg_id == self.WM_NCLBUTTONDBLCLK and int(msg.wParam) == self.HTCAPTION:
                 # 双击标题栏：交回系统做最大化；若上一拍已经进入自绘拖动，先释放
                 self._release()
                 return False, 0
 
             if self._drag is None:
-                if (msg.message == self.WM_NCLBUTTONDOWN
-                        and int(msg.wParam) == self.HTCAPTION):
-                    hwnd = int(msg.hWnd)
-                    # 最大化/最小化窗口交给系统；普通窗口才接管
-                    if user32.IsZoomed(hwnd) or user32.IsIconic(hwnd):
-                        return False, 0
-                    # 只接顶层窗口（防止误接子控件）
-                    user32.GetAncestor.restype = ctypes.c_void_p
-                    root = user32.GetAncestor(hwnd, 2)   # GA_ROOT
-                    if root and int(root) != hwnd:
-                        return False, 0
-                    rect = wt.RECT()
-                    point = wt.POINT()
-                    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-                        return False, 0
-                    user32.GetCursorPos(ctypes.byref(point))
-                    self._drag = (hwnd, point.x, point.y, rect.left, rect.top)
-                    user32.SetForegroundWindow(hwnd)
-                    user32.SetCapture(hwnd)
-                    return True, 0
-                return False, 0
+                hwnd = msg_hwnd
+                # 最大化/最小化窗口交给系统；普通窗口才接管
+                if user32.IsZoomed(hwnd) or user32.IsIconic(hwnd):
+                    return False, 0
+                # 只接顶层窗口（防止误接子控件）
+                root = user32.GetAncestor(hwnd, 2)   # GA_ROOT
+                if root and int(root) != hwnd:
+                    return False, 0
+                rect = wt.RECT()
+                point = wt.POINT()
+                if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    return False, 0
+                user32.GetCursorPos(ctypes.byref(point))
+                self._drag = (hwnd, point.x, point.y, rect.left, rect.top)
+                user32.SetForegroundWindow(hwnd)
+                user32.SetCapture(hwnd)
+                return True, 0
 
             hwnd, cx, cy, wx, wy = self._drag
-            if msg.message == self.WM_MOUSEMOVE:
+            if msg_id == self.WM_MOUSEMOVE:
                 if user32.GetAsyncKeyState(0x01) & 0x8000:
                     point = wt.POINT()
                     user32.GetCursorPos(ctypes.byref(point))
@@ -2140,8 +2320,8 @@ class _SmoothWindowDragFilter(QAbstractNativeEventFilter):
                     return True, 0
                 self._release()
                 return True, 0
-            if msg.message in (self.WM_LBUTTONUP, self.WM_NCLBUTTONUP,
-                               self.WM_CAPTURECHANGED):
+            if msg_id in (self.WM_LBUTTONUP, self.WM_NCLBUTTONUP,
+                          self.WM_CAPTURECHANGED):
                 self._release()
                 return True, 0
         except Exception:                                        # noqa: BLE001
@@ -2198,6 +2378,14 @@ class _TaskbarCloseFilter(QAbstractNativeEventFilter):
             return False, 0
 
 
+_SPOUT_PROBE_CACHE = None
+
+
+def _spout_probe_cached():
+    """若本会话已探测 Spout 可用，返回 (True, "")，否则返回 None。"""
+    return _SPOUT_PROBE_CACHE
+
+
 def _probe_spout_once():
     """一次性探测 Spout 能不能用（返回 (ok, 错误信息)）。
 
@@ -2205,6 +2393,7 @@ def _probe_spout_once():
     如果建 sender 失败，界面上完全看不出来（勾还在，但一帧都没发）——
     2026-09-24 用户问「Spout 能用吗」，就是因为缺这个反馈。
     """
+    global _SPOUT_PROBE_CACHE
     try:
         from SpoutGL import SpoutSender
         from SpoutGL.enums import GL_BGRA_EXT
@@ -2215,9 +2404,44 @@ def _probe_spout_once():
         buf = _np.zeros(8 * 8 * 4, dtype=_np.uint8)
         sp.sendImage(buf, 8, 8, GL_BGRA_EXT, True, 0)
         sp.releaseSender()
+        _SPOUT_PROBE_CACHE = (True, "")
         return True, ""
     except Exception as e:  # noqa
         return False, str(e)[:200]
+
+
+class _SpoutProbeBridge(QObject):
+    """Spout 后台探测完成信号桥（顶层定义，避免 Qt 元对象表重复注册泄漏）。"""
+    done = Signal(bool, str)
+
+
+def _probe_spout_async(on_done, parent=None):
+    """在后台线程执行 Spout 探测，完成后通过 Qt 队列信号安全回调到主线程。"""
+    import threading
+
+    bridge = _SpoutProbeBridge(parent)
+
+    def _deliver(ok, err):
+        try:
+            on_done(bool(ok), str(err or ""))
+        finally:
+            try:
+                bridge.deleteLater()
+            except RuntimeError:
+                pass
+
+    bridge.done.connect(_deliver, Qt.ConnectionType.QueuedConnection)
+
+    def _run():
+        ok, err = _probe_spout_once()
+        try:
+            bridge.done.emit(bool(ok), str(err or ""))
+        except RuntimeError:
+            # 父窗口在探测完成前已销毁，安全忽略。
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="autovj-spout-probe").start()
+    return bridge
 
 
 def _hud_grid_seg(us):

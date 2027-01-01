@@ -23,6 +23,7 @@ import random
 import threading
 import time
 import uuid
+import weakref
 
 import cv2
 import numpy as np
@@ -37,7 +38,8 @@ import build_up_timing
 import show_output
 import show_tick
 from layer_policy import (canvas_effect_layers, crop_src_rect as _crop_src_rect, dip_opacity, effect_target, glitch_rows,
-                          kv_transition, routed_layer_ids)
+                          kv_transition, layer_solo_on_screen, layer_visible_on_screen, routed_layer_ids,
+                          screen_has_solo, screen_layer_state_same)
 from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
@@ -553,18 +555,33 @@ def _gc_take():
 #   512→320 后输出像素只有原来的 39%；缩放改用 Fast（监看缩略图不需要
 #   高质量重采样，Smooth 在这条路径上纯烧 GIL），开销再降一个数量级。
 PREVIEW_THUMB_MAX = 960
+# 多屏卡片缩略图动态长边上限：单屏保持 960，2 屏 540（540×304），3+ 屏 480（480×270），
+# 显著降低渲染子进程回读、SHM 带宽与 GUI 主线程绘制开销，不影响任何外部输出画质。
+PREVIEW_THUMB_MAX_2 = 540
+PREVIEW_THUMB_MAX_MULTI = 480
 # 单屏 GUI 预览硬上限：1080p 输出保持原生，3000/4K 整合画布不再整幅塞给 GUI
 # （2026-11-13 用户：多屏预览卡死不动 —— 原生 3000×900 每帧 copy + GUI 缩放太重）
 PREVIEW_GUI_MAX = 1920
 
 
-def thumb_target_size(res, src_w, src_h):
+def _multi_thumb_cap(screen_count):
+    try:
+        n = int(screen_count or 1)
+    except (TypeError, ValueError):
+        n = 1
+    if n >= 3:
+        return min(PREVIEW_THUMB_MAX, PREVIEW_THUMB_MAX_MULTI)
+    if n == 2:
+        return min(PREVIEW_THUMB_MAX, PREVIEW_THUMB_MAX_2)
+    return PREVIEW_THUMB_MAX
+
+
+def thumb_target_size(res, src_w, src_h, max_side=PREVIEW_THUMB_MAX):
     """按 `ui.preview.res` × 源屏分辨率推导缩略图尺寸（偶数、保宽高比）。
 
     ★ 2026-11-30（用户：多屏预览卡糊）：输出页卡片实际宽 700~900px，而渲染
       子进程以前写死读回 320×180 ⇒ 卡片把 320 放大 2~3 倍，看起来就是"糊"。
-      1.0 → 长边 960（1280×720 屏 ⇒ 960×540），0.5 → 640×360，0.25 → 320×180；
-      上限 `PREVIEW_THUMB_MAX`、下限 64，尺寸取偶数（共享内存/QImage 行对齐）。
+      单屏上限 960px，多屏按活跃屏数自适应收紧至 540/480px，尺寸取偶数。
     写成模块级函数：工具和测试夹具会直接用 SimpleNamespace 当引擎宿主调用相关
     方法，方法形式在这些夹具上不可用。
     """
@@ -580,7 +597,11 @@ def thumb_target_size(res, src_w, src_h):
     except (TypeError, ValueError):
         r = 1.0
     r = max(0.1, min(1.0, r))
-    side = max(64, min(PREVIEW_THUMB_MAX, int(round(w * r))))
+    try:
+        cap = max(64, int(max_side or PREVIEW_THUMB_MAX))
+    except (TypeError, ValueError):
+        cap = PREVIEW_THUMB_MAX
+    side = max(64, min(cap, int(round(w * r))))
     tw = max(2, side - (side % 2))
     th = max(2, int(round(h * (side / float(w)))))
     th -= th % 2
@@ -1069,17 +1090,24 @@ class Layer:
           旧实现只关 cache ⇒ 图层被移除后 `_cuesheet_tick` 不再遍历它，
           这些播放器**保持 active 继续满速解码读盘**，直到进程退出才回收
           —— 正是 2026-09-30「12 核跑满 / 磁盘 750MB/s」那起事故的形态。
+        共享视频解码器经由所属引擎的 `_release_layer_player_impl` 递减引用集合，
+        仅在最后一层释放后才关闭，避免误杀其他屏幕仍在播放的共享解码器。
         """
-        if self.player:
-            self.player.close()
-        if self.prev_player:
-            self.prev_player.close()
-        for p in self.cache.values():
-            if p is not self.player and p is not self.prev_player:
-                p.close()
+        owner = getattr(self, "_player_owner", None)
+        eng = owner() if isinstance(owner, weakref.ReferenceType) else owner
+        players = [self.player, self.prev_player, *self.cache.values()]
         self.cache.clear()
         self.player = None
         self.prev_player = None
+        seen = set()
+        for p in players:
+            if p is None or id(p) in seen:
+                continue
+            seen.add(id(p))
+            if eng is not None:
+                _release_layer_player_impl(eng, self, p)
+            else:
+                p.close()
         # ---- 码表侧：先失活（不 decode 了）再 close，最后清引用 ----
         for q in list((getattr(self, "_cue_players", None) or {}).values()):
             try:
@@ -1401,11 +1429,319 @@ def _combined_preview_due(engine, frame):
     return not late
 
 
+def _close_player_async(engine, player):
+    """后台异步关闭被驱逐的视频解码器：先 O(1) 停解码，再投递单守护线程 close()。
+
+    无 `stalled` 属性的轻量播放器（ImagePlayer / GifPlayer / 单测替身）close() 为 O(1)
+    内存操作，直接同步关闭；真视频解码器（VideoPlayer / AvAlphaPlayer / GpuDxvPlayer）
+    走后台线程释放容器与解码线程，绝不阻塞持 _tick_lock 的引擎线程。
+    """
+    if player is None:
+        return
+    try:
+        if hasattr(player, "set_active"):
+            player.set_active(False)
+    except Exception:                                          # noqa: BLE001
+        pass
+    if not hasattr(player, "stalled"):
+        try:
+            player.close()
+        except Exception:                                      # noqa: BLE001
+            pass
+        return
+    try:
+        import queue as _q
+        q = getattr(engine, "_player_close_q", None)
+        thr = getattr(engine, "_player_close_thr", None)
+        if q is None or thr is None or not thr.is_alive():
+            q = _q.Queue()
+
+            def _worker(_qref=q):
+                while True:
+                    try:
+                        item = _qref.get()
+                    except Exception:                          # noqa: BLE001
+                        return
+                    if item is None:
+                        return
+                    if isinstance(item, threading.Event):
+                        item.set()
+                        continue
+                    try:
+                        item.close()
+                    except Exception:                          # noqa: BLE001
+                        pass
+
+            thr = threading.Thread(
+                target=_worker, daemon=True, name="autovj-player-close")
+            engine._player_close_q = q
+            engine._player_close_thr = thr
+            thr.start()
+        q.put_nowait(player)
+    except Exception:                                          # noqa: BLE001
+        try:
+            player.close()
+        except Exception:                                      # noqa: BLE001
+            pass
+
+
+def _shared_decoder_enabled():
+    """跨图层/跨屏视频解码器共享开关；设 AUTOVJ_SHARED_DECODER=0 回退每层私有模式。"""
+    return str(os.environ.get("AUTOVJ_SHARED_DECODER", "1")).strip() != "0"
+
+
+def _shared_pool_dicts(engine):
+    """获取或惰性初始化引擎上的共享视频解码器引用集合池。"""
+    sp = getattr(engine, "_shared_players", None)
+    sr = getattr(engine, "_shared_player_refs", None)
+    sk = getattr(engine, "_shared_key_by_player", None)
+    if sp is None:
+        sp = engine._shared_players = {}
+    if sr is None:
+        sr = engine._shared_player_refs = {}
+    if sk is None:
+        sk = engine._shared_key_by_player = {}
+    return sp, sr, sk
+
+
+def _bind_layer_owner(engine, lay):
+    try:
+        lay._player_owner = weakref.ref(engine)
+    except TypeError:
+        lay._player_owner = engine
+
+
+def _clip_share_path(clip):
+    px = getattr(clip, "proxy_path", None)
+    if px:
+        try:
+            import media_manager as _mm
+            if _mm._cached_exists(px):
+                return os.path.normcase(str(px))
+        except Exception:                                      # noqa: BLE001
+            pass
+    return os.path.normcase(str(getattr(clip, "path", "") or ""))
+
+
+def _is_shareable_clip(lay, clip):
+    if not _shared_decoder_enabled():
+        return False
+    if getattr(lay, "is_cuesheet", False):
+        return False
+    kind = str(getattr(clip, "kind", "video") or "video")
+    return kind == "video"
+
+
+def _player_share_key(lay, clip, mw, mh):
+    try:
+        spd = round(float(getattr(lay, "speed", 1.0) or 1.0), 2)
+    except (TypeError, ValueError):
+        spd = 1.0
+    return (
+        _clip_share_path(clip),
+        int(mw),
+        int(mh),
+        spd,
+        bool(getattr(lay, "is_kv", False)),
+    )
+
+
+def _purge_shared_player(engine, player, *, drop_caches=False):
+    """将已失效/待替换的共享播放器从全局共享池彻底摘除（不主动关闭，由调用方关闭）。"""
+    if player is None:
+        return None
+    sp, sr, sk = _shared_pool_dicts(engine)
+    pid = id(player)
+    key = sk.pop(pid, None)
+    if key is not None:
+        if sp.get(key) is player:
+            sp.pop(key, None)
+        sr.pop(key, None)
+    if drop_caches:
+        for l in (getattr(engine, "layers", None) or ()):
+            lc = getattr(l, "cache", None)
+            if isinstance(lc, dict):
+                for _k, _v in list(lc.items()):
+                    if _v is player:
+                        lc.pop(_k, None)
+    return key
+
+
+def _release_layer_player_impl(engine, lay, player):
+    """安全释放 `lay` 对 `player` 的引用：共享播放器仅在最后一层释放后才关闭。"""
+    if player is None:
+        return
+    sp = getattr(engine, "_shared_players", None)
+    sr = getattr(engine, "_shared_player_refs", None)
+    sk = getattr(engine, "_shared_key_by_player", None)
+    pid = id(player)
+    if sk is not None and pid in sk:
+        key = sk[pid]
+        refs = sr.get(key) if sr is not None else None
+        if refs is not None:
+            refs.discard(id(lay))
+            if refs:
+                return
+            sr.pop(key, None)
+        sk.pop(pid, None)
+        if sp is not None and sp.get(key) is player:
+            sp.pop(key, None)
+    _close_player_async(engine, player)
+
+
+def _replace_shared_player(engine, lay, clip, old_p, *, clear_transition=False):
+    """原子替换故障或待升级的共享播放器，并同步刷新所有引用旧实例的图层。"""
+    path = getattr(clip, "path", "")
+    sp, sr, sk = _shared_pool_dicts(engine)
+    was_shared = (old_p is not None and id(old_p) in sk)
+    affected = []
+    if was_shared and old_p is not None:
+        for other in (getattr(engine, "layers", None) or ()):
+            if other is lay:
+                continue
+            ocache = getattr(other, "cache", None) or {}
+            if (getattr(other, "player", None) is old_p
+                    or getattr(other, "prev_player", None) is old_p
+                    or any(v is old_p for v in ocache.values())):
+                affected.append(other)
+        _purge_shared_player(engine, old_p)
+    # 清理当前层的缓存条目（避免 _get_player 命中旧实例）
+    lcache = getattr(lay, "cache", None)
+    if isinstance(lcache, dict):
+        if path:
+            lcache.pop(path, None)
+        if old_p is not None:
+            for k, v in list(lcache.items()):
+                if v is old_p:
+                    lcache.pop(k, None)
+    # 先对旧解码器失活，再按当前配置创建新解码器
+    if old_p is not None:
+        try:
+            if hasattr(old_p, "set_active"):
+                old_p.set_active(False)
+        except Exception:                                      # noqa: BLE001
+            pass
+    try:
+        new_p = engine._get_player(lay, clip)
+    except Exception:                                          # noqa: BLE001
+        new_p = None
+    if new_p is old_p:
+        return new_p
+    new_key = sk.get(id(new_p)) if new_p is not None else None
+    now = time.perf_counter()
+    for other in affected:
+        ocache = getattr(other, "cache", None)
+        if isinstance(ocache, dict):
+            replaced_cache = False
+            for k, v in list(ocache.items()):
+                if v is old_p:
+                    if new_p is not None:
+                        ocache[k] = new_p
+                        replaced_cache = True
+                    else:
+                        ocache.pop(k, None)
+            if replaced_cache and new_key is not None:
+                sr.setdefault(new_key, set()).add(id(other))
+                _bind_layer_owner(engine, other)
+        if getattr(other, "player", None) is old_p:
+            other.player = new_p
+            if new_p is not None and new_key is not None:
+                sr.setdefault(new_key, set()).add(id(other))
+                _bind_layer_owner(engine, other)
+            try:
+                other._silent_noframe_since = 0.0
+                other._heal_last_t = now
+            except Exception:                                  # noqa: BLE001
+                pass
+            if clear_transition:
+                other.prev_player = None
+                other.prev_idx = -1
+                other.trans_active = False
+                other._trans_prev_item = None
+        if getattr(other, "prev_player", None) is old_p:
+            other.prev_player = None
+    if old_p is not None:
+        _close_player_async(engine, old_p)
+    return new_p
+
+
+def _clear_shared_players(engine):
+    """在全量清空/关闭引擎时收尾全部残留共享播放器。"""
+    sp = getattr(engine, "_shared_players", None)
+    sr = getattr(engine, "_shared_player_refs", None)
+    sk = getattr(engine, "_shared_key_by_player", None)
+    leftovers = list((sp or {}).values())
+    if sp is not None:
+        sp.clear()
+    if sr is not None:
+        sr.clear()
+    if sk is not None:
+        sk.clear()
+    seen = set()
+    for p in leftovers:
+        if p is None or id(p) in seen:
+            continue
+        seen.add(id(p))
+        _close_player_async(engine, p)
+
+
+def _flush_player_close_queue(engine, *, shutdown=False, timeout=2.0):
+    """同步等待后台关闭队列排空（engine.stop/close 时调用，防止资源泄漏）。"""
+    q = getattr(engine, "_player_close_q", None)
+    thr = getattr(engine, "_player_close_thr", None)
+    if q is None or thr is None or not thr.is_alive():
+        if shutdown:
+            engine._player_close_q = None
+            engine._player_close_thr = None
+        return
+    try:
+        if shutdown:
+            q.put_nowait(None)
+            thr.join(timeout=timeout)
+            engine._player_close_q = None
+            engine._player_close_thr = None
+        else:
+            ev = threading.Event()
+            q.put_nowait(ev)
+            ev.wait(timeout=timeout)
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def _output_fps(engine):
     try:
         return max(1, min(120, int(engine.cfg["perf"].get("render_fps") or 60)))
     except (AttributeError, KeyError, ValueError, TypeError):
         return 60
+
+
+def _preview_emit_due(engine, now=None, update=True):
+    """Throttle GUI preview signal emission to <=30fps (or lower user preview fps).
+
+    Never throttles when a single-screen Qt output window consumes full-rate frames
+    or when the engine is stopped.
+    """
+    if not getattr(engine, "running", False) or getattr(engine, "_single_out_full", False):
+        return True
+    now = time.perf_counter() if now is None else float(now)
+    env_fps = os.environ.get("AUTOVJ_GUI_FPS")
+    if env_fps is not None and str(env_fps).strip() != "":
+        try:
+            fps_cap = float(env_fps)
+        except (TypeError, ValueError):
+            fps_cap = 30.0
+    else:
+        try:
+            gui_fps = float(getattr(engine, "_gui_fps", 30.0) or 30.0)
+        except (TypeError, ValueError):
+            gui_fps = 30.0
+        fps_cap = min(30.0, max(1.0, gui_fps))
+    gap = (1.0 / max(1.0, fps_cap)) * 0.85
+    if now - float(getattr(engine, "_gui_pub_t", 0.0) or 0.0) < gap:
+        return False
+    if update:
+        engine._gui_pub_t = now
+    return True
 
 
 def _next_30hz_tick(previous, started, now):
@@ -1830,6 +2166,10 @@ class AutoVJEngine(QObject):
         self._flicker_latch = {}   # 「随机休眠」模式下当前素材的休眠决定（换素材才重掷）
         # 引擎主循环移入独立线程后，用锁串行化 GUI 线程的少量入口调用
         self._tick_lock = threading.RLock()
+        # 跨图层/跨屏共享视频解码器引用集合池（防 double-close / 僵尸引用）
+        self._shared_players = {}          # share_key -> player
+        self._shared_player_refs = {}      # share_key -> set[id(lay)]
+        self._shared_key_by_player = {}    # id(player) -> share_key
         # 「无声音时隐藏本层」0.5s 防抖状态（见 `_silent_hide_tick`）。
         # 每帧在 `_tick_locked` 里算**一次**，`hide_silent`（合成）与 `pause_silent`（活跃标记）
         # 两处都读同一个 `self._silent_now_debounced`，保证同帧一致。
@@ -2068,6 +2408,8 @@ class AutoVJEngine(QObject):
             if _QT.currentThread() is self.thread():
                 from output_thread_priority import set_current_priority
                 set_current_priority(0)
+                self._last_engine_prio = 0
+                self._thread_prio = 0
         except Exception:                                      # noqa: BLE001
             pass
         # Create the optional GPU context here: this slot runs in the engine
@@ -2165,6 +2507,7 @@ class AutoVJEngine(QObject):
     @Slot()
     def stop(self):
         self.timer.stop()
+        _flush_player_close_queue(self, shutdown=False, timeout=1.5)
 
     # ---------------- 图层管理 ----------------
     @_locked
@@ -2172,6 +2515,7 @@ class AutoVJEngine(QObject):
         from media_manager import MediaItem
         for old in self.layers:
             old.close_all()
+        _clear_shared_players(self)
         self.layers = []
         for ld in self.cfg["layers"]:
             lay = Layer(ld.get("name", "Layer"))
@@ -2706,7 +3050,7 @@ class AutoVJEngine(QObject):
                         continue
                     lay.cache.pop(path, None)
                     if player is not None:
-                        player.close()  # 只置退出标志，不等解码器/磁盘
+                        _release_layer_player_impl(self, lay, player)  # 只释放本层引用，无其他引用时再关
         self._media_availability.set_items(tuple(items.values()))
 
     def _refresh_auto_layers(self, snap, force_tier=None, force=False, instant=True,
@@ -2858,10 +3202,20 @@ class AutoVJEngine(QObject):
                 lay._empty_media_revision = self._media_availability.revision
                 lay._empty_media_retry_at = time.perf_counter() + 1.0
                 # 素材库已没有该角色的素材：清空画面（不再保留已删除素材的残留）
-                if lay.player:
-                    lay.player.close()
+                if lay.player is not None:
+                    _old_p = lay.player
                     lay.player = None
-                lay.prev_player = None
+                    if lay.prev_player is _old_p:
+                        lay.prev_player = None
+                    for _ck, _cv in list(lay.cache.items()):
+                        if _cv is _old_p:
+                            lay.cache.pop(_ck, None)
+                    _release_layer_player_impl(self, lay, _old_p)
+                if lay.prev_player is not None:
+                    _old_prev = lay.prev_player
+                    lay.prev_player = None
+                    if not any(v is _old_prev for v in lay.cache.values()):
+                        _release_layer_player_impl(self, lay, _old_prev)
                 lay.cur = -1
                 lay.prev_idx = -1
                 changed.append(self.layers.index(lay))
@@ -4309,9 +4663,23 @@ class AutoVJEngine(QObject):
         elif now < self._ndi_retry_at:
             return                      # 退避窗口内：这一帧不尝试
         try:
-            from ndi_out import get_ndi
+            from ndi_out import get_ndi, ndi_audio_enabled
+            _want_audio = ndi_audio_enabled(self.cfg)
+            if (self._ndi is not None
+                    and ((hasattr(self._ndi, "is_dead") and self._ndi.is_dead())
+                         or bool(getattr(self._ndi, "_enable_audio", False)) != _want_audio)):
+                try:
+                    self._ndi.close()
+                except Exception:                                  # noqa: BLE001
+                    pass
+                self._ndi = None
             if self._ndi is None:
-                self._ndi = get_ndi(oc.get("ndi_name") or "EasyRealityAutoVJ")
+                _ndi_nm = oc.get("ndi_name") or "EasyRealityAutoVJ"
+                try:
+                    from ndi_proc import make_ndi_output
+                    self._ndi = make_ndi_output(_ndi_nm, enable_audio=_want_audio)
+                except Exception:                                  # noqa: BLE001
+                    self._ndi = get_ndi(_ndi_nm, enable_audio=_want_audio)
             # ★★ 2026-11-25：与 Spout 共用同一张预乘快照，渲染线程不再
             #   `convertToFormat` + 池拷贝（1080p 每帧省 ~2.5ms）。见
             #   `_make_output_snapshot` 的说明。
@@ -5681,13 +6049,20 @@ class AutoVJEngine(QObject):
             pass
 
     def _process_warms(self, snap):
-        """每帧检查一次「到点该预热了」（逐拍交替的对子预热在 _beat_show 里直接做）"""
+        """每帧检查一次「到点该预热了」（逐拍交替的对子预热在 _beat_show 里直接做）。
+
+        每 tick 限额 `_warm_budget = 1` 层：多屏多层同时到期时自动顺延至后续 tick
+        错峰冷启动，避免同帧并发打开多个视频容器与 CUDA 上下文。
+        """
         if self.locked:
             return
         now = time.perf_counter()
+        _warm_budget = 1
         for lay in self.layers:
             if not lay.warm_pend or now < lay.warm_at:
                 continue
+            if _warm_budget <= 0:
+                break
             lay.warm_pend = False
             if lay.fixed >= 0 or self.locked or getattr(lay, "is_kv", False):
                 continue
@@ -5702,6 +6077,7 @@ class AutoVJEngine(QObject):
             pick = rng.choice(cands)
             lay.pre_idx = pick
             self._do_warm(lay, pick)
+            _warm_budget -= 1
 
     def _heal_stalled(self, lay):
         """当前播放器超过 `media_manager._STALL_SECS` 没有新帧 ⇒ 重建解码器。
@@ -5808,22 +6184,11 @@ class AutoVJEngine(QObject):
             detail += ", active=%.1fs" % active_age
         if reason:
             detail += "；" + reason
-        # —— 通过全部限流：执行重建，并记账 ——
+        # —— 通过全部限流：执行原子重建（同步替换所有共享该解码器的层），并记账 ——
         lay._heal_last_t = now
         lay._heal_count = getattr(lay, "_heal_count", 0) + 1
         self._heal_last_global_t = now
-        try:
-            p.close()
-        except Exception:                                      # noqa: BLE001
-            pass
-        try:
-            lay.cache.pop(path, None)           # ★ 关键：别把僵尸留在缓存里
-        except Exception:                                      # noqa: BLE001
-            pass
-        try:
-            lay.player = self._get_player(lay, clip)
-        except Exception:                                      # noqa: BLE001
-            lay.player = None
+        lay.player = _replace_shared_player(self, lay, clip, p)
         capped = lay._heal_count >= _HEAL_MAX_PER_CLIP
         try:
             import stallwatch
@@ -5972,21 +6337,10 @@ class AutoVJEngine(QObject):
                                      "（切走 / 换素材后自动重新计数）"
                                      % (now - since, lay._silent_noframe_count))
                 return
-            # —— 执行重建（与 `_heal_stalled` 同款：先 close、再从缓存摘除、再重取）——
+            # —— 执行重建（原子替换共享解码器，同步刷新所有引用层）——
             lay._silent_noframe_last_t = now
             lay._silent_noframe_count = getattr(lay, "_silent_noframe_count", 0) + 1
-            try:
-                p.close()
-            except Exception:                                  # noqa: BLE001
-                pass
-            try:
-                lay.cache.pop(path, None)          # 别把"解不出首帧"的僵尸留在缓存里
-            except Exception:                                  # noqa: BLE001
-                pass
-            try:
-                lay.player = self._get_player(lay, clip)
-            except Exception:                                  # noqa: BLE001
-                lay.player = None
+            lay.player = _replace_shared_player(self, lay, clip, p)
             lay._silent_noframe_since = 0.0
             self._silent_log(lay, "无帧重建",
                              "解不出首帧已 %.1fs，重建解码器 %s（第 %d/%d 次）"
@@ -6258,11 +6612,99 @@ class AutoVJEngine(QObject):
                            1 if getattr(p, "_ended", False) else 0))
         return " | ".join(segs)
 
+    def _release_layer_player(self, lay, player):
+        """安全释放 `lay` 对 `player` 的引用（共享解码器仅在最后一层释放后关闭）。"""
+        return _release_layer_player_impl(self, lay, player)
+
+    def _sync_shared_player_key(self, lay):
+        """图层倍速或 Kv 属性变化时，及时将正在播放的共享解码器 re-key 或脱离共享池，防止跨屏串速。"""
+        p = getattr(lay, "player", None)
+        if p is None:
+            return
+        sk = getattr(self, "_shared_key_by_player", None)
+        if not sk or id(p) not in sk:
+            return
+        old_key = sk[id(p)]
+        try:
+            new_spd = round(float(getattr(lay, "speed", 1.0) or 1.0), 2)
+        except (TypeError, ValueError):
+            new_spd = 1.0
+        new_kv = bool(getattr(lay, "is_kv", False))
+        if (new_spd, new_kv) == (old_key[3], old_key[4]):
+            return
+        sp, sr, sk = _shared_pool_dicts(self)
+        new_key = (old_key[0], old_key[1], old_key[2], new_spd, new_kv)
+        refs = sr.get(old_key) or set()
+        if len(refs) <= 1 and (not refs or id(lay) in refs):
+            existing = sp.get(new_key)
+            if existing is not None and existing is not p:
+                bad = False
+                try:
+                    bad = bool(getattr(existing, "_ended", False)) or bool(getattr(existing, "_dead", False))
+                except Exception:                              # noqa: BLE001
+                    bad = False
+                if bad:
+                    _purge_shared_player(self, existing, drop_caches=True)
+                    _close_player_async(self, existing)
+                    existing = None
+            if existing is not None and existing is not p:
+                _purge_shared_player(self, p, drop_caches=False)
+                lcache = getattr(lay, "cache", None)
+                if isinstance(lcache, dict):
+                    for _k, _v in list(lcache.items()):
+                        if _v is p:
+                            lcache[_k] = existing
+                lay.player = existing
+                if getattr(lay, "prev_player", None) is p:
+                    lay.prev_player = None
+                sr.setdefault(new_key, set()).add(id(lay))
+                _bind_layer_owner(self, lay)
+                _close_player_async(self, p)
+                return
+            if sp.get(old_key) is p:
+                sp.pop(old_key, None)
+            sr.pop(old_key, None)
+            sp[new_key] = p
+            sr[new_key] = {id(lay)}
+            sk[id(p)] = new_key
+            return
+        # 他层仍在使用旧倍速共享解码器 ⇒ 本层脱离旧键，分配或复用匹配新倍速的解码器。
+        clips = getattr(lay, "clips", None) or []
+        cur = int(getattr(lay, "cur", -1) if getattr(lay, "cur", None) is not None else -1)
+        clip = clips[cur] if (0 <= cur < len(clips)) else None
+        if clip is None or _clip_share_path(clip) != old_key[0]:
+            clip = None
+            for _c in clips:
+                if _clip_share_path(_c) == old_key[0]:
+                    clip = _c
+                    break
+        if clip is None:
+            return
+        refs.discard(id(lay))
+        lcache = getattr(lay, "cache", None)
+        removed_keys = []
+        if isinstance(lcache, dict):
+            for _k, _v in list(lcache.items()):
+                if _v is p:
+                    removed_keys.append(_k)
+                    lcache.pop(_k, None)
+        try:
+            new_p = self._get_player(lay, clip)
+        except Exception:                                      # noqa: BLE001
+            new_p = None
+        if new_p is not None:
+            lay.player = new_p
+        else:
+            refs.add(id(lay))
+            if isinstance(lcache, dict):
+                for _k in removed_keys:
+                    lcache[_k] = p
+
     def _get_player(self, lay, clip):
         # 2026-11-30 B1：当前输出引用不到的图层不开解码器
         if _inactive_layer(self, lay):
             return None
-        """取该素材的解码器；缓存命中则复用（切换零开销）。LRU 上限 8。"""
+        """取该素材的解码器；缓存或共享池命中则复用（切换零开销）。LRU 上限 8。"""
         # ★★ 码表图层（容器层）**必须在这里早返回**，绝不进下面的通用 LRU：
         #   ① 通用 LRU 上限写死 8，且只认 `lay.clips[lay.cur]` / `lay.player` /
         #      `lay.prev_player` 三个"在用"标记 —— 而容器层没有单一 player、`clips` 也是空的
@@ -6277,18 +6719,37 @@ class AutoVJEngine(QObject):
         # 解码缩放上限：默认画布 1.0x（720p 输出不再把 1080p 源整帧搬来搬去）；
         # 有放大/旋转/码表时仍用 1.5x 留余量。见 `_decode_limit`。
         mw, mh = self._decode_limit(lay)
+        can_share = _is_shareable_clip(lay, clip)
+        share_key = _player_share_key(lay, clip, mw, mh) if can_share else None
+        sp, sr, sk = _shared_pool_dicts(self)
         # 缩略图缺失时 alpha 是**后台**探测的：探测回来发现确实带 alpha → 丢掉当时按
         # 「无 alpha」建的解码器（OpenCV 会丢透明通道），下次取自然重开成 PyAV。
         if getattr(clip, "_alpha_recheck", False):
             stale = lay.cache.get(clip.path)
-            if stale is None or (stale is not lay.player and stale is not lay.prev_player):
+            if stale is None:
                 clip._alpha_recheck = False
-                lay.cache.pop(clip.path, None)
-                if stale is not None:
-                    try:
-                        stale.close()
-                    except Exception:
-                        pass
+            elif stale is not lay.player and stale is not lay.prev_player:
+                if id(stale) in sk:
+                    # 共享解码器：确认全引擎无任何图层正在播它时才整组摘除重开。
+                    _in_use = any(
+                        getattr(l, "player", None) is stale
+                        or getattr(l, "prev_player", None) is stale
+                        for l in (getattr(self, "layers", None) or ())
+                    )
+                    if not _in_use:
+                        clip._alpha_recheck = False
+                        for l in (getattr(self, "layers", None) or ()):
+                            lc = getattr(l, "cache", None)
+                            if isinstance(lc, dict):
+                                for _k, _v in list(lc.items()):
+                                    if _v is stale:
+                                        lc.pop(_k, None)
+                        _purge_shared_player(self, stale)
+                        _close_player_async(self, stale)
+                else:
+                    clip._alpha_recheck = False
+                    lay.cache.pop(clip.path, None)
+                    _release_layer_player_impl(self, lay, stale)
             # 正在播的话这次不动它，标记留着，下次取该素材时再换（避免切换中把画面掐掉）
         p = lay.cache.get(clip.path)
         if p is not None:
@@ -6304,29 +6765,67 @@ class AutoVJEngine(QObject):
                 bad = False
             if bad:
                 lay.cache.pop(clip.path, None)
-                try:
-                    p.close()
-                except Exception:                              # noqa: BLE001
-                    pass
+                if id(p) in sk:
+                    _purge_shared_player(self, p, drop_caches=True)
+                    _close_player_async(self, p)
+                else:
+                    _release_layer_player_impl(self, lay, p)
                 p = None
+            elif share_key is not None and id(p) in sk:
+                old_key = sk[id(p)]
+                if (old_key != share_key
+                        and len(sr.get(old_key) or ()) > 1
+                        and p is not lay.player and p is not lay.prev_player):
+                    # 层倍速或解码上限变化且原解码器仍被他层共享 ⇒ 脱离旧共享键重取隔离实例。
+                    lay.cache.pop(clip.path, None)
+                    _release_layer_player_impl(self, lay, p)
+                    p = None
         if p is not None:
             lay.cache.pop(clip.path)
             lay.cache[clip.path] = p
-            if hasattr(p, "set_max_size"):
+            if id(p) not in sk and hasattr(p, "set_max_size"):
                 p.set_max_size(mw, mh)
             return p
-        _tp0 = time.perf_counter()
-        p = make_player(clip)
-        _open_ms = (time.perf_counter() - _tp0) * 1000.0
-        if _open_ms >= 25.0:
-            try:
-                import stallwatch as _sw
-                _sw.log_line("[OPEN] %.0fms %s" %
-                             (_open_ms, str(getattr(clip, "path", "?"))[-80:]))
-            except Exception:                              # noqa: BLE001
-                pass
-        if hasattr(p, "set_max_size"):
-            p.set_max_size(mw, mh)
+        # 跨图层/跨屏共享视频解码器池命中：复用同一解码线程与 CUDA NVDEC 上下文。
+        if share_key is not None:
+            cand = sp.get(share_key)
+            if cand is not None:
+                bad = False
+                try:
+                    bad = bool(getattr(cand, "_ended", False)) or bool(getattr(cand, "_dead", False))
+                except Exception:                              # noqa: BLE001
+                    bad = False
+                if bad:
+                    _purge_shared_player(self, cand, drop_caches=True)
+                    _close_player_async(self, cand)
+                else:
+                    p = cand
+                    sr.setdefault(share_key, set()).add(id(lay))
+                    _bind_layer_owner(self, lay)
+        if p is None:
+            _tp0 = time.perf_counter()
+            if getattr(clip, "kind", "video") == "image":
+                try:
+                    p = make_player(clip, max_size=(mw, mh))
+                except TypeError:
+                    p = make_player(clip)
+            else:
+                p = make_player(clip)
+            _open_ms = (time.perf_counter() - _tp0) * 1000.0
+            if _open_ms >= 25.0:
+                try:
+                    import stallwatch as _sw
+                    _sw.log_line("[OPEN] %.0fms %s" %
+                                 (_open_ms, str(getattr(clip, "path", "?"))[-80:]))
+                except Exception:                              # noqa: BLE001
+                    pass
+            if hasattr(p, "set_max_size"):
+                p.set_max_size(mw, mh)
+            if share_key is not None and p is not None and not getattr(p, "is_gif", False):
+                sp[share_key] = p
+                sr[share_key] = {id(lay)}
+                sk[id(p)] = share_key
+                _bind_layer_owner(self, lay)
         lay.cache[clip.path] = p
         cur_path = lay.clips[lay.cur].path if 0 <= lay.cur < len(lay.clips) else ""
         while len(lay.cache) > 8:
@@ -6336,8 +6835,8 @@ class AutoVJEngine(QObject):
                         or k == getattr(lay, "_presec_path", None)
                         or v is lay.player or v is lay.prev_player):
                     continue
-                v.close()
                 lay.cache.pop(k)
+                _release_layer_player_impl(self, lay, v)
                 evicted = True
                 break
             if not evicted:
@@ -8233,7 +8732,12 @@ class AutoVJEngine(QObject):
                 # 静默：不接管位置（`src` 用独立值，避免被 tick 当成自动拍位换算）
                 self.set_cue_position(None, "fp_sync")
                 return ("sync", None)
-        status, pb, song = trk.feed(sid, _off_feed, votes, now, beat_len=bl)
+        try:
+            status, pb, song = trk.feed(
+                sid, _off_feed, votes, now, beat_len=bl,
+                rec_t=(_t_rec if _t_rec > 0.0 else None))
+        except TypeError:
+            status, pb, song = trk.feed(sid, _off_feed, votes, now, beat_len=bl)
         # ★ 2026-12-01：记住"此刻认到的歌"—— 按层护栏/按层静默只看这一份，
         #   不再全层共用"第一个有 track 的层"。短暂丢票（hold/lost）期间 tracker
         #   仍保留旧 song_id ⇒ 已锁定的层继续参与（沿用 HOLD_N 窗口），恢复后无缝继续。
@@ -9078,20 +9582,9 @@ class AutoVJEngine(QObject):
             cache = getattr(lay, "cache", None) or {}
             stale = cache.pop(clip.path, None)
             if stale is not None and stale is not old:
-                try:
-                    stale.set_active(False)
-                    stale.close()
-                except Exception:
-                    pass
-            try:
-                old.set_active(False)
-                old.close()
-            except Exception:
-                pass
-            try:
-                newp = self._get_player(lay, clip)
-            except Exception:
-                newp = None
+                _release_layer_player_impl(self, lay, stale)
+            newp = _replace_shared_player(
+                self, lay, clip, old, clear_transition=True)
             if newp is None:
                 continue
             lay.player = newp
@@ -10512,6 +11005,10 @@ class AutoVJEngine(QObject):
         was = bool(getattr(self, "_render_active", False))
         self._render_clients = {}
         self._render_clients_cfg = {}
+        self._render_sid_fail = {}
+        self._render_sid_retry_at = {}
+        self._render_sid_warm_at = {}
+        self._render_sid_ok_at = {}
         self._render_client = None
         self._render_active = False
         self._gpu_native = False
@@ -10535,47 +11032,141 @@ class AutoVJEngine(QObject):
             except Exception:                                  # noqa: BLE001
                 pass
 
-    def _render_lost(self, why):
-        """渲染进程卡死或退出：先由 CPU 顶上，稍后自动重启，不再整场停在 CPU。
+    def _render_lost(self, why, sid=None):
+        """渲染进程卡死或退出：多屏下按 `sid` 隔离重启故障屏，绝不连坐健康屏；
+        仅在全局故障（`sid is None`）或无其他健康子进程时整组回退 CPU 并稍后自动重启。
 
-        别的程序（如 VirtualDJ 实时分轨）占满显卡时，渲染进程会被拖住数秒。
-        连续失败时间隔加倍，最长 30 秒。
+        返回 True 表示已完成单屏隔离重启（其余屏继续 GPU 输出）；
+        返回 False 表示触发了全局回退 CPU。
         """
+        if sid is not None:
+            sid = str(sid)
+            clients = getattr(self, "_render_clients", None) or {}
+            other_alive = [
+                c for k, c in clients.items()
+                if str(k) != sid and c is not None and c.alive()
+            ]
+            if other_alive:
+                dead_cli = clients.pop(sid, None)
+                if getattr(self, "_render_clients_cfg", None) is not None:
+                    self._render_clients_cfg.pop(sid, None)
+                if dead_cli is not None:
+                    try:
+                        dead_cli.close(0.1)
+                    except TypeError:
+                        try:
+                            dead_cli.close()
+                        except Exception:                      # noqa: BLE001
+                            pass
+                    except Exception:                          # noqa: BLE001
+                        pass
+                if getattr(self, "_render_client", None) is dead_cli:
+                    self._render_client = other_alive[0]
+                if getattr(self, "_render_job_sids", None):
+                    self._render_job_sids.discard(sid)
+                if getattr(self, "_render_route_frames", None):
+                    self._render_route_frames.pop(sid, None)
+                sf = getattr(self, "_render_sid_fail", None)
+                if sf is None:
+                    sf = self._render_sid_fail = {}
+                sr = getattr(self, "_render_sid_retry_at", None)
+                if sr is None:
+                    sr = self._render_sid_retry_at = {}
+                sw = getattr(self, "_render_sid_warm_at", None)
+                if sw is not None:
+                    sw.pop(sid, None)
+                fn = int(sf.get(sid, 0) or 0) + 1
+                sf[sid] = fn
+                delay = min(30.0, 2.0 ** fn)
+                sr[sid] = time.perf_counter() + delay
+                self._render_note(
+                    "单屏渲染隔离重启 sid=%s（%s）；%d 秒后重试，其余 %d 屏继续运行"
+                    % (sid, why, delay, len(other_alive)))
+                return True
         self._render_fail = int(getattr(self, "_render_fail", 0) or 0) + 1
         delay = min(30.0, 2.0 ** self._render_fail)
         self._close_render_client("%s；%d 秒后重启" % (why, delay), wait=0.1)
         self._render_retry_at = time.perf_counter() + delay
         self._render_warm_at = 0.0
+        return False
+
+    @staticmethod
+    def _render_group_specs(items, *, key_fn):
+        """把各屏分组到渲染子进程（P3/M2 单进程多 FBO 默认开启；AUTOVJ_RENDER_MULTI_PROC=1 切回一屏一进程）。
+
+        规则：
+        - 最多 1 个带原生 GLFW 显示窗（display=True）的屏 + 全部无原生显示窗的屏共用 `__shared__` 单进程；
+        - 若存在第 2 个及以上物理显示器原生输出屏，则额外原生屏各自独占一进程，避免多 GLFW 窗口切上下文冲突。
+        """
+        multi_proc = str(os.environ.get("AUTOVJ_RENDER_MULTI_PROC", "0")).strip() == "1"
+        groups = {}
+        shared_has_display = False
+        for item in items:
+            sid = str(key_fn(item) or "")
+            if not sid:
+                continue
+            if multi_proc:
+                ckey = sid
+            elif bool(item.get("display")):
+                if not shared_has_display:
+                    shared_has_display = True
+                    ckey = "__shared__"
+                else:
+                    ckey = sid
+            else:
+                ckey = "__shared__"
+            groups.setdefault(ckey, []).append(item)
+        return groups
+
+    @staticmethod
+    def _render_group_cfg(ckey, group_items, *, size_fn):
+        """计算某渲染进程组的重建配置签名：非显示屏仅换分辨率无需重启共享进程。"""
+        disp_item = next((it for it in group_items if bool(it.get("display"))), None)
+        if ckey == "__shared__":
+            if disp_item is None:
+                return (False, 0, 0, 0)
+            ow, oh = size_fn(disp_item)
+            return (True, int(disp_item.get("display_monitor") or 0), int(ow), int(oh))
+        it = disp_item or group_items[0]
+        ow, oh = size_fn(it)
+        return (bool(it.get("display")), int(it.get("display_monitor") or 0), int(ow), int(oh))
 
     def _render_warm(self, plan, jobs):
-        """重启后先让每屏子进程画完一帧黑场；全部就绪前由 CPU 继续输出。"""
+        """重启后先让每组子进程画完一帧黑场；全部就绪前由 CPU 继续输出。"""
         from gpu_render_client import GpuRenderClient
         now = time.perf_counter()
         if not getattr(self, "_render_warm_at", 0.0):
             self._render_warm_at = now
         ready = True
-        for job in jobs:
-            sid, cv = job["sid"], job["canvas"]
-            ow, oh = output_model.effective_size(plan, job["screen"])
-            want = (bool(job.get("display")), int(job.get("display_monitor") or 0),
-                    int(ow), int(oh))
-            cli = self._render_clients.get(sid)
-            if cli is not None and self._render_clients_cfg.get(sid) != want:
-                self._render_clients.pop(sid).close(0.1)
+        groups = AutoVJEngine._render_group_specs(jobs, key_fn=lambda j: j.get("sid"))
+        for ckey, gjobs in groups.items():
+            want = AutoVJEngine._render_group_cfg(
+                ckey, gjobs,
+                size_fn=lambda j: output_model.effective_size(plan, j["screen"]))
+            cli = self._render_clients.get(ckey)
+            if cli is not None and self._render_clients_cfg.get(ckey) != want:
+                self._render_clients.pop(ckey).close(0.1)
                 cli = None
             if cli is None:
                 cli = GpuRenderClient(log=self._render_note,
-                                      name="autovj_render_%s" % sid[:10])
-                if not cli.start() or not cli.submit([{
+                                      name="autovj_render_%s" % ckey[:10])
+                warm_screens = []
+                for job in gjobs:
+                    sid, cv = job["sid"], job["canvas"]
+                    ow, oh = output_model.effective_size(plan, job["screen"])
+                    warm_screens.append({
                         "sid": sid, "w": int(cv.width()), "h": int(cv.height()),
-                        "out_w": want[2], "out_h": want[3], "display": want[0],
-                        "display_monitor": want[1], "blackout": True,
-                        "thumbnail": False, "layers": []}]):
+                        "out_w": int(ow), "out_h": int(oh),
+                        "display": bool(job.get("display")),
+                        "display_monitor": int(job.get("display_monitor") or 0),
+                        "blackout": True, "thumbnail": False, "layers": [],
+                    })
+                if not cli.start() or not cli.submit(warm_screens):
                     cli.close(0.1)
-                    self._render_lost("子进程启动失败 %s" % sid)
+                    self._render_lost("子进程启动失败 %s" % ckey)
                     return False
-                self._render_clients[sid] = cli
-                self._render_clients_cfg[sid] = want
+                self._render_clients[ckey] = cli
+                self._render_clients_cfg[ckey] = want
                 return False                # 每 tick 只启动一个，避免 CPU 输出卡顿
             ready = cli.ready() and ready
         if not ready and now - self._render_warm_at > 15.0:
@@ -10638,9 +11229,9 @@ class AutoVJEngine(QObject):
                                              or (render and kind == "split"))
             if _nd or engine_sends_sp:
                 need.add(sid)
-            if kind == "split":
-                # 切分屏没有自己的渲染任务；只有引擎仍要消费它的画面时（Spout/NDI/
-                # Qt 输出窗/演出台预览卡片）才需要源屏的成品帧，否则继续省读回。
+            if kind in ("split", "copy"):
+                # 切分屏/复制屏没有自己的渲染任务；只要引擎仍要消费它的画面时（Spout/NDI/
+                # Qt 输出窗/演出台预览卡片）就必须让源屏回传成品帧，防止源屏省读回或降频。
                 if not (_sp or _nd or sid in need
                         or getattr(self, "_route_thumb_consumers", False)):
                     continue
@@ -10739,8 +11330,10 @@ class AutoVJEngine(QObject):
                 cue_view = None
             reasons = []
             _lp_t2 = time.perf_counter() if _lp_on else 0.0
+            _main_scr = output_model.main_screen(
+                getattr(self, "_out_cfg", None) or output_model.active_config(getattr(self, "cfg", {})))
             desc = _collect(self, self._main_screen_layers(), snap, W, H,
-                            cue_view=cue_view, diagnostics=reasons)
+                            cue_view=cue_view, diagnostics=reasons, screen=_main_scr)
             _lp_t3 = time.perf_counter() if _lp_on else 0.0
             if desc is None:
                 self._legacy_gpu_miss = int(getattr(self, "_legacy_gpu_miss", 0) or 0) + 1
@@ -10844,6 +11437,8 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             pass
         if self._gpu_frame_consumers:
+            if not self._single_out_full and not _preview_emit_due(self):
+                return
             self._latest_frame = frame
             self._latest_output_frame = (frame if self._single_out_full else None)
             self._frame_seq += 1
@@ -10863,10 +11458,10 @@ class AutoVJEngine(QObject):
                           and not getattr(self, "_render_active", False))
         if recovering and time.perf_counter() < self._render_retry_at:
             return False
-        for c in list((getattr(self, "_render_clients", None) or {}).values()):
+        for _csid, c in list((getattr(self, "_render_clients", None) or {}).items()):
             if c is not None and not c.alive():
-                self._render_lost("子进程已退出")
-                return False
+                if not self._render_lost("子进程已退出 %s" % _csid, sid=_csid):
+                    return False
         plan = getattr(self, "_out_cfg", None)
         if not plan:
             return False
@@ -10985,8 +11580,77 @@ class AutoVJEngine(QObject):
                 return False
             self._render_scene_layers = [lay for job in jobs for lay in job['layers']]
             screens = []
+            active_jobs = []
+            skipped_idle = set()
+            main_sid = str((main or {}).get("id") or "")
+            _pv_route_id = str(getattr(self, "_preview_route_id", "") or "")
+            _existing_clients = getattr(self, "_render_clients", None) or {}
+            _sid_retry = getattr(self, "_render_sid_retry_at", None) or {}
+            _sid_warm = getattr(self, "_render_sid_warm_at", None) or {}
+            # 追溯全部带外部输出（显示器/Qt 窗/Spout/NDI）的屏（含 copy/split 派生屏）
+            # 对应的实体源屏，确保源屏绝不被误判为无外部输出而降频。
+            _ext_sources = set()
+            _plan_screens = [
+                _ps for _ps in (plan.get("screens") or ()) if isinstance(_ps, dict)
+            ]
+            _screen_by_id = {str(_ps.get("id") or ""): _ps for _ps in _plan_screens}
+            _disp_route_ids = set(getattr(self, "_display_route_ids", None) or ())
+            for _ps in _plan_screens:
+                if _ps.get("include", True) is False:
+                    continue
+                _esid = str(_ps.get("id") or "")
+                try:
+                    _ed = int(_ps.get("display", -2))
+                except (TypeError, ValueError):
+                    _ed = -2
+                _is_ext = bool(
+                    _ed >= 0
+                    or (_esid in _disp_route_ids)
+                    or (self.running and (
+                        _esid in sp_sids or _esid in nd_sids
+                        or bool(_ps.get("spout")) or bool(_ps.get("ndi"))))
+                )
+                if not _is_ext:
+                    continue
+                _cur = _esid
+                _seen = set()
+                while _cur and _cur not in _seen:
+                    _seen.add(_cur)
+                    _node = _screen_by_id.get(_cur) or {}
+                    _nt = str(_node.get("type") or "")
+                    if _nt in ("main", "independent"):
+                        _ext_sources.add(_cur)
+                        break
+                    _nxt = str(_node.get("source_id") or "")
+                    if not _nxt and _nt == "copy":
+                        _nxt = main_sid
+                    _cur = _nxt
             for job in jobs:
+                sid = str(job["sid"] or "")
                 s = job["screen"]
+                # 某屏（或其所属共享渲染进程）处于故障退避冷却期内：跳过本屏收集与提交。
+                _job_ckey = (getattr(self, "_render_sid_to_client", None) or {}).get(sid, sid)
+                if ((sid in _sid_retry and t0 < float(_sid_retry.get(sid) or 0.0))
+                        or (_job_ckey in _sid_retry and t0 < float(_sid_retry.get(_job_ckey) or 0.0))):
+                    skipped_idle.add(sid)
+                    continue
+                # 无外部输出屏（仅 OutputStudio 卡片预览）按缩略图节拍降频省电：
+                # 任何带显示器/Spout/NDI/切分源/复制源/Qt 窗口/单路 Mapping/主预览路由的屏保持 100% 全速。
+                _has_ext = bool(
+                    _single_mode
+                    or job.get("display")
+                    or (sid in _ext_sources)
+                    or (sid in sp_sids and self.running)
+                    or (sid in nd_sids and self.running)
+                    or (sid in _need_sids)
+                    or (job["main"] and getattr(self, "_single_out_full", False))
+                    or (sid and sid == _pv_route_id)
+                )
+                if (_thumb_on and not _has_ext and not self._thumb_gate
+                        and (_job_ckey in _existing_clients or sid in _existing_clients)
+                        and sid not in _sid_warm and _job_ckey not in _sid_warm):
+                    skipped_idle.add(sid)
+                    continue
                 try:
                     self._cp_cfg = (output_model.effective_params(self.cfg, s)
                                     if (s or {}).get("params") else None)
@@ -11006,7 +11670,7 @@ class AutoVJEngine(QObject):
                     OW, OH = W, H
                 OW, OH = int(OW), int(OH)
 
-                # ★ 2026-11-30：缩略图尺寸跟 `ui.preview.res` 走（960/640/320 长边），
+                # ★ 2026-11-30：缩略图尺寸跟 `ui.preview.res` 走（多屏自适应限宽），
                 #   交给渲染子进程按目标尺寸读回；引擎侧不再二次缩放。
                 _tw, _th = (self._thumb_target_size(OW, OH)
                             if self._thumb_gate else (0, 0))
@@ -11018,7 +11682,7 @@ class AutoVJEngine(QObject):
                     cue_view = None
                 reasons = []
                 desc = _collect(self, job["layers"], snap, W, H,
-                                cue_view=cue_view, diagnostics=reasons)
+                                cue_view=cue_view, diagnostics=reasons, screen=s)
                 if desc is None:
                     self._cp_cfg = None
                     return self._defer_render_scene("screen=%s %s" % (
@@ -11027,7 +11691,7 @@ class AutoVJEngine(QObject):
                 #   不再塞进 layers（主屏/独立屏的 scene 都统一生效）。
                 _fa = int(getattr(self, "_bu_flash_alpha", 0) or 0)
                 self._cp_cfg = None
-                sid = job["sid"]
+                active_jobs.append(job)
                 screens.append({
                     "sid": sid, "w": W, "h": H,
                     "out_w": OW, "out_h": OH,
@@ -11065,7 +11729,7 @@ class AutoVJEngine(QObject):
             # Prepare controls only after every scene passed collection. A later
             # unsupported screen must not advance effects twice via CPU fallback.
             from postprocess import effect_strengths
-            for sc, job in zip(screens, jobs):
+            for sc, job in zip(screens, active_jobs):
                 screen = job["screen"]
                 self._cp_cfg = (output_model.effective_params(self.cfg, screen)
                                 if (screen or {}).get("params") else None)
@@ -11087,67 +11751,208 @@ class AutoVJEngine(QObject):
                 _n = time.perf_counter()
                 _rp[2] += _n - _rpt
                 _rpt = _n
-            # 一屏一进程：每屏独立队列/GL 上下文/读回，主屏不被 dj 读回拖慢。
+            # 按分组提交到 GPU 渲染子进程（默认 P3/M2 单进程多 FBO，省 N-1 个进程/GL 上下文与共享图层重复上传；
+            # AUTOVJ_RENDER_MULTI_PROC=1 可切回旧版一屏一进程）。
             try:
                 from gpu_render_client import GpuRenderClient
             except Exception as e:                             # noqa: BLE001
                 self._close_render_client("客户端导入失败：%s" % e)
                 return False
-            used = set()
+            _sid_to_ckey = dict(getattr(self, "_render_sid_to_client", None) or {})
+            used_ckeys = {_sid_to_ckey.get(_isid, _isid) for _isid in skipped_idle}
+            submitted_sids = set()
             main_cli = None
-            for sc in screens:
-                sid = str(sc.get("sid") or "")
-                used.add(sid)
-                cli = (getattr(self, "_render_clients", None) or {}).get(sid)
-                # 显示拓扑 + 输出分辨率都参与重启判断：GLFW 原生窗/输出 FBO
-                # 是在子进程首次 ensure 时按当时尺寸建的，改分辨率后必须重建。
-                _want = (bool(sc.get("display")),
-                         int(sc.get("display_monitor") or 0),
-                         int(sc.get("out_w") or 0),
-                         int(sc.get("out_h") or 0))
-                if cli is not None and self._render_clients_cfg.get(sid) != _want:
-                    # 显示拓扑变了（关→开 / 换显示器 / 开→关）：
-                    # 子进程的 GLFW 窗口在第一次 ensure 后不会重建，必须重启。
+            _sid_fail = getattr(self, "_render_sid_fail", None)
+            _sid_ok = getattr(self, "_render_sid_ok_at", None)
+            _groups = AutoVJEngine._render_group_specs(screens, key_fn=lambda s: s.get("sid"))
+            # P4/M3：单路 Mapping 模式下且全部源屏同处 `__shared__` 单进程时，
+            # 直接把 Mapping 拼合下沉到 GPU 渲染进程（零源屏 CPU 拼图与多余回读）。
+            _gpu_mapping_desc = None
+            _gpu_mapping_ckey = None
+            if (_single_mode
+                    and str(os.environ.get("AUTOVJ_GPU_MAPPING", "1")).strip() != "0"
+                    and len(_groups) == 1
+                    and "__shared__" in _groups):
+                try:
+                    _m_items, _ = mapping_render.compile_layout(plan)
+                    _cw, _ch = output_model.canvas_size(plan)
+                    _cw, _ch = int(_cw or 0), int(_ch or 0)
+                    _screen_map = {str(_s.get("id") or ""): _s
+                                   for _s in (plan.get("screens") or ()) if isinstance(_s, dict)}
+                    _rendered_sids = {str(_sc.get("sid") or "") for _sc in _groups["__shared__"]}
+                    _m_gpu_items = []
+                    _m_ok = bool(_cw >= 16 and _ch >= 16 and _m_items)
+                    for _it in _m_items:
+                        _src = str(_it.source or "")
+                        _split_uv = None
+                        _ent = _src
+                        _node = _screen_map.get(_src)
+                        if _node and str(_node.get("type") or "") == "split":
+                            _ent = str(_node.get("source_id") or "")
+                            _uv = _node.get("split_uv") or _node.get("uv")
+                            if isinstance(_uv, (list, tuple)) and len(_uv) == 4:
+                                _split_uv = tuple(float(_v) for _v in _uv)
+                            else:
+                                _m_ok = False
+                                break
+                        elif _node and str(_node.get("type") or "") == "copy":
+                            _ent = str(_node.get("source_id") or main_sid)
+                        if _ent not in _rendered_sids:
+                            _m_ok = False
+                            break
+                        _m_gpu_items.append({
+                            "source": _ent,
+                            "rect": tuple(_it.rect),
+                            "opacity": int(_it.opacity),
+                            "crop": tuple(_it.crop),
+                            "rotate": int(_it.rotate),
+                            "flip_x": bool(_it.flip_x),
+                            "flip_y": bool(_it.flip_y),
+                            "split_uv": _split_uv,
+                        })
+                    if _m_ok:
+                        _comb_sp = str(sp_names.get("__combined__") or "") if ("__combined__" in sp_sids and self.running) else ""
+                        _comb_nd = bool("__combined__" in nd_sids and self.running)
+                        _comb_cap = bool(
+                            getattr(self, "_single_out_full", False)
+                            or _comb_nd
+                            or bool(getattr(self, "_display_route_ids", None))
+                            or not _comb_sp)
+                        _gpu_mapping_desc = {
+                            "sid": "__combined__", "w": _cw, "h": _ch,
+                            "alpha": bool(getattr(self, "_alpha_out", False)),
+                            "display": False,
+                            "preview": False,
+                            "send_fps": _output_fps(self),
+                            "spout": _comb_sp,
+                            "ndi": _comb_nd,
+                            "capture": _comb_cap,
+                            "direct_only": bool(_comb_sp and not _comb_cap),
+                            "pipeline": (_comb_sp if (self.running and not nd_sids
+                                                      and not getattr(self, "_single_out_full", False)
+                                                      and not getattr(self, "_display_route_ids", None))
+                                         else None),
+                            "items": _m_gpu_items,
+                        }
+                        _gpu_mapping_ckey = "__shared__"
+                        # 源屏若无需供 CPU 切分/独立 NDI/Qt 显示窗使用，关闭源屏整帧回读！
+                        for _gsc in _groups["__shared__"]:
+                            _gsid = str(_gsc.get("sid") or "")
+                            if (_gsid not in _need_sids
+                                    and _gsid not in nd_sids
+                                    and not _gsc.get("display")):
+                                _gsc["capture"] = False
+                except Exception:                              # noqa: BLE001
+                    _gpu_mapping_desc = None
+                    _gpu_mapping_ckey = None
+            self._gpu_mapping_active = bool(_gpu_mapping_desc is not None)
+            if _gpu_mapping_desc is not None and _gpu_mapping_desc.get("spout"):
+                self._stage_spout_sids = set(getattr(self, "_stage_spout_sids", None) or ()) | {"__combined__"}
+            for ckey, gscreens in _groups.items():
+                used_ckeys.add(ckey)
+                for _gsc in gscreens:
+                    _sid_to_ckey[str(_gsc.get("sid") or "")] = ckey
+                cli = (getattr(self, "_render_clients", None) or {}).get(ckey)
+                _want = AutoVJEngine._render_group_cfg(
+                    ckey, gscreens,
+                    size_fn=lambda s: (int(s.get("out_w") or 0), int(s.get("out_h") or 0)))
+                if cli is not None and self._render_clients_cfg.get(ckey) != _want:
                     try:
                         cli.close()
                     except Exception:                      # noqa: BLE001
                         pass
-                    self._render_clients.pop(sid, None)
-                    self._render_clients_cfg.pop(sid, None)
+                    self._render_clients.pop(ckey, None)
+                    self._render_clients_cfg.pop(ckey, None)
                     cli = None
+                _sid_recovering = bool(
+                    ckey in _sid_retry or ckey in _sid_warm)
                 if cli is None or not cli.alive():
                     cli = GpuRenderClient(log=self._render_note,
-                                          name="autovj_render_%s" % sid[:10])
+                                          name="autovj_render_%s" % ckey[:10])
                     if not cli.start():
-                        self._render_lost("子进程启动失败 %s" % sid)
+                        if not self._render_lost("子进程启动失败 %s" % ckey, sid=ckey):
+                            return False
+                        continue
+                    self._render_clients[ckey] = cli
+                    self._render_clients_cfg[ckey] = _want
+                    self._render_note("启动渲染子进程 key=%s pid=%s screens=%d display=%s"
+                                      % (ckey, getattr(cli._proc, "pid", "?"),
+                                         len(gscreens), _want))
+                    if _sid_recovering:
+                        _warm_payload = [{
+                            "sid": str(_gsc["sid"]), "w": _gsc["w"], "h": _gsc["h"],
+                            "out_w": _gsc["out_w"], "out_h": _gsc["out_h"],
+                            "display": bool(_gsc.get("display")),
+                            "display_monitor": int(_gsc.get("display_monitor") or 0),
+                            "blackout": True, "thumbnail": False, "layers": [],
+                        } for _gsc in gscreens]
+                        if not cli.submit(_warm_payload):
+                            if not self._render_lost("子进程预热失败 %s" % ckey, sid=ckey):
+                                return False
+                            continue
+                        if getattr(self, "_render_sid_warm_at", None) is None:
+                            self._render_sid_warm_at = {}
+                        self._render_sid_warm_at[ckey] = t0
+                        continue
+                if ckey in (getattr(self, "_render_sid_warm_at", None) or {}):
+                    if not cli.ready():
+                        if t0 - float(self._render_sid_warm_at.get(ckey, t0)) > 15.0:
+                            if not self._render_lost("子进程未就绪 %s" % ckey, sid=ckey):
+                                return False
+                        continue
+                    self._render_sid_warm_at.pop(ckey, None)
+                    if getattr(self, "_render_sid_retry_at", None) is not None:
+                        self._render_sid_retry_at.pop(ckey, None)
+                    if getattr(self, "_render_sid_ok_at", None) is None:
+                        self._render_sid_ok_at = {}
+                    self._render_sid_ok_at[ckey] = t0
+                    self._render_note("渲染进程已恢复 key=%s" % ckey)
+                _sub_ok = (cli.submit(gscreens, mapping=_gpu_mapping_desc)
+                           if (ckey == _gpu_mapping_ckey and _gpu_mapping_desc is not None)
+                           else cli.submit(gscreens))
+                if not _sub_ok:
+                    if not self._render_lost("提交失败 %s" % ckey, sid=ckey):
                         return False
-                    self._render_clients[sid] = cli
-                    self._render_clients_cfg[sid] = _want
-                    self._render_note("启动渲染子进程 sid=%s pid=%s display=%s"
-                                      % (sid, getattr(cli._proc, "pid", "?"), _want))
-                if not cli.submit([sc]):
-                    self._render_lost("提交失败 %s" % sid)
-                    return False
-                if sc.get("preview"):
-                    main_cli = cli
+                    continue
+                for _gsc in gscreens:
+                    submitted_sids.add(str(_gsc.get("sid") or ""))
+                    if _gsc.get("preview"):
+                        main_cli = cli
+                if _sid_fail and _sid_fail.get(ckey) and _sid_ok:
+                    if t0 - float(_sid_ok.get(ckey, t0)) > 60.0:
+                        _sid_fail.pop(ckey, None)
+            self._render_sid_to_client = _sid_to_ckey
             if _rp is not None:
                 _n = time.perf_counter()
                 _rp[3] += _n - _rpt
                 _rpt = _n
                 self._rp_last = tuple(_rp)
-            # 清掉已经不存在的屏
-            for sid in list((getattr(self, "_render_clients", None) or {}).keys()):
-                if sid not in used:
+            # 清掉已经不存在的渲染进程组
+            for ckey in list((getattr(self, "_render_clients", None) or {}).keys()):
+                if ckey not in used_ckeys:
                     try:
-                        self._render_clients.pop(sid).close()
+                        self._render_clients.pop(ckey).close()
                     except Exception:                          # noqa: BLE001
                         pass
-                    self._render_clients_cfg.pop(sid, None)
+                    self._render_clients_cfg.pop(ckey, None)
+                    if getattr(self, "_render_sid_retry_at", None) is not None:
+                        self._render_sid_retry_at.pop(ckey, None)
+                    if getattr(self, "_render_sid_warm_at", None) is not None:
+                        self._render_sid_warm_at.pop(ckey, None)
+                    if getattr(self, "_render_sid_fail", None) is not None:
+                        self._render_sid_fail.pop(ckey, None)
+            _main_ckey = _sid_to_ckey.get(main_sid, main_sid)
             if main_cli is not None:
                 self._render_client = main_cli
+            elif _main_ckey and _main_ckey in self._render_clients:
+                self._render_client = self._render_clients[_main_ckey]
+            elif "__shared__" in self._render_clients:
+                self._render_client = self._render_clients["__shared__"]
             elif self._render_clients:
                 self._render_client = next(iter(self._render_clients.values()))
-            if not getattr(self, "_render_active", False):
+            else:
+                self._render_client = None
+            if submitted_sids and not getattr(self, "_render_active", False):
                 self._render_active = True
                 self._gpu_native = any(sc.get("display") for sc in screens)
                 self.native_display_changed.emit(self._gpu_native)
@@ -11156,9 +11961,15 @@ class AutoVJEngine(QObject):
             if getattr(self, "_render_fail", 0) and t0 - self._render_ok_at > 60.0:
                 self._render_fail = 0
             self._render_retry_at = 0.0
-            # 记录本 tick 已交给子进程的屏：这些屏的 Spout 由子进程直接发，引擎
-            # 不再重复建同名 SpoutOut（见 _send_multi_routes 的 staged 判定）。
-            self._render_job_sids = {str(sc.get("sid") or "") for sc in screens}
+            # 记录本 tick 已交给子进程（及仍存活的空屏/预热中子进程）的屏：
+            # 防止预热或降频空屏期间漏掉 sid 导致主进程重复建同名 SpoutOut。
+            _warm_ckeys = set((getattr(self, "_render_sid_warm_at", None) or {}).keys())
+            _kept_sids = {
+                _s for _s in (skipped_idle | set(_sid_to_ckey))
+                if (_sid_to_ckey.get(_s, _s) in self._render_clients
+                    and (_s in skipped_idle or _sid_to_ckey.get(_s, _s) in _warm_ckeys))
+            }
+            self._render_job_sids = submitted_sids | _kept_sids
             self._direct_route_ids = direct_only.intersection(sp_sids) - nd_sids
             self._gpu_stage_frames = int(getattr(self, "_gpu_stage_frames", 0)) + 1
             self._gpu_stage_ms = (time.perf_counter() - t0) * 1000.0
@@ -11311,9 +12122,11 @@ class AutoVJEngine(QObject):
                     try:
                         _sf = self._split_route_frame(_plan, _sid)
                         if _sf is not None and not _sf.isNull():
+                            _split_cap = _multi_thumb_cap(len((_plan or {}).get("screens") or ()))
                             _sw, _sh = thumb_target_size(
                                 getattr(self, "_preview_res", 1.0),
-                                _sf.width(), _sf.height())
+                                _sf.width(), _sf.height(),
+                                max_side=_split_cap)
                             # 目标 ≥ 裁切尺寸时 `_preview_thumb` 只 copy，不放大。
                             _th[_sid] = _preview_thumb(_sf, max(_sw, _sh))
                     except Exception:                  # noqa: BLE001
@@ -11331,10 +12144,13 @@ class AutoVJEngine(QObject):
             return False
         if cli is None:
             return False
+        if not getattr(self, "_single_out_full", False) and not _preview_emit_due(self, update=False):
+            return False
         try:
             img = cli.poll_preview()
             if img is None or img.isNull():
                 return False
+            self._gui_pub_t = time.perf_counter()
             self._latest_frame = img
             self._frame_seq += 1
             self.frame_ready.emit(self._frame_seq)
@@ -11350,41 +12166,46 @@ class AutoVJEngine(QObject):
         try:
             self._phase_set("copy_comb")
             rf = dict(getattr(self, "_render_route_frames", None) or {})
-            pool = getattr(self, "_combined_pool", None)
-            if pool:
-                idx = (int(getattr(self, "_combined_pool_i", 0)) + 1) % len(pool)
-                self._combined_pool_i = idx
-                self._combined_canvas = pool[idx]
-            self._build_combined(snap, render_frames=rf)
-            _states = getattr(self, "_render_view_states", None)
-            if _states:
-                _stable = True
-                for _c, _tok in _states:
-                    try:
-                        if not _c.views_stable(_tok):
-                            _stable = False
-                            break
-                    except Exception:                  # noqa: BLE001
-                        _stable = False
-                        break
-                if not _stable:
-                    _refreshed = False
-                    _new_states = []
+            _gpu_comb = rf.get("__combined__") if getattr(self, "_gpu_mapping_active", False) else None
+            if _gpu_comb is not None and not _gpu_comb.isNull():
+                self._combined_canvas = _gpu_comb
+                frame = _gpu_comb
+            else:
+                pool = getattr(self, "_combined_pool", None)
+                if pool:
+                    idx = (int(getattr(self, "_combined_pool_i", 0)) + 1) % len(pool)
+                    self._combined_pool_i = idx
+                    self._combined_canvas = pool[idx]
+                self._build_combined(snap, render_frames=rf)
+                _states = getattr(self, "_render_view_states", None)
+                if _states:
+                    _stable = True
                     for _c, _tok in _states:
                         try:
-                            _v, _t = _c.poll_route_views()
-                            if _v:
-                                rf.update(_v)
-                                _refreshed = True
-                            _new_states.append((_c, _t or {}))
-                        except Exception:              # noqa: BLE001
-                            _new_states.append((_c, {}))
-                    self._render_view_states = _new_states
-                    if _refreshed:
-                        self._render_route_frames.update(rf)
-                        self._split_cache = {}
-                        self._build_combined(snap, render_frames=rf)
-            frame = self._combined_canvas
+                            if not _c.views_stable(_tok):
+                                _stable = False
+                                break
+                        except Exception:                  # noqa: BLE001
+                            _stable = False
+                            break
+                    if not _stable:
+                        _refreshed = False
+                        _new_states = []
+                        for _c, _tok in _states:
+                            try:
+                                _v, _t = _c.poll_route_views()
+                                if _v:
+                                    rf.update(_v)
+                                    _refreshed = True
+                                _new_states.append((_c, _t or {}))
+                            except Exception:              # noqa: BLE001
+                                _new_states.append((_c, {}))
+                        self._render_view_states = _new_states
+                        if _refreshed:
+                            self._render_route_frames.update(rf)
+                            self._split_cache = {}
+                            self._build_combined(snap, render_frames=rf)
+                frame = self._combined_canvas
             if frame is None or frame.isNull():
                 return False
             self._phase_set("copy_pub")
@@ -11661,7 +12482,7 @@ class AutoVJEngine(QObject):
                         W, H, self._cue_layer_for_screen(job.get("sid") or ""))
                 except Exception:                             # noqa: BLE001
                     cue_view = None
-                desc = _collect(self, job["layers"], snap, W, H, cue_view=cue_view)
+                desc = _collect(self, job["layers"], snap, W, H, cue_view=cue_view, screen=s)
                 if desc is None:
                     self._cp_cfg = None
                     return False
@@ -12239,8 +13060,16 @@ class AutoVJEngine(QObject):
     def _out_layers_by_ids(self, ids):
         if ids is None:
             return list(self.layers)
-        want = set(str(x) for x in ids)
-        return [l for l in self.layers if str(getattr(l, "lid", "")) in want]
+        # 按屏幕自身的 screen["layers"] 顺序取层，支持多屏复用同一图层但各自独立排序（Z-order）。
+        by_id = {str(getattr(l, "lid", "")): l for l in self.layers}
+        seen = set()
+        out = []
+        for x in ids:
+            k = str(x)
+            if k in by_id and k not in seen:
+                seen.add(k)
+                out.append(by_id[k])
+        return out
 
     def _rebuild_output_plan(self):
         """在引擎线程里按 `_out_cfg` 重建画布/发送端。调用者已持 `_tick_lock`。"""
@@ -12501,8 +13330,10 @@ class AutoVJEngine(QObject):
                 self._close_route_spout(sid)
             if want_nd and st.get("ndi") is None:
                 try:
-                    from ndi_out import NDIOutput
-                    st["ndi"] = NDIOutput(name)
+                    from ndi_out import ndi_audio_enabled
+                    from ndi_proc import make_ndi_output
+                    st["ndi"] = make_ndi_output(
+                        name, enable_audio=ndi_audio_enabled(self.cfg))
                     st["ndi_name"] = name
                 except Exception as e:                             # noqa: BLE001
                     _output_health_write("NDI 路由 %s 创建失败：%s" % (name, e))
@@ -12625,7 +13456,7 @@ class AutoVJEngine(QObject):
                 w, h = output_model.effective_size(plan, s)
                 layers = self._out_layers_by_ids(
                     routed_layer_ids(plan, s, all_ids))
-                desc = self._gpu_simple_layers(layers, snap, int(w), int(h))
+                desc = self._gpu_simple_layers(layers, snap, int(w), int(h), screen=s)
                 if not desc:
                     return None
                 scenes[sid] = {"w": int(w), "h": int(h),
@@ -12704,7 +13535,7 @@ class AutoVJEngine(QObject):
             except Exception as _e:                            # noqa: BLE001
                 self._cp_cfg = None
                 self._section_log("屏参数读取失败（退回全局，合成继续）：%s" % _e)
-            self._compose_to(cv, layers, snap, allow_gpu=True)
+            self._compose_to(cv, layers, snap, allow_gpu=True, screen=s)
             # ★ B2 + 2026-11-10（QA 实测「同一配置下两块屏颜色不一致」）：
             #   以前**只有带 params 的屏**才套色 ⇒ 带参数的屏被调了色、不带的屏原样输出
             #   （实测主屏 255,24,28 vs 独立屏 20,200,20）。
@@ -12769,9 +13600,11 @@ class AutoVJEngine(QObject):
             except Exception:                                  # noqa: BLE001
                 return False
             # A full independent stack can differ from a main screen with
-            # a restricted layer binding. Reusing that frame would lose alpha.
+            # a restricted layer binding, custom order, or per-screen visible/solo overrides.
+            _main = output_model.main_screen(plan)
             return (set(routed_layer_ids(plan, s, all_ids)) == set(all_ids)
-                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids))
+                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids)
+                    and screen_layer_state_same(plan, _main, s, self.layers))
         except Exception:                                      # noqa: BLE001
             return False
 
@@ -12820,9 +13653,11 @@ class AutoVJEngine(QObject):
             if (int(sw), int(sh)) != (int(mw), int(mh)):
                 return False
             # A full independent stack can differ from a main screen with
-            # a restricted layer binding. Reusing that frame would lose alpha.
+            # a restricted layer binding, custom order, or per-screen visible/solo overrides.
+            _main = output_model.main_screen(plan)
             return (set(routed_layer_ids(plan, s, all_ids)) == set(all_ids)
-                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids))
+                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids)
+                    and screen_layer_state_same(plan, _main, s, self.layers))
         except Exception:
             return False
 
@@ -12999,17 +13834,25 @@ class AutoVJEngine(QObject):
             return None
 
     def _thumb_interval(self):
-        """缩略图最小更新间隔：按 `ui.preview.fps`（`_gui_fps`）折算成单调时钟间隔。
+        """缩略图最小更新间隔：按 `ui.preview.fps`（`_gui_fps`）与多屏数折算成单调时钟间隔。
 
-        与 `_publish_gui_frame` 一样留 15% 公差：引擎 tick 实际跑在 31~32fps 时，
-        按 1/30s 严格比较会每两 tick 才放行一次 ⇒ 缩略图掉到 15fps（现场症状）。
+        单屏上限 30fps；多屏（mode=multi）2 屏上限 20fps、3+ 屏上限 15fps，
+        尊重用户设置的更低 fps，不影响外部输出帧率。
         """
         try:
             fps = float(getattr(self, "_thumb_fps", 0.0)
                         or getattr(self, "_gui_fps", 30.0) or 30.0)
         except (TypeError, ValueError):
             fps = 30.0
-        fps = max(5.0, min(60.0, fps))
+        cap = 30.0
+        plan = getattr(self, "_out_cfg", None)
+        if isinstance(plan, dict) and str(plan.get("mode") or "multi") == "multi":
+            n_sc = len(plan.get("screens") or ())
+            if n_sc >= 3:
+                cap = 15.0
+            elif n_sc >= 2:
+                cap = 20.0
+        fps = max(5.0, min(cap, fps))
         return (1.0 / fps) * 0.85
 
     def _thumbs_due(self):
@@ -13025,8 +13868,13 @@ class AutoVJEngine(QObject):
             return True
 
     def _thumb_target_size(self, src_w, src_h):
-        """按 `ui.preview.res` × 源屏分辨率推导缩略图尺寸（见 `thumb_target_size`）。"""
-        return thumb_target_size(getattr(self, "_preview_res", 1.0), src_w, src_h)
+        """按 `ui.preview.res` × 源屏分辨率推导缩略图尺寸；多屏按活跃屏数动态限宽。"""
+        plan = getattr(self, "_out_cfg", None)
+        n_sc = len((plan or {}).get("screens") or ()) if isinstance(plan, dict) else 1
+        return thumb_target_size(
+            getattr(self, "_preview_res", 1.0),
+            src_w, src_h,
+            max_side=_multi_thumb_cap(n_sc))
 
     def _preview_thumb_side(self, frame):
         """按**该屏输出分辨率** × preview.res 决定缩略图边长。
@@ -13160,7 +14008,7 @@ class AutoVJEngine(QObject):
                 or self._display_route_ids or self.blackout or self.freeze
                 or _output_fps(self) != 30):
             self._wide_preview_key = None
-            return self._publish_gui_frame(frame, force=True)
+            return self._publish_gui_frame(frame, force=bool(self._single_out_full))
         from concurrent.futures import ThreadPoolExecutor
         future = getattr(self, "_wide_preview", None)
         if future is not None and not future.done():
@@ -13197,19 +14045,12 @@ class AutoVJEngine(QObject):
             · GUI 发布限 15fps（输出/Spout 仍按原帧率走，不受影响）。
         """
         now = time.perf_counter()
-        try:
-            _fps_cap = float(os.environ.get("AUTOVJ_GUI_FPS",
-                                            getattr(self, "_gui_fps", 60.0)) or 60.0)
-        except (TypeError, ValueError):
-            _fps_cap = 60.0
-        # ★ 2026-11-25（真机：多屏 GUI 发布只有 18/s，而引擎是 31/s）：
-        #   以前用严格的 1/30s 闸门。引擎刚好跑在 31~32fps 时，每帧间隔
-        #   32.x ms 会**每隔一帧被闸掉一次**，实际只剩 18~20fps。这里留 15%
-        #   公差：30fps 档在 28ms 以上的间隔都放行（60fps 输入仍是约 30/s）。
-        _gap = (1.0 / max(1.0, _fps_cap)) * 0.85
-        if not force and now - float(getattr(self, "_gui_pub_t", 0.0) or 0.0) < _gap:
+        _single_full = bool(getattr(self, "_single_out_full", False))
+        # 单屏 Qt 输出窗可见时不限流，保持引擎全速；仅主预览消费时按 ≤30fps 节流。
+        if not force and not _single_full and not _preview_emit_due(self, now):
             return False
-        self._gui_pub_t = now
+        if force or _single_full:
+            self._gui_pub_t = now
         self._latest_frame = frame if scaled else self._gui_scaled(frame, private=private)
         # 单屏输出窗吃整帧原生分辨率；主预览继续吃上面那张 preview.res 小图。
         if getattr(self, "_single_out_full", False):
@@ -13343,12 +14184,22 @@ class AutoVJEngine(QObject):
                     continue
             # ★★ 2026-11-25：每条路由**只做一次**私有快照；同帧的多条路由
             #   （主屏 + 复制屏）共用同一张。Spout/NDI 两个通道也共用。
-            #   旧实现：每条路由各自 convertToFormat + 每个通道各自拷贝，
-            #   5 屏时 render 线程每帧白搬 ~40MB。
-            if (_render and mode == "single" and kind == "combined"
-                    and want_sp and not want_nd
-                    and frame is getattr(self, "_combined_canvas", None)):
-                # Pooled combined canvas stays unmodified for several ticks.
+            #   独立 GPU 渲染子进程回传的池化帧（6 槽池）与单路池化整合画布均为
+            #   BGRA 私有帧，纯 NDI 与 Spout+NDI 路由可直接复用，免去每帧 8~33MB copy。
+            _is_pooled_render = (
+                _render
+                and frame.format() in (QImage.Format_ARGB32_Premultiplied, QImage.Format_RGB32)
+                and (
+                    (mode == "single" and kind == "combined"
+                     and frame is getattr(self, "_combined_canvas", None)
+                     and bool(getattr(self, "_combined_pool", None)))
+                    or (mode != "single" and kind != "split"
+                        and frame is self._render_route_frames.get(
+                            _main_sid if (kind == "combined" and _main_sid) else str(sid)))
+                )
+            )
+            if _is_pooled_render:
+                # Pooled render/combined canvases stay unmodified across several ticks.
                 snap = frame
             else:
                 key = id(frame)
@@ -13415,8 +14266,10 @@ class AutoVJEngine(QObject):
                     nd = (self._route_senders.get(sid) or {}).get("ndi")
                     if nd is None:
                         try:
-                            from ndi_out import NDIOutput
-                            nd = NDIOutput(name)
+                            from ndi_out import ndi_audio_enabled
+                            from ndi_proc import make_ndi_output
+                            nd = make_ndi_output(
+                                name, enable_audio=ndi_audio_enabled(self.cfg))
                             self._route_senders[sid]["ndi"] = nd
                             self._route_senders[sid]["ndi_name"] = name
                         except Exception as e:                     # noqa: BLE001
@@ -13571,11 +14424,9 @@ class AutoVJEngine(QObject):
                 max(1, int(self.canvas.height() * scale)))
 
     def _pin_kv_order(self, layers):
-        """KV ????????? UI ????????logo ?? KV ????"""
+        """KV 永远置顶，其余图层保留传入顺序（兼容每屏独立 Z-order）。"""
         kv = [x for x in layers if getattr(x, "is_kv", False)]
         rest = [x for x in layers if not getattr(x, "is_kv", False)]
-        pos = {id(x): i for i, x in enumerate(self.layers)}
-        rest.sort(key=lambda x: pos.get(id(x), 10 ** 9))
         return kv + rest
 
     def _main_screen_layers(self):
@@ -13591,9 +14442,11 @@ class AutoVJEngine(QObject):
 
     def _compose(self, snap):
         """主屏合成（保留旧入口）：主画布 + **主屏自己的**图层，允许 GPU 合成。"""
-        self._compose_to(self.canvas, self._main_screen_layers(), snap, allow_gpu=True)
+        _plan = getattr(self, "_out_cfg", None)
+        _main_scr = output_model.main_screen(_plan) if _plan else None
+        self._compose_to(self.canvas, self._main_screen_layers(), snap, allow_gpu=True, screen=_main_scr)
 
-    def _gpu_simple_layers(self, layers, snap, W, H):
+    def _gpu_simple_layers(self, layers, snap, W, H, screen=None):
         """收集可交给 GPU 纹理合成的简单图层；有转场/码表/特殊混合就返回 None。"""
         try:
             try:
@@ -13603,10 +14456,10 @@ class AutoVJEngine(QObject):
             inten = 0.0 if _iv < 0 else [0.6, 1.0, 1.4, 2.0][max(0, min(3, _iv))]
             pulse = 1.0 + float(snap.get("bass", 0.0) or 0.0) * 0.08 * inten
             silent = bool(getattr(self, "_silent_now_debounced", False))
-            solo_on = any(getattr(l, "solo", False) for l in layers)
+            solo_on = screen_has_solo(screen, layers)
             out = []
             for lay in layers:
-                if not getattr(lay, "visible", True):
+                if not layer_visible_on_screen(screen, lay):
                     continue
                 if getattr(lay, "is_cuesheet", False):
                     if getattr(lay, "cs_active", False):
@@ -13617,7 +14470,7 @@ class AutoVJEngine(QObject):
                 if str(getattr(lay, "blend", "normal") or "normal") not in (
                         "normal", "sourceover", "screen"):
                     return None
-                if solo_on and not getattr(lay, "solo", False):
+                if solo_on and not layer_solo_on_screen(screen, lay):
                     continue
                 if effect_target(lay) and getattr(lay, "hide_silent", False) and silent:
                     continue
@@ -13744,7 +14597,7 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             return False
 
-    def _compose_to(self, canvas, layers, snap, allow_gpu=False):
+    def _compose_to(self, canvas, layers, snap, allow_gpu=False, screen=None):
         """把指定图层集合合成到指定画布。
 
         ★ 2026-11-08 多屏输出：独立屏幕用这个入口各自合成；主屏仍走 `_compose()`。
@@ -13804,7 +14657,7 @@ class AutoVJEngine(QObject):
         # ★ 静音判据统一读防抖结果（见 `_tick_locked` 开头的 `_silent_hide_tick`）：
         #   与 `pause_silent` 活跃标记同帧同值，保证 hide 与 pause 的时机一致。
         silent = self._silent_now_debounced
-        solo_on = any(getattr(l, "solo", False) for l in layers)
+        solo_on = screen_has_solo(screen, layers)
         subtract_jobs = []  # 需要逐像素"减少"混合的图层
 
         # 图层列表 index 0 = 最上层 → 从下往上绘制
@@ -13819,14 +14672,14 @@ class AutoVJEngine(QObject):
                     time.sleep(0)
                 except Exception:                              # noqa: BLE001
                     pass
-            if not lay.visible:
+            if not layer_visible_on_screen(screen, lay):
                 continue
             # ★★ 码表图层是**容器**：它没有单一 player，画面由内部子层按码表渲染。
             #   必须拦在下面的 `if not lay.player: continue` **之前**，并且**必须 continue** ——
             #   否则会落到 `lay.player.current()`（None ⇒ 抛异常/整帧丢）。
             #   solo / hide_silent 与普通图层同口径（旧实现曾让码表层"盖在最上不受 solo 管"）。
             if getattr(lay, "is_cuesheet", False):
-                if solo_on and not getattr(lay, "solo", False):
+                if solo_on and not layer_solo_on_screen(screen, lay):
                     continue
                 if getattr(lay, "hide_silent", False) and silent:
                     continue
@@ -13874,7 +14727,7 @@ class AutoVJEngine(QObject):
                 continue
             if not lay.player:
                 continue
-            if solo_on and not getattr(lay, "solo", False):
+            if solo_on and not layer_solo_on_screen(screen, lay):
                 continue
             # Kv 待机层：显示强度由 kv_on 控制（无声音=1 完全覆盖，有声音=0 完全切出）
             is_kv = getattr(lay, "is_kv", False)
@@ -14425,6 +15278,8 @@ class AutoVJEngine(QObject):
             pass
         for lay in self.layers:
             lay.close_all()
+        _clear_shared_players(self)
+        _flush_player_close_queue(self, shutdown=True, timeout=2.0)
         # 关闭每层健康快照日志句柄（见 `_LayerHealthLog`；进程退出时收尾）
         if getattr(self, "_clip_log", None) is not None:
             self._clip_log.close()

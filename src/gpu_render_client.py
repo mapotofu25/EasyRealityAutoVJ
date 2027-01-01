@@ -52,7 +52,7 @@ def _read_published(sinks, pooled=False):
                     pool = st.get("pool")
                     if (not pool or pool[0].width() != w or pool[0].height() != h):
                         pool = st["pool"] = [QImage(w, h, QImage.Format_ARGB32_Premultiplied)
-                                             for _ in range(4)]
+                                             for _ in range(6)]
                         st["pool_i"] = 0
                     gi = int(st.get("pool_i", 0)) % len(pool)
                     img = pool[gi]
@@ -63,6 +63,8 @@ def _read_published(sinks, pooled=False):
                     break
                 source = np.frombuffer(buf, np.uint8, size, _SINK_HDR + index * size)
                 _dstarr = np.frombuffer(img.bits(), np.uint8, size)
+                # gil_memmove aliases CDLL memmove (releases GIL); both numpy views
+                # stay pinned until return, and the (seq, index) check below guards races.
                 gil_memmove(_dstarr.ctypes.data, source.ctypes.data, size)
                 del source, _dstarr
                 if struct.unpack_from("<qq", buf, 0) != (seq, index):
@@ -255,9 +257,12 @@ class GpuRenderClient:
                         source_alpha=img.alpha, crop=img.crop, flatten=img.flatten)
             return self._inputs.write(key, img.key, img.data, meta, job)
         if isinstance(img, Nv12Frame):
-            return self._inputs.write(key, img.key, img.data, dict(
+            has_alpha = img.alpha is not None
+            payload = (bytes(img.data) + bytes(img.alpha)) if has_alpha else img.data
+            return self._inputs.write(key, img.key, payload, dict(
                 kind='nv12', source=img.source, seq=img.seq, tex_w=img.w, tex_h=img.h,
-                full_range=img.full_range, crop=img.crop), job)
+                full_range=img.full_range, crop=img.crop,
+                ycocg=img.ycocg, has_alpha=has_alpha, flatten=img.flatten), job)
         bgra, premul = _fmt_of(img)
         if bgra is None:
             img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
@@ -345,7 +350,7 @@ class GpuRenderClient:
         return True
 
     # ------------------------------------------------------------------ 提交
-    def submit(self, screens):
+    def submit(self, screens, mapping=None):
         """screens: [{'sid','w','h','alpha','display','spout','layers',
         'lut','blackout'}], layers 的 img 为 QImage、BcFrame 或 Nv12Frame。"""
         if not self.alive():
@@ -373,16 +378,22 @@ class GpuRenderClient:
         self._job_seq += 1
         job_id = self._job_seq
         used = set()
+        written_in_job = {}
         try:
             out = []
             for sc in screens:
                 layers = []
                 for lay in (sc.get("layers") or []):
-                    slot = str(lay.get("slot") or ("L:%d" % id(lay.get("img"))))
+                    img_obj = lay.get("img")
+                    slot = str(lay.get("slot") or ("L:%d" % id(img_obj)))
                     used.add(slot)
-                    desc = self._write(slot, lay.get("img"), job_id)
+                    _dedup_key = (slot, id(img_obj))
+                    desc = written_in_job.get(_dedup_key)
                     if desc is None:
-                        raise RuntimeError("input buffer unavailable: %s" % slot)
+                        desc = self._write(slot, img_obj, job_id)
+                        if desc is None:
+                            raise RuntimeError("input buffer unavailable: %s" % slot)
+                        written_in_job[_dedup_key] = desc
                     d = dict(lay)
                     d.pop("img", None)
                     d.update(desc)
@@ -435,6 +446,29 @@ class GpuRenderClient:
                             "lut_gray": bool(sc.get("lut_gray")),
                             "blackout": bool(sc.get("blackout"))})
             job = {"seq": job_id, "screens": out, "submitted": time.monotonic()}
+            if isinstance(mapping, dict):
+                msid = str(mapping.get("sid") or "__combined__")
+                mw = int(mapping.get("w") or 1920)
+                mh = int(mapping.get("h") or 1080)
+                msink = None
+                m_direct = bool(
+                    mapping.get("direct_only") and mapping.get("spout")
+                    and not mapping.get("display"))
+                if mapping.get("ndi") or (mapping.get("capture") and not m_direct):
+                    _ms = self._ensure_sink(msid, mw, mh)
+                    msink = {"name": _ms["name"], "w": mw, "h": mh}
+                job["mapping"] = {
+                    "sid": msid, "w": mw, "h": mh,
+                    "alpha": bool(mapping.get("alpha")),
+                    "display": bool(mapping.get("display")),
+                    "preview": bool(mapping.get("preview")),
+                    "send_fps": mapping.get("send_fps"),
+                    "pipeline": mapping.get("pipeline"),
+                    "spout": str(mapping.get("spout") or ""),
+                    "ndi": bool(mapping.get("ndi")),
+                    "sink": msink,
+                    "items": list(mapping.get("items") or ()),
+                }
             if not self._pending:
                 self._last_ack_at = time.monotonic()
             try:

@@ -2,7 +2,7 @@
 """快捷键：局部（窗口激活时）+ 全局（Windows RegisterHotKey，默认关闭）"""
 from PySide6.QtCore import QObject, QEvent, QTimer, QAbstractNativeEventFilter, Qt
 from PySide6.QtWidgets import (QApplication, QAbstractSpinBox, QComboBox, QLineEdit,
-                               QPlainTextEdit, QTextEdit, QKeySequenceEdit)
+                               QPlainTextEdit, QTextEdit, QKeySequenceEdit, QWidget)
 from PySide6.QtGui import QShortcut, QKeySequence
 
 import ctypes
@@ -187,9 +187,17 @@ class _BuildKeys(QObject):
         self.reset()
         # Avoid a process-wide Python event filter in the render loop.
         if old is not None and old is not self.win:
-            old.removeEventFilter(self)
-        if new is not None and new is not self.win and new.window() is self.win:
-            new.installEventFilter(self)
+            try:
+                old.removeEventFilter(self)
+            except RuntimeError:
+                pass
+        if new is not None and new is not self.win:
+            try:
+                _top = QWidget.window(new) if isinstance(new, QWidget) else None
+                if _top is self.win:
+                    new.installEventFilter(self)
+            except RuntimeError:
+                pass
 
     def _change(self, key, pressed, prefix, external=False):
         if pressed:

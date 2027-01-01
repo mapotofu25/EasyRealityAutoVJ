@@ -33,15 +33,27 @@ def begin(self):
         self._hidden_sids = self._hidden_screen_ids()
     except Exception:                                      # noqa: BLE001
         self._hidden_sids = set()
-    # ★ 2026-11-25：输出全屏覆盖 GUI 时，引擎是唯一关键路径；把渲染线程从
-    #   NORMAL 提到 ABOVE_NORMAL，减少被解码/音频线程抢占造成的 5~10ms 抖动。
+    # 仅在全屏输出窗完全覆盖 GUI 时将引擎线程提升至 ABOVE_NORMAL (1)；
+    # 主界面可见时保持 NORMAL (0)，避免引擎线程优先级高于 GUI 主线程导致
+    # 主线程饥饿及 time.sleep(0) 礼让失效。可通过 AUTOVJ_ENGINE_PRIO 显式覆写。
     try:
-        _want_prio = (2 if (bool(getattr(self, "running", False))
-                            and str(os.environ.get("AUTOVJ_ENGINE_PRIO", "2")) != "0")
-                      else 0)
-        if _want_prio != int(getattr(self, "_thread_prio", 0)):
+        if bool(getattr(self, "running", False)):
+            _env_prio = os.environ.get("AUTOVJ_ENGINE_PRIO")
+            _want_prio = None
+            if _env_prio is not None and _env_prio.strip() != "":
+                try:
+                    _want_prio = int(_env_prio.strip())
+                except ValueError:
+                    _want_prio = None
+            if _want_prio is None:
+                _want_prio = 1 if bool(getattr(self, "_gui_covered", False)) else 0
+        else:
+            _want_prio = 0
+        _prev_prio = getattr(self, "_last_engine_prio", getattr(self, "_thread_prio", 0))
+        if _prev_prio is None or int(_want_prio) != int(_prev_prio):
             from output_thread_priority import set_current_priority
-            set_current_priority(_want_prio)
+            set_current_priority(int(_want_prio))
+            self._last_engine_prio = int(_want_prio)
             self._thread_prio = int(_want_prio)
     except Exception:                                      # noqa: BLE001
         pass
@@ -229,25 +241,24 @@ def update_kv(self, snap, _prof_m):
 
 
 def update_players(self, snap, speed, _standby):
-    # 视频速度 + 活跃标记（缓存中未显示的解码器挂起省 CPU）
+    # 视频速度 + 活跃标记（两阶段跨层聚合，确保多屏共享同一解码器时，
+    # 隐藏/非输出层绝不会把另一可见屏正在播的解码器误挂起）。
     # ★ 静音判据统一读防抖结果（`_tick_locked` 开头 `_silent_hide_tick` 已算好）：
     #   与 `_compose` 里的 `hide_silent` 同帧同值，避免 hide 和 pause 的时机不一致。
     silent_now = self._silent_now_debounced
     out_ids = self._output_layer_ids()
+    _sync_shared = getattr(self, "_sync_shared_player_key", None)
+    players_by_id = {}
+    want_active = {}
+    active_speed = {}
     for lay in self.layers:
+        if callable(_sync_shared):
+            try:
+                _sync_shared(lay)
+            except Exception:                                  # noqa: BLE001
+                pass
         # ★★ 活跃标记必须按**身份**遍历 `cache ∪ {lay.player, lay.prev_player}`，
-        #   不能只遍历 `lay.cache`：`lay.player` 并不保证在缓存里（自动匹配换池、
-        #   `_get_player` 的 LRU 驱逐、预热/切换路径都可能让它脱离缓存）。
-        #   只遍历缓存 ⇒ 这样的 `lay.player` **永远不被置为活跃 ⇒ 永不解码 ⇒ 画面
-        #   冻在最后一帧**；而看门狗又跳过非活跃播放器 ⇒ **零日志的"静默冻帧"**。
-        #   这是用户实测"播放中仍卡在某一帧、且 ui_stall.log 一条都没有"的根因。
-        # ★★ 不可见图层**不解码**：旧写法 `active` 只看"是不是当前播放器"，与
-        #   `visible` 无关 ⇒ 用户关掉的图层仍满速解码。现场 `layer_health.log`
-        #   可见：`L7 图层 5 vis=0 … frames=528` 一路涨到 1302。
-        #   代价是实打实的帧预算：软解一路 1080p DXV ≈ 12ms/帧、4K ≈ 24ms/帧
-        #   （tools/_probe_4k.py 实测），多路并发时 30fps 的 33ms 预算直接爆掉，
-        #   而且每路都在从素材盘取数据（Y: 是机械盘，见 tools/_probe_disk.py）。
-        #   过渡中的图层仍要解码（淡入需要新画面），所以 `trans_active` 也算可见。
+        #   不能只遍历 `lay.cache`：`lay.player` 并不保证在缓存里。
         # Hidden layers cannot finish a transition in compose. Release their decoders here.
         if not bool(getattr(lay, "visible", True)):
             try:
@@ -259,11 +270,6 @@ def update_players(self, snap, speed, _standby):
         # 不在这份输出配置里的层（单屏下属于其他屏幕）既不合成也不解码。
         if str(getattr(lay, "lid", "")) not in out_ids:
             vis_now = False
-        # ★★★ 2026-11-12（用户：只显示一张图，CPU 仍 30%+）：
-        #   `hide_silent` 的图层在静音时**合成端已经不再画**，但活跃标记只看
-        #   `visible` ⇒ 解码器继续满速跑。现场 config 里 L5/L6/L9 都是
-        #   `hide_silent=True`，静音时画面只剩 L0 一张图，CPU 却仍是 3 路视频。
-        #   合成端不画 ⇒ 解码端也必须挂起。
         try:
             _op_now = float(getattr(lay, "opacity", 1.0) or 0.0)
         except (TypeError, ValueError):
@@ -272,11 +278,18 @@ def update_players(self, snap, speed, _standby):
             vis_now = False
         if effect_target(lay) and getattr(lay, "hide_silent", False) and silent_now:
             vis_now = False
-        seen = set()
-        for p in list(lay.cache.values()) + [lay.player, lay.prev_player]:
-            if p is None or id(p) in seen:
+        # Kv 待机层不受 BPM 速度同步影响（保持原速播放）
+        lsp = 1.0 if getattr(lay, "is_kv", False) else speed
+        lay_speed = max(0.1, min(4.0, lsp * float(getattr(lay, "speed", 1.0) or 1.0)))
+        seen_in_lay = set()
+        for p in list((getattr(lay, "cache", None) or {}).values()) + [lay.player, lay.prev_player]:
+            if p is None:
                 continue
-            seen.add(id(p))
+            pid = id(p)
+            if pid in seen_in_lay:
+                continue
+            seen_in_lay.add(pid)
+            players_by_id[pid] = p
             # Previous clip stays on its last frame during fade; decoding it
             # too would put 4 streams through the single GPU worker.
             active = (p is lay.player and vis_now
@@ -288,30 +301,38 @@ def update_players(self, snap, speed, _standby):
             # 仅在 VJ 运行中生效；停止时预览要保持实时，不能挂起
             if active and effect_target(lay) and lay.pause_silent and silent_now and self.running:
                 active = False
+            want_active[pid] = want_active.get(pid, False) or active
+            if active and pid not in active_speed:
+                active_speed[pid] = lay_speed
+
+    # 第二阶段：每个去重后的播放器只调用 1 次 set_active，活跃时调用 1 次 set_speed。
+    for pid, p in players_by_id.items():
+        act = bool(want_active.get(pid, False))
+        try:
+            p.set_active(act)
+        except Exception:
+            pass
+        if act:
             try:
-                p.set_active(active)
+                p.set_speed(active_speed[pid])
             except Exception:
                 pass
-            # Kv 待机层不受 BPM 速度同步影响（保持原速播放）
-            lsp = 1.0 if getattr(lay, "is_kv", False) else speed
-            p.set_speed(max(0.1, min(4.0, lsp * float(getattr(lay, "speed", 1.0) or 1.0))))
 
     # ★ 卡帧看门狗：活跃播放器超过 `_STALL_SECS` 没有新帧 ⇒ 关掉、从缓存摘除、重建。
-    #   放在活跃循环**之外**（避免遍历 cache 时改 dict）。
-    #   这是"素材解不出来也不会永久冻帧"的兜底，覆盖 R1/R2/R4/R6/R9。
-    # ★★ 2026-11-17（用户：静音待机时 39% CPU、电脑卡死）：
-    #   待机时上面的活跃循环**故意**把所有解码器挂起（`set_active(False)`），
-    #   而看门狗把"不活跃 / 没有新帧"当成故障 ⇒ 每 2~5s 强行激活/重建解码器、
-    #   甚至跳到下一个素材、反复读盘（现场 Task Manager：39% CPU / 23MB/s）。
-    #   待机期间**直接跳过自愈**，并清掉计时器；音频回来后的第一帧再正常检查
-    #   （那时播放器已经重新激活，真有故障仍会被 `_heal_stalled` 抓到）。
+    #   共享解码器在 `_replace_shared_player` 内原子替换所有引用层，避免同帧重复自愈。
     if _standby:
         for lay in self.layers:
             lay._silent_inactive_since = 0.0
             lay._silent_noframe_since = 0.0
     else:
+        healed_stalled_pids = set()
         for lay in self.layers:
-            self._heal_stalled(lay)
+            cur_p = getattr(lay, "player", None)
+            pid = id(cur_p) if cur_p is not None else None
+            if pid is None or pid not in healed_stalled_pids:
+                self._heal_stalled(lay)
+                if pid is not None and getattr(lay, "player", None) is not cur_p:
+                    healed_stalled_pids.add(pid)
             # ★ 静默冻帧兜底：`_heal_stalled` 看不见的那几类（player 不在缓存 ⇒ 永不被激活 /
             #   player is None / 有帧前就 ended）在这里恢复并留下日志，避免"画面冻住而日志沉默"。
             #   传 `snap` 供"无帧封顶后跳到下一个素材"复用 `_candidate_indices`。

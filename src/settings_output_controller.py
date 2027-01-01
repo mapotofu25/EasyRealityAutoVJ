@@ -15,7 +15,7 @@ from config import DEFAULT_NDI_NAME, DEFAULT_SPOUT_NAME
 from engine import SWITCH_MANUAL, SWITCH_MODES
 from i18n import T, Tf, tr
 from output_window import OutputWindow
-from ui_widgets import _probe_spout_once
+from ui_widgets import _probe_spout_once, _probe_spout_async, _spout_probe_cached
 
 
 def _msgbox():
@@ -684,13 +684,41 @@ class SettingsOutputController:
             _mw.set_postfx(key, "decay", [0.5, 1.0, 1.5, 2.0, 3.0, 4.0][dc.currentIndex()])
             _mw.set_postfx(key, "drive", ["off", "bass", "mid", "high", "energy"][dr.currentIndex()])
 
-    def set_solo(self, idx, on):
-        """Solo 互斥：开启某图层的独奏时，自动关闭其它图层的 Solo"""
+    def set_solo(self, idx, on, screen_id=None):
+        """Solo 互斥：多屏模式下按屏幕独立 Solo（不干扰其他屏幕），单屏下保持全局互斥。"""
         _mw = self._mw
         if not (0 <= idx < len(_mw.engine.layers)):
             return
-        for i, lay in enumerate(_mw.engine.layers):
-            lay.solo = bool(on) if i == idx else False
+        lay = _mw.engine.layers[idx]
+        if screen_id and _mw._multi_ui_active():
+            try:
+                import output_model as _om
+                cfg = _om.active_config(_mw.cfg.data)
+                scr = _om.screen_by_id(cfg, str(screen_id)) if cfg else None
+                if scr is not None and str(scr.get("type") or "") in ("main", "independent"):
+                    lid = str(getattr(lay, "lid", "") or "")
+                    scr["solo_layer"] = lid if bool(on) else ""
+                    if not on and bool(getattr(lay, "solo", False)):
+                        lay.solo = False
+                    _mw.cfg.save()
+                    try:
+                        _mw.engine.set_output_config(cfg)
+                    except Exception:                              # noqa: BLE001
+                        pass
+                    _mw._layers_call("refresh_header")
+                    return
+            except Exception as e:                                 # noqa: BLE001
+                _mw._log_ui_error("set_solo.screen", e)
+        for i, item in enumerate(_mw.engine.layers):
+            item.solo = bool(on) if i == idx else False
+        try:
+            import output_model as _om
+            cfg = _om.active_config(_mw.cfg.data)
+            main = _om.main_screen(cfg) if cfg else None
+            if main is not None and "solo_layer" in main:
+                main.pop("solo_layer", None)
+        except Exception:                                          # noqa: BLE001
+            pass
         _mw.save_layers()
 
     def save_layers(self, idx=None, refresh_playing=True):
@@ -1054,29 +1082,67 @@ class SettingsOutputController:
         except Exception:                                      # noqa: BLE001
             pass
 
+    def _show_spout_unavailable(self, err):
+        _mw = self._mw
+        _msgbox().warning(
+            _mw, T("Spout 不可用"),
+            "无法启用 Spout 输出。\n\n%s\n\n"
+            "常见原因：显卡驱动不支持共享纹理（GL/DX 互操作）。\n"
+            "（NDI 输出不依赖这个，可改用 NDI）" % err)
+
+    def _set_spout_checkbox(self, checked, enabled=None):
+        _mw = self._mw
+        try:
+            chk = _mw.output_panel.chk_spout
+            if enabled is not None:
+                chk.setEnabled(bool(enabled))
+            if checked is not None:
+                chk.blockSignals(True)
+                chk.setChecked(bool(checked))
+                chk.blockSignals(False)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _run_spout_probe_then(self, on_result):
+        """异步探测 Spout 可用性（命中缓存则零阻塞立即回调；探测期防重入）。"""
+        _mw = self._mw
+        cached = _spout_probe_cached()
+        if cached is not None:
+            on_result(cached[0], cached[1])
+            return
+        if getattr(self, "_spout_probing", False):
+            return
+        self._spout_probing = True
+        self._set_spout_checkbox(None, enabled=False)
+
+        def _done(ok, err):
+            self._spout_probing = False
+            self._spout_probe_bridge = None
+            if getattr(_mw, "_closing", False):
+                return
+            self._set_spout_checkbox(None, enabled=True)
+            on_result(ok, err)
+
+        self._spout_probe_bridge = _probe_spout_async(_done, parent=_mw)
+
     def set_spout_enabled(self, s):
         _mw = self._mw
         s = bool(s)
         # ★ U2（用户第 2 条）：多路下只改**当前这块屏**（以前永远写主屏 ⇒ 改一屏全变）
         _sc = _mw._bound_screen_for_output()
         if _sc is not None:
+            def _apply_bound(ok, err):
+                val = bool(s and ok)
+                if s and not ok:
+                    self._show_spout_unavailable(err)
+                    self._set_spout_checkbox(False)
+                _sc["spout"] = val
+                _mw._commit_screen_output(_sc)
+
             if s:
-                ok, err = _probe_spout_once()
-                if not ok:
-                    _msgbox().warning(
-                        _mw, T("Spout 不可用"),
-                        "无法启用 Spout 输出。\n\n%s\n\n"
-                        "常见原因：显卡驱动不支持共享纹理（GL/DX 互操作）。\n"
-                        "（NDI 输出不依赖这个，可改用 NDI）" % err)
-                    s = False
-                    try:
-                        _mw.output_panel.chk_spout.blockSignals(True)
-                        _mw.output_panel.chk_spout.setChecked(False)
-                        _mw.output_panel.chk_spout.blockSignals(False)
-                    except Exception:                              # noqa: BLE001
-                        pass
-            _sc["spout"] = s
-            _mw._commit_screen_output(_sc)
+                self._run_spout_probe_then(_apply_bound)
+            else:
+                _apply_bound(True, "")
             return
         # ★ 多屏输出：这个旧开关只代表“主屏幕”的 Spout，写入活动配置后由引擎路由表统一重建。
         try:
@@ -1084,48 +1150,43 @@ class SettingsOutputController:
             cfg = _om.active_config(_mw.cfg.data)
             main = _om.main_screen(cfg) if cfg else None
             if main is not None and bool((_mw.cfg.data.get("output") or {}).get("multi_enabled", False)):
+                def _apply_multi_main(ok, err):
+                    val = bool(s and ok)
+                    if s and not ok:
+                        self._show_spout_unavailable(err)
+                    main["spout"] = val
+                    _om.sync_legacy_output(_mw.cfg.data)
+                    _mw.cfg.save()
+                    _mw.engine.set_output_config(cfg)
+                    self._set_spout_checkbox(val)
+                    try:
+                        _mw.output_studio.refresh_all()
+                    except Exception:                          # noqa: BLE001
+                        pass
+
                 if s:
-                    ok, err = _probe_spout_once()
-                    if not ok:
-                        _msgbox().warning(
-                            _mw, T("Spout 不可用"),
-                            "无法启用 Spout 输出。\n\n%s\n\n"
-                            "常见原因：显卡驱动不支持共享纹理（GL/DX 互操作）。\n"
-                            "（NDI 输出不依赖这个，可改用 NDI）" % err)
-                        s = False
-                main["spout"] = s
-                _om.sync_legacy_output(_mw.cfg.data)
-                _mw.cfg.save()
-                _mw.engine.set_output_config(cfg)
-                try:
-                    _mw.output_panel.chk_spout.blockSignals(True)
-                    _mw.output_panel.chk_spout.setChecked(s)
-                    _mw.output_panel.chk_spout.blockSignals(False)
-                    _mw.output_studio.refresh_all()
-                except Exception:
-                    pass
+                    self._run_spout_probe_then(_apply_multi_main)
+                else:
+                    _apply_multi_main(True, "")
                 return
         except Exception:
             pass
         if s:
-            # 勾选时立即探测一次（与 NDI 一致）：Spout 失败以前是完全静默的 ——
-            # 界面上勾着、其实一帧都没发出去，用户只会以为「勾了没用」。
-            ok, err = _probe_spout_once()
-            if not ok:
-                _msgbox().warning(
-                    _mw, T("Spout 不可用"),
-                    "无法启用 Spout 输出。\n\n%s\n\n"
-                    "常见原因：显卡驱动不支持共享纹理（GL/DX 互操作）。\n"
-                    "（NDI 输出不依赖这个，可改用 NDI）" % err)
-                _mw.cfg["output"]["spout_enabled"] = False
-                try:
-                    _mw.output_panel.chk_spout.blockSignals(True)
-                    _mw.output_panel.chk_spout.setChecked(False)
-                    _mw.output_panel.chk_spout.blockSignals(False)
-                except Exception:
-                    pass
+            # 异步探测 Spout 可用性：避免在 GUI 主线程同步建 WGL 上下文导致界面卡顿。
+            def _apply_legacy(ok, err):
+                if not ok:
+                    self._show_spout_unavailable(err)
+                    _mw.cfg["output"]["spout_enabled"] = False
+                    self._set_spout_checkbox(False)
+                    _mw.cfg.save()
+                    return
+                _mw.cfg["output"]["spout_enabled"] = True
                 _mw.cfg.save()
-                return
+                _mw.engine._spout_fail = False
+                _mw.engine._spout = None   # 名字变了重建 sender
+
+            self._run_spout_probe_then(_apply_legacy)
+            return
         else:
             # 取消勾选要把 Spout 源**释放掉**：以前只停发不释放，源会一直挂在系统里
             # （OBS / Resolume 的源列表里仍然看得见，只是没有新帧）。
@@ -1136,7 +1197,7 @@ class SettingsOutputController:
                 except Exception:                              # noqa: BLE001
                     pass
                 _mw.engine._spout = None
-        _mw.cfg["output"]["spout_enabled"] = bool(s)
+        _mw.cfg["output"]["spout_enabled"] = False
         _mw.cfg.save()
         _mw.engine._spout_fail = False
 
@@ -1191,8 +1252,9 @@ class SettingsOutputController:
                     _mw.output_panel.chk_ndi.blockSignals(True)
                     _mw.output_panel.chk_ndi.setChecked(s)
                     _mw.output_panel.chk_ndi.blockSignals(False)
+                    from ndi_out import ndi_audio_enabled
                     _mw.audio.state.ndi_audio_on = bool(
-                        s and _mw.cfg["output"].get("ndi_audio", False))
+                        s and ndi_audio_enabled(_mw.cfg))
                     _mw.output_studio.refresh_all()
                 except Exception:
                     pass
@@ -1229,8 +1291,9 @@ class SettingsOutputController:
                 _mw.cfg.save()
                 return
             # 运行时没问题 —— 发送端等第一帧来了再按真实分辨率建立（engine._ndi_send）
+            from ndi_out import ndi_audio_enabled
             name = _mw.cfg["output"].get("ndi_name") or "EasyRealityAutoVJ"
-            ndi = get_ndi(name)
+            ndi = get_ndi(name, enable_audio=ndi_audio_enabled(_mw.cfg))
             _mw.cfg["output"]["ndi_enabled"] = True
             _mw.cfg.save()
             _mw.engine._ndi = ndi
@@ -1242,11 +1305,12 @@ class SettingsOutputController:
             if _mw.engine._ndi is not None:
                 _mw.engine._ndi.close()
                 _mw.engine._ndi = None
-        # NDI 音频：**必须 NDI 输出开着 + 配置里 ndi_audio 为真**才发。
+        # NDI 音频：**必须 NDI 输出开着 + ndi_audio_enabled 为真**才发（默认关闭纯视频直出）。
         # 给采集循环同步一个布尔量：False 时它连每块的 asarray/reshape/copy 都省掉。
         try:
+            from ndi_out import ndi_audio_enabled
             _mw.audio.state.ndi_audio_on = bool(
-                s and _mw.cfg["output"].get("ndi_audio", False))
+                s and ndi_audio_enabled(_mw.cfg))
         except Exception:
             pass
 
@@ -1294,6 +1358,12 @@ class SettingsOutputController:
           导致用户完全无法判断音频到底卡在哪一环。现改为分情况打一次性诊断日志。
         """
         _mw = self._mw
+        try:
+            from ndi_out import ndi_audio_enabled
+            if not ndi_audio_enabled(_mw.cfg):
+                return
+        except Exception:                                      # noqa: BLE001
+            return
         # lazy 初始化一次性去重标志（不依赖 __init__，避免遗漏初始化分支）
         if not hasattr(_mw, "_ndi_audio_gate_logged"):
             _mw._ndi_audio_gate_logged = None
@@ -2166,8 +2236,9 @@ class SettingsOutputController:
         # 信号被屏蔽了，槽不会再跑 ⇒ 这里显式同步一次采集侧的布尔量（不要在这里做运行时探测：
         # 启动时弹「NDI 不可用」会很烦；真正的探测交给 set_ndi_enabled）
         try:
+            from ndi_out import ndi_audio_enabled
             _mw.audio.state.ndi_audio_on = bool(
-                o.get("ndi_enabled") and o.get("ndi_audio"))
+                o.get("ndi_enabled") and ndi_audio_enabled(_mw.cfg))
         except Exception:                                          # noqa: BLE001
             pass
         # ⚠ 同样因为信号被屏蔽，原来"靠 setChecked 触发 set_ndi_enabled ⇒ 启动即启用 NDI"
@@ -2177,10 +2248,12 @@ class SettingsOutputController:
         try:
             eng = getattr(_mw, "engine", None)
             if o.get("ndi_enabled") and eng is not None:
-                from ndi_out import get_ndi, probe_runtime
+                from ndi_out import get_ndi, ndi_audio_enabled, probe_runtime
                 _ok, _detail = probe_runtime()
                 if _ok:
-                    eng._ndi = get_ndi(o.get("ndi_name") or "EasyRealityAutoVJ")
+                    eng._ndi = get_ndi(
+                        o.get("ndi_name") or "EasyRealityAutoVJ",
+                        enable_audio=ndi_audio_enabled(_mw.cfg))
                     eng._ndi_fail = False
                     print("[NDI] 启动恢复输出（运行时 %s）；发送端等第一帧按实际分辨率建立"
                           % _detail)

@@ -32,6 +32,7 @@ import theme
 from arrow_combo import ArrowComboBox
 from i18n import T, Tf
 from panels import LayerStackPanel
+from ui_widgets import _BorderFrame
 
 
 def _msgbox():
@@ -40,16 +41,27 @@ def _msgbox():
     return getattr(mod, "QMessageBox", QMessageBox) if mod is not None else QMessageBox
 
 
-def _set_right_frame_style(rf, css):
-    """只在边框样式串真的变化时 setStyleSheet。
+def _set_right_frame_style(rf, color_or_css):
+    """更新右侧外框边框色：优先走 `_BorderFrame.set_border_style()` 零 re-polish 自绘。
 
-    `QFrame#stageRightFrame` 的 stylesheet 会重 polish 整个右侧设置列；
-    `_sync_multi_right` 在选屏、按屏改参数、刷新时都会被调用，但多数时候
-    边框色没变。缓存后重复调用不再烧一次 polish。
+    `QFrame#stageRightFrame` 调 `setStyleSheet()` 会同步 re-polish 整个右侧设置列；
+    使用 `_BorderFrame` 后只在边框色/宽度变化时调用 `update()` 重绘外框。
     """
     if rf is None:
         return
     try:
+        raw = str(color_or_css or "").strip()
+        if hasattr(rf, "set_border_style"):
+            if not raw:
+                rf.set_border_style(None, width=0, radius=5, bg=None)
+                return
+            col = raw
+            if "{" in raw and "solid " in raw:
+                col = raw.split("solid ", 1)[1].split(";", 1)[0].strip()
+            rf.set_border_style(col, width=2, radius=5, bg=theme.V("card"))
+            return
+        css = (raw if (not raw or "{" in raw)
+               else ("QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}" % raw))
         if getattr(rf, "_border_css_cache", None) == css:
             return
         rf._border_css_cache = css
@@ -266,17 +278,19 @@ class MultiStageController:
         sid = str(s.get("id") or "")
         all_ids = [str(l.lid) for l in _mw.engine.layers]
         used = [str(x) for x in _om.effective_layers(cfg, s, all_ids)]
-        # 用满全部图层时不必过滤（None 更快、也不会因 lid 类型差异漏行）
-        filt = None if len(used) >= len(all_ids) else used
+        # 仅当顺序与全量完全一致时跳过过滤，否则保留每屏独立图层顺序
+        filt = None if used == all_ids else used
         main = _om.main_screen(cfg)
         if main is not None and sid == str(main.get("id")):
             p = _mw.layers_panel
+            p.screen_id = sid               # ★ 先绑定 screen_id 再建行，避免眼/Solo 读成单屏态
             p.set_layer_ids(filt)          # 内部会按需 rebuild
-            _mw._ensure_panel_rows(p)     # 兜底：引擎图层数变了但没人重建过
+            _mw._ensure_panel_rows(p)     # 兜底：引擎图层数/索引变了但没人重建过
             return p
         p = _mw._screen_panels.get(sid)
         if p is None:
             p = LayerStackPanel(_mw, layer_ids=filt)
+            p.screen_id = sid               # ★ 先绑定 screen_id 再建行，确保按屏显示眼/Solo
             _mw._screen_panels[sid] = p
             p.rebuild()                     # ★ 新栈必须建一次行（否则是空面板）
             try:
@@ -294,19 +308,24 @@ class MultiStageController:
             except Exception:                                     # noqa: BLE001
                 pass
         else:
+            p.screen_id = sid
             p.set_layer_ids(filt)
             _mw._ensure_panel_rows(p)
         return p
 
     @staticmethod
     def _ensure_panel_rows(p):
-        """兜底：面板的行数应与"该显示的图层数"一致，不一致就重建。
+        """兜底：面板的行必须与"该显示的图层"在索引、lid 和结构上完全一致，否则重建。
 
-        为什么需要：`set_layer_ids` 只在**过滤集合变化**时重建，而引擎图层增删由
-        `refresh_all_layer_blocks()` 广播 —— 万一有代码路径直接改 `engine.layers`
-        没走广播，这里能自愈，不至于出现"块里少一行/多一行"。
+        为什么需要：`set_layer_ids` 在过滤列表相同但 `engine.layers` 索引发生偏移时
+        可能不会触发；只比 `len(rows)` 无法发现同长度下的索引错位。
         """
         try:
+            chk = getattr(p, "rows_match_visible", None)
+            if callable(chk):
+                if not chk():
+                    p.rebuild()
+                return
             if len(p.rows) != len(p._visible_layers()):
                 p.rebuild()
         except Exception:                                         # noqa: BLE001
@@ -451,6 +470,8 @@ class MultiStageController:
             except Exception:                                  # noqa: BLE001
                 pass
             panel.screen_id = None
+            if getattr(panel, "btn_reuse", None) is not None:
+                panel.btn_reuse.setVisible(False)
         except Exception:                                      # noqa: BLE001
             pass
         finally:
@@ -473,8 +494,10 @@ class MultiStageController:
         is_copy = str(s.get("type")) == "copy"
         if panel is not None:
             _mw._snapshot_layer_panel_style(panel)
-        blk = QFrame()
+        blk = _BorderFrame(bg_token="panel")
         blk.setObjectName("multiScreenBlock")
+        blk.setFrameShape(QFrame.NoFrame)
+        blk._panel_ref = panel
         # ★ 纵向必须是 Expanding：`Fixed` 会让 sizeHint 焊死块高，父 splitter 拉不大
         #   （实测块永远停在 min 150、且在 splitter 里被居中）。
         blk.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -526,14 +549,20 @@ class MultiStageController:
             #   所以下面 `else:` 里那句占位提示**永远走不到** ⇒ 新建独立屏是一块纯空框，
             #   只有标题、一个字都不解释。这里在图层栈**上方**加一条灰字提示，
             #   由 `_refresh_block_styles()` 按 rows 数决定显隐。
-            _hint = QLabel(T("该屏还没有图层 —— 点「+ 新建图层」建一个"))
+            _hint = QLabel(T("该屏还没有图层 —— 点「+ 图层」新建，或点「复用」引用已有图层"))
             _hint.setWordWrap(True)
             _hint.setStyleSheet("color:#8a8a8a;font-size:11px;padding:2px 4px;")
             _hint.setVisible(len(getattr(panel, "rows", []) or []) == 0)
             blk._empty_hint = _hint
-            # 这块栈属于哪块屏（「+ 图层」据此把新层只挂到这一屏）
+            # 这块栈属于哪块屏（「+ 图层」与「复用」据此操作这一屏）
             try:
                 panel.screen_id = sid
+                if getattr(panel, "btn_reuse", None) is not None:
+                    _editable_n = sum(
+                        1 for _sc in ((cfg or {}).get("screens") or [])
+                        if str(_sc.get("type") or "") in ("main", "independent"))
+                    panel.btn_reuse.setVisible(
+                        str(s.get("type") or "") in ("main", "independent") and _editable_n >= 2)
             except Exception:                                     # noqa: BLE001
                 pass
             body.addWidget(_hint)
@@ -950,7 +979,7 @@ class MultiStageController:
         #   把复制屏的源从主屏改成独立屏，块里的行数不会变）。
         filt_sig = tuple(
             (str(s.get("id")), str(s.get("type")), str(s.get("source_id") or ""),
-             tuple(sorted(str(x) for x in (s.get("layers") or [])))
+             tuple(str(x) for x in (s.get("layers") or []))
              if s.get("layers") is not None else None)
             for s in screens)
         sig_all = (sig, filt_sig)
@@ -1057,7 +1086,8 @@ class MultiStageController:
         except Exception as e:                                    # noqa: BLE001
             _mw._log_ui_error("_rebuild_multi_blocks.cols_equal", e)
         _mw._refresh_block_styles(cfg)
-        # 新建的栈马上把行/高亮画出来（否则要等下一次广播）
+        # 新建/复用后的栈马上刷新行头（名称/独立眼/Solo/🔗N屏徽章）与播放高亮
+        _mw._layers_call("refresh_header")
         _mw._layers_call("refresh_playing")
         # ★ 块区高度按块数重新分配（数量变了强制；手拖过则按比例还原）
         if _mw._blocks_split_user_set and not count_changed:
@@ -1075,27 +1105,35 @@ class MultiStageController:
             s = _om.screen_by_id(cfg, bid) or {}
             col = _om.effective_color(cfg, s)
             sel = (bid == sid)
-            # ★ 2026-11-10 性能：`setStyleSheet()` 会让 Qt 重新 polish 整棵子树
-            #   （7 块 × 11 行 ≈ 200ms/次点选）。样式串没变就不再设一次。
-            _css = ("QFrame#multiScreenBlock{border:%dpx solid %s;border-radius:5px;"
-                    "background:%s;}" % (3 if sel else 1, col, theme.V("panel")))
+            # 自绘圆角底色与 1px/3px 边框：彻底避免切屏时两棵图层块子树触发 Qt 全量 re-polish。
             try:
-                if getattr(blk, "_css_cache", None) != _css:
-                    blk._css_cache = _css
-                    blk.setStyleSheet(_css)
+                if hasattr(blk, "set_border_style"):
+                    blk.set_border_style(col, width=(3 if sel else 1), radius=5,
+                                         bg=theme.V("panel"))
+                else:
+                    _css = ("QFrame#multiScreenBlock{border:%dpx solid %s;border-radius:5px;"
+                            "background:%s;}" % (3 if sel else 1, col, theme.V("panel")))
+                    if getattr(blk, "_css_cache", None) != _css:
+                        blk._css_cache = _css
+                        blk.setStyleSheet(_css)
             except Exception:                                     # noqa: BLE001
                 pass
             try:
                 info = _mw._screen_block_info(cfg, s)
-                ps = blk.findChildren(LayerStackPanel)
-                if ps:
+                _panel = getattr(blk, "_panel_ref", None)
+                if _panel is None:
+                    ps = blk.findChildren(LayerStackPanel)
+                    _panel = ps[0] if ps else None
+                if _panel is not None:
                     _t = ("✔ " if sel else "") + info
-                    if ps[0].title.text() != _t:      # ★ 文本没变就别 setText（触发重排）
-                        ps[0].title.setText(_t)
+                    if _panel.title.text() != _t:      # ★ 文本没变就别 setText（触发重排）
+                        _panel.title.setText(_t)
                 # ★ BUG-B：0 行时显示"还没有图层"的灰字提示，有行就藏起来
                 _h = getattr(blk, "_empty_hint", None)
                 if _h is not None:
-                    _h.setVisible(not ps or len(getattr(ps[0], "rows", []) or []) == 0)
+                    _want_hint = (_panel is None or len(getattr(_panel, "rows", []) or []) == 0)
+                    if _h.isVisible() != _want_hint:
+                        _h.setVisible(_want_hint)
             except Exception:                                     # noqa: BLE001
                 pass
 
@@ -1127,7 +1165,11 @@ class MultiStageController:
         _mw._blocks_split_user_set = False     # 退出多屏：手拖标记复位
         _mw._blocks_cols_user_set = False      # 左右分栏比例也复位（下次进多屏回到 1:1）
         # ★ 2026-11-11（用户：独立屏幕的图层会加到单屏这边，不应该）：
-        #   退出多屏后按主屏 `layers` 收紧过滤，别让独立屏专属图层冒到单屏演出台。
+        #   先清 screen_id 再按主屏 `layers` 收紧过滤，避免复用徽章/按屏眼状态残留到单屏。
+        try:
+            _mw.layers_panel.screen_id = None
+        except Exception:                                      # noqa: BLE001
+            pass
         _mw._apply_single_stage_layer_filter()
         try:
             # 图层栈可能正躺在某块图层配置块的布局里 ⇒ 先从所有块里摘掉再搬走
@@ -1148,6 +1190,7 @@ class MultiStageController:
         try:
             _mw._restore_layer_panel_style(_mw.layers_panel)
             _mw.layers_panel.screen_id = None
+            _mw.layers_panel.refresh_header()
         except Exception:                                      # noqa: BLE001
             pass
         try:
@@ -2093,11 +2136,10 @@ class MultiStageController:
                 _cur = _om.screen_by_id(cfg, str(getattr(st, "selected_id", "") or "")) \
                     or _om.main_screen(cfg)
                 try:
-                    _css = ("QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}"
-                            % _om.effective_color(cfg, _cur))
+                    _col = _om.effective_color(cfg, _cur)
                 except Exception:                              # noqa: BLE001
-                    _css = ""
-                _set_right_frame_style(rf, _css)
+                    _col = ""
+                _set_right_frame_style(rf, _col)
                 # ★ BUG-D 波2：**切分屏没有自己的素材流** ⇒「演出行为」置灰
                 #   （节奏/节拍网格），并给一行说明；「画面效果」保持可用。
                 #   ⚠ 选回 main/independent 必须恢复可用 —— 这里用 else 无条件恢复。
@@ -2150,12 +2192,7 @@ class MultiStageController:
                     _base += Tf("　·　当前 {} 块屏使用独立画面参数", _n_ov)
                 from stage_toolbar import screen_title
                 screen_title(lbl, _cur, _base)
-                # ★ U7 第二步：单路下参数按屏 ⇒ 面板必须**回填当前屏的生效值**
-                try:
-                    from PySide6.QtCore import QTimer as _QT3
-                    _QT3.singleShot(0, _mw._reload_screen_params_ui)
-                except Exception:                                  # noqa: BLE001
-                    _mw._reload_screen_params_ui()
+                # 上方 L2079 已同步完成 `_reload_screen_params_ui()`，不再重复延后二次回填。
                 lbl.show()
                 # ★ 单路下切屏也要回填「屏幕设置」（否则分辨率显示 16×16、UV 全 0）
                 try:
@@ -2180,7 +2217,7 @@ class MultiStageController:
         if s is None:
             s = _om.main_screen(cfg)
         if s is None:
-            rf.setStyleSheet("")
+            _set_right_frame_style(rf, "")
             rc.setEnabled(False)
             lbl.setText("未选中屏幕：设置不可修改（先在预览里点一块屏）")
             lbl.show()
@@ -2188,32 +2225,16 @@ class MultiStageController:
             if box0 is not None:
                 box0.setVisible(False)
             return
-        # ★ U2：选中屏变了 ⇒ 「输出设置」跟着换绑到这块屏（读它自己的分辨率/Spout/NDI/Alpha）
-        #   ⚠ 立即绑一次 + 推到事件循环下一轮再绑一次：切屏这条链上还有别的刷新
-        #   （refresh_all / set_mode / 路由重建）会把勾选态写回旧值，延后一次才稳。
+        # ★ U2：选中屏变了 ⇒ 「输出设置」跟着换绑到这块屏（读它自己的分辨率/Spout/NDI/Alpha）；
+        #   _sync_main_output_route 不再回写旧主屏态，且 set_screen 内部已做增量去重，无需再排 3 次。
         try:
-            _mw.output_panel.set_screen(s)
+            _mw.output_panel.set_screen(s, mode="multi")
         except Exception as e:                                     # noqa: BLE001
             _mw._log_ui_error("_sync_multi_right.bind_output_panel", e)
-        try:
-            from PySide6.QtCore import QTimer as _QT2
-            def _apply_late_screen(_sc=s):
-                try:
-                    st2 = getattr(_mw, "output_studio", None)
-                    if st2 is not None and str(getattr(st2, "selected_id", "")) != str(
-                            (_sc or {}).get("id") or ""):
-                        return
-                    _mw.output_panel.set_screen(_sc)
-                except Exception:                              # noqa: BLE001
-                    pass
-            _QT2.singleShot(0, _apply_late_screen)
-        except Exception:                                          # noqa: BLE001
-            pass
         _mw._place_perf_section(False)     # 多路：性能留在设置面板里
         t = s.get("type")
         col = _om.effective_color(cfg, s)
-        _set_right_frame_style(
-            rf, "QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}" % col)
+        _set_right_frame_style(rf, col)
         lbl.show()
         box = getattr(_mw, "screen_setup_box", None)
         if t == "copy":

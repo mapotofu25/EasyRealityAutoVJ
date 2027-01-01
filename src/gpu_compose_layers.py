@@ -16,7 +16,8 @@ import math
 import time
 from dataclasses import replace
 from gpu_frames import BcFrame, Nv12Frame, current_for_gpu
-from layer_policy import crop_src_rect, dip_opacity, effect_target, kv_transition
+from layer_policy import (crop_src_rect, dip_opacity, effect_target, kv_transition,
+                          layer_solo_on_screen, layer_visible_on_screen, screen_has_solo)
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
@@ -34,10 +35,11 @@ def _covered_scene(out, remaining):
     return out[:1 + math.ceil((len(out) - 1) * fraction)]
 
 
-def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
+def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None, screen=None):
     """返回场景描述（从上到下）；不支持时返回 None。
 
     `cue_view`：码表画布在输出画布里的 contain 区域 `(w, h, ox, oy)`。
+    `screen`：可选屏幕配置字典，用于读取按屏独立的 `layer_vis` 与 `solo_layer`。
     """
     try:
         try:
@@ -47,7 +49,7 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
         inten = 0.0 if iv < 0 else [0.6, 1.0, 1.4, 2.0][max(0, min(3, iv))]
         pulse = 1.0 + float(snap.get("bass", 0.0) or 0.0) * 0.08 * inten
         silent = bool(getattr(engine, "_silent_now_debounced", False))
-        solo_on = any(getattr(l, "solo", False) for l in layers)
+        solo_on = screen_has_solo(screen, layers)
         now = time.perf_counter()
 
         cue_w, cue_h, cue_ox, cue_oy = cue_view or (W, H, 0, 0)
@@ -124,7 +126,7 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                 return img
             if getattr(lay, "use_alpha", True) or not img.hasAlphaChannel():
                 return img
-            if isinstance(img, BcFrame):
+            if isinstance(img, (BcFrame, Nv12Frame)):
                 return replace(img, flatten=True)
             try:
                 key = img.cacheKey()
@@ -159,9 +161,9 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
         out = []
         reveal_in = 0.0
         for lay in layers:
-            if not getattr(lay, "visible", True):
+            if not layer_visible_on_screen(screen, lay):
                 continue
-            if solo_on and not getattr(lay, "solo", False):
+            if solo_on and not layer_solo_on_screen(screen, lay):
                 continue
             if effect_target(lay) and getattr(lay, "hide_silent", False) and silent:
                 continue
@@ -195,14 +197,38 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                             0.0, min(1.0, float(getattr(ps, "trans_p", 1.0))))
                     except (TypeError, ValueError):
                         prog = 1.0
+                    slot = "C:%s:%s" % (getattr(lay, "lid", "") or id(lay),
+                                        ps.clip_path)
                     crop = getattr(ps, "crop", None)
                     if crop:
                         rect = crop_src_rect(img, crop)      # 0~1 比例 → 图内像素
                         if rect is not None:
-                            img = img.copy(int(rect.x()), int(rect.y()),
-                                           int(rect.width()), int(rect.height()))
-                    slot = "C:%s:%s" % (getattr(lay, "lid", "") or id(lay),
-                                        ps.clip_path)
+                            fw, fh = int(img.width()), int(img.height())
+                            cx = max(0, min(fw - 1, int(rect.x())))
+                            cy = max(0, min(fh - 1, int(rect.y())))
+                            cw = max(1, min(int(rect.width()), fw - cx))
+                            ch = max(1, min(int(rect.height()), fh - cy))
+                            if (cx, cy, cw, ch) != (0, 0, fw, fh):
+                                if isinstance(img, (BcFrame, Nv12Frame)):
+                                    # GPU 纹理帧禁止调 QImage.copy；直接合并 crop 矩形透传给
+                                    # BcTextures / Nv12Textures 着色器在显存内完成裁剪。
+                                    ox, oy = img.crop[:2] if img.crop else (0, 0)
+                                    img = replace(img, crop=(ox + cx, oy + cy, cw, ch))
+                                else:
+                                    # 普通 QImage 走有界缓存裁剪：既保持与编辑器逐像素一致，
+                                    # 又避免静态图/重复帧每 tick 60Hz 拷贝与 GL 纹理重传。
+                                    _ck = (slot, img.cacheKey() if hasattr(img, "cacheKey") else id(img),
+                                           cx, cy, cw, ch)
+                                    _cc = getattr(lay, "_cue_crop_cache", None)
+                                    if not isinstance(_cc, dict):
+                                        _cc = lay._cue_crop_cache = {}
+                                    _cropped = _cc.get(_ck)
+                                    if _cropped is None:
+                                        _cropped = img.copy(cx, cy, cw, ch)
+                                        if len(_cc) >= 32:
+                                            _cc.pop(next(iter(_cc)), None)
+                                        _cc[_ck] = _cropped
+                                    img = _cropped
                     # 码表子层不做能量脉冲（CPU `_draw_cuesheet_layer` 传 1.0）
                     d = make(lay, img, item, xf, op, ref_w=cue_w, ref_h=cue_h,
                              pulse_override=1.0, slot=slot)
@@ -349,7 +375,8 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                 if (is_kv and kv_progress == 1. and not out and op == 1.0 and blend == "normal"
                         and not getattr(lay, "kv_trans_active", False)
                         and not getattr(lay, "trans_active", False)
-                        and (isinstance(img, Nv12Frame) or isinstance(img, QImage)
+                        and ((isinstance(img, Nv12Frame) and not img.hasAlphaChannel())
+                             or isinstance(img, QImage)
                              and img.format() == QImage.Format_RGB32)
                         and d["rot"] == 0.0 and d["x"] <= 0 and d["y"] <= 0
                         and d["x"] + d["w"] >= W and d["y"] + d["h"] >= H):

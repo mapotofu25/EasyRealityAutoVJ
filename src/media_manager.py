@@ -2,6 +2,7 @@
 """素材导入与管理：扫描、缩略图缓存、视频/GIF/图片播放器"""
 from app_paths import storage_join
 import os
+import queue
 import time
 import random
 import threading
@@ -2698,13 +2699,14 @@ class GpuDxvPlayer(_DecoderHealth):
         self._src_w, self._src_h = int(st.width), int(st.height)
         if not self._try_gpu(c, st):
             _cap_decode_threads(st)        # 软解路径才需要限制解码线程数
-            # ★ 软解后端选择：DXV 的 YUV 变体（pix_fmt 以 `yuv` 开头）PyAV 转换不了，
-            #   走 OpenCV；其余（含 DXT → `rgba`）仍走 PyAV 软解。
+            # ★ 软解后端选择：DXV3 YCG6/YG10（yuv420p/yuva420p + AVCOL_SPC_YCGCO）由 PyAV 直出
+            #   YCoCg 平面送入 GPU 着色器（或纯 numpy YCoCg→BGRA 兜底），彻底跳过 swscale Error -129
+            #   与 OpenCV 软解回退。
             try:
                 pf = str(st.codec_context.pix_fmt or "")
             except Exception:                                      # noqa: BLE001
                 pf = ""
-            self._soft_cv = bool(pf.startswith("yuv"))
+            self._soft_cv = bool(pf.startswith("yuv") and pf not in ("yuv420p", "yuva420p"))
         return c, st
 
     def _try_gpu(self, c, st):
@@ -2763,7 +2765,7 @@ class GpuDxvPlayer(_DecoderHealth):
                     pk = None
             hd = dxvnative.parse_header(pk) if pk else None
             if hd is None:
-                self.reason = "帧头不受支持（DXV2-LZF / YCG6 等）"
+                self.reason = "帧头非 DXT1/DXT5（YCG6/YG10 走 YCoCg GPU 着色器管线）"
                 return False
             fmt = int(hd[0])
             if fmt not in (1, 5):
@@ -3063,8 +3065,63 @@ class GpuDxvPlayer(_DecoderHealth):
             if worker.available():            # 片尾也顺带探一次
                 return True
 
+    @staticmethod
+    def _plane_2d(plane, w, h):
+        stride = int(plane.line_size)
+        buf = np.frombuffer(plane, dtype=np.uint8)
+        if stride == w:
+            return buf[:w * h].reshape(h, w)
+        return buf[:stride * h].reshape(h, stride)[:, :w]
+
+    def _ycocg_frame_out(self, frame):
+        """DXV3 YCG6 (yuv420p + YCGCO) / YG10 (yuva420p + YCGCO) 零 swscale 直出。
+
+        - GPU 渲染活跃且 gpu_decode_enabled() 时：打包 Y + 交错 (Cg, Co) + 可选 Alpha 为 Nv12Frame(ycocg=True)，
+          直接交由 GPU 片元着色器还原 YCoCg→RGB；
+        - 否则：纯 numpy 完成 YCoCg→BGRA 转换与缩放，绝不触发 swscale Error -129 或退回 OpenCV。
+        """
+        w0 = int(frame.width) & ~1
+        h0 = int(frame.height) & ~1
+        if w0 <= 0 or h0 <= 0 or len(frame.planes) < 3:
+            return None
+        cw, ch = w0 // 2, h0 // 2
+        y_arr = self._plane_2d(frame.planes[0], w0, h0)
+        cg_arr = self._plane_2d(frame.planes[1], cw, ch)    # plane 1 = U/Cb = Cg
+        co_arr = self._plane_2d(frame.planes[2], cw, ch)    # plane 2 = V/Cr = Co
+        has_a = (frame.format.name == "yuva420p" and len(frame.planes) >= 4
+                 and bool(getattr(self, "out_alpha", True)))
+        a_arr = self._plane_2d(frame.planes[3], w0, h0) if has_a else None
+        if gpu_decode_enabled() and time.perf_counter() < getattr(self, "_gpu_consumer_until", 0.0):
+            y_bytes = np.ascontiguousarray(y_arr).tobytes()
+            uv_bytes = np.stack((cg_arr, co_arr), axis=-1).tobytes()
+            a_bytes = np.ascontiguousarray(a_arr).tobytes() if a_arr is not None else None
+            self._bc_seq = int(getattr(self, "_bc_seq", 0) or 0) + 1
+            self.gpu = True
+            self.reason = "DXV YCoCg%s → GPU shader" % ("+A" if a_bytes is not None else "")
+            return Nv12Frame(
+                getattr(self, "_bc_source", self.path),
+                self._bc_seq, w0, h0, y_bytes + uv_bytes,
+                full_range=True, ycocg=True, alpha=a_bytes)
+        cg = np.repeat(np.repeat(cg_arr, 2, axis=0), 2, axis=1).astype(np.int16) - 128
+        co = np.repeat(np.repeat(co_arr, 2, axis=0), 2, axis=1).astype(np.int16) - 128
+        y = y_arr.astype(np.int16)
+        t = y - cg
+        arr = np.empty((h0, w0, 4), dtype=np.uint8)
+        arr[:, :, 0] = np.clip(t - co, 0, 255).astype(np.uint8)
+        arr[:, :, 1] = np.clip(y + cg, 0, 255).astype(np.uint8)
+        arr[:, :, 2] = np.clip(t + co, 0, 255).astype(np.uint8)
+        arr[:, :, 3] = a_arr if a_arr is not None else 255
+        w, h = w0, h0
+        if self._max_w and self._max_h:
+            s = min(self._max_w / w, self._max_h / h)
+            if s < 1.0:
+                arr = cv2.resize(arr, (max(1, int(w * s)), max(1, int(h * s))),
+                                 interpolation=_RESIZE_INTERP)
+                h, w = arr.shape[:2]
+        return self._finish(_qimage_owned(arr, w, h, self._qfmt))
+
     def _soft_frames(self):
-        """软解路径：PyAV 解码（降级用），仅用于 PyAV **能**转换的素材（如 DXT → rgba）。
+        """软解路径：PyAV 解码（含 YCG6/YG10 YCoCg 平面直出 GPU 着色器与 DXT 软解）。
 
         ⚠ 必须有"空转退避"：见 `_SOFT_EMPTY_BACKOFF_AFTER` 的说明 —— 否则一个解不出来
           的素材会**占满一个核空转**，而且现场就是这样把 CPU 一点点拖到 100% 的。
@@ -3087,6 +3144,22 @@ class GpuDxvPlayer(_DecoderHealth):
                     if not self._should_present():
                         yield None
                         continue
+                    # DXV3 YCG6 (yuv420p) / YG10 (yuva420p) with AVCOL_SPC_YCGCO (colorspace=8):
+                    # 绕过 swscale Error -129，直接产出 GPU Nv12Frame(ycocg=True) 或纯 numpy BGRA。
+                    if (getattr(getattr(frame, "format", None), "name", "") in ("yuv420p", "yuva420p")
+                            and int(getattr(frame, "colorspace", 0) or 0) == 8):
+                        out_img = self._ycocg_frame_out(frame)
+                        if out_img is not None:
+                            conv_fail = 0
+                            got += 1
+                            try:
+                                _pts = getattr(frame, "pts", None)
+                                self._pts = (float(_pts) * float(self.st.time_base)
+                                             if _pts is not None else None)
+                            except Exception:
+                                self._pts = None
+                            yield out_img
+                            continue
                     try:
                         arr = frame.to_ndarray(format="bgra")
                     except Exception:                              # noqa: BLE001
@@ -3265,7 +3338,7 @@ class GpuDxvPlayer(_DecoderHealth):
                     continue
                 if img is not None:
                     from gpu_frames import BcFrame
-                    if isinstance(img, BcFrame):
+                    if isinstance(img, (BcFrame, Nv12Frame)):
                         self._bc_frame = img
                     else:
                         self._img = img
@@ -3310,6 +3383,73 @@ class GpuDxvPlayer(_DecoderHealth):
             self._cap = None
 
 
+# 磁盘存在性短 TTL 缓存：避免引擎持 _tick_lock 热路径在 create_video_player 中
+# 反复同步 stat 缩略图/代理路径，引发机械盘或休眠盘数百毫秒卡顿。
+_EXISTS_CACHE = {}           # path -> (exists_bool, expires_at)
+_EXISTS_LOCK = threading.Lock()
+_EXISTS_TTL = 30.0
+_EXISTS_MAX = 4096
+
+
+def _cached_exists(path):
+    if not path:
+        return False
+    now = time.monotonic()
+    with _EXISTS_LOCK:
+        hit = _EXISTS_CACHE.get(path)
+        if hit is not None and now < hit[1]:
+            return hit[0]
+    try:
+        ok = bool(os.path.exists(path))
+    except OSError:
+        ok = False
+    with _EXISTS_LOCK:
+        if len(_EXISTS_CACHE) >= _EXISTS_MAX:
+            _EXISTS_CACHE.clear()
+        _EXISTS_CACHE[path] = (ok, now + _EXISTS_TTL)
+    return ok
+
+
+def invalidate_exists_cache(path=None):
+    """扫描或代理变更时失效磁盘存在性缓存。"""
+    with _EXISTS_LOCK:
+        if path is None:
+            _EXISTS_CACHE.clear()
+        else:
+            _EXISTS_CACHE.pop(path, None)
+
+
+_IMAGE_LOAD_Q = queue.Queue()
+_IMAGE_LOAD_LOCK = threading.Lock()
+_IMAGE_LOAD_THR = None
+
+
+def _ensure_image_loader():
+    global _IMAGE_LOAD_THR
+    if _IMAGE_LOAD_THR is not None and _IMAGE_LOAD_THR.is_alive():
+        return
+    with _IMAGE_LOAD_LOCK:
+        if _IMAGE_LOAD_THR is not None and _IMAGE_LOAD_THR.is_alive():
+            return
+
+        def _worker():
+            while True:
+                try:
+                    player, gen = _IMAGE_LOAD_Q.get()
+                except Exception:                                  # noqa: BLE001
+                    return
+                if player is None:
+                    return
+                try:
+                    player._load_worker(gen)
+                except Exception:                                  # noqa: BLE001
+                    pass
+
+        thr = threading.Thread(target=_worker, daemon=True, name="autovj-img-load")
+        _IMAGE_LOAD_THR = thr
+        thr.start()
+
+
 def create_video_player(item, cue=False):
     """视频播放器工厂：带 alpha 的视频用 PyAV 解码（保留透明），其余走 VideoPlayer。
 
@@ -3336,9 +3476,9 @@ def create_video_player(item, cue=False):
     has = getattr(item, "_has_alpha", None)
     if has is None:
         try:
-            if os.path.exists(item._thumb_path(".png")):
+            if _cached_exists(item._thumb_path(".png")):
                 has = True
-            elif os.path.exists(item._thumb_path(".jpg")):
+            elif _cached_exists(item._thumb_path(".jpg")):
                 has = False
             else:
                 # 无缩略图：不要直接判 False —— 优先用后台已探测出的结论
@@ -3363,7 +3503,11 @@ def create_video_player(item, cue=False):
     # `out_alpha` 传「按现状这个素材会不会输出 alpha 通道」，保证画面与改动前一致。
     # ★ 2026-11-08：GpuDxvPlayer 已补 position()/seek()（demux pts + 容器 seek），
     #   码表图层也能走 GPU 解码；不再对 cue 强行回退软解。
-    _pp = item.playback_path() if hasattr(item, "playback_path") else item.path
+    if type(item) is MediaItem:
+        _px = getattr(item, "proxy_path", None)
+        _pp = _px if (_px and _cached_exists(_px)) else item.path
+    else:
+        _pp = item.playback_path() if hasattr(item, "playback_path") else item.path
     if gpu_decode_enabled() and avmod is not None:
         dxv = getattr(item, "_is_dxv", None)
         if dxv is None:
@@ -3494,26 +3638,87 @@ class GifPlayer:
 
 
 class ImagePlayer:
-    def __init__(self, path):
-        # ★ 2026-11-25：带 alpha 的 PNG/静态图在加载时预乘一次；否则渲染线程
-        #   每帧 drawImage 都要在 Qt 内部逐像素转换（1080p 每层 ~1.2ms）。
-        self.img = premultiply_for_compose(QImage(path))
+    def __init__(self, path, async_load=True, max_size=None):
+        # 静态图改为后台单工作线程异步读盘、预乘与缩放，绝不在持 _tick_lock 的
+        # 引擎线程同步加载 4K/6MP PNG 造成 [OPEN] 500~900ms 停摆；未就绪前 current()
+        # 返回 None，无缝沿用引擎既有“取不到用上帧”兜底。
+        self.path = path
+        self.img = None
+        self._dead = False
+        self._async = bool(async_load)
+        self._max_size = None
+        self._max_key = None
+        self._gen = 0
+        if max_size is not None:
+            try:
+                mw, mh = int(max_size[0]), int(max_size[1])
+                if mw > 0 and mh > 0:
+                    self._max_size = (mw, mh)
+            except (TypeError, ValueError, IndexError):
+                pass
+        if self._async:
+            self._schedule_load()
+        else:
+            img = premultiply_for_compose(QImage(path))
+            if self._max_size is not None and img is not None and not img.isNull():
+                w, h = self._max_size
+                if img.width() > w or img.height() > h:
+                    img = img.scaled(w, h, Qt.KeepAspectRatioByExpanding,
+                                     Qt.SmoothTransformation)
+                self._max_key = self._max_size
+            self.img = img
+
+    def _schedule_load(self):
+        if self._dead:
+            return
+        self._gen += 1
+        gen = self._gen
+        _ensure_image_loader()
+        try:
+            _IMAGE_LOAD_Q.put_nowait((self, gen))
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _load_worker(self, gen):
+        if self._dead or gen != self._gen:
+            return
+        target = self._max_size
+        raw = QImage(self.path)
+        if self._dead or gen != self._gen:
+            return
+        img = premultiply_for_compose(raw)
+        if target is not None and img is not None and not img.isNull():
+            w, h = target
+            if w > 0 and h > 0 and (img.width() > w or img.height() > h):
+                img = img.scaled(w, h, Qt.KeepAspectRatioByExpanding,
+                                 Qt.SmoothTransformation)
+        if self._dead or gen != self._gen:
+            return
+        self._max_key = target
+        self.img = img
 
     def set_max_size(self, w, h):
-        """静态图只缩一次（不是每帧）。
-
-        ★ 2026-11-11（用户：多屏播放音乐时界面/预览卡）：图层里的封面/LOGO 常见
-          1920×1080、2500×2500 的 PNG，旧实现没有 `set_max_size`，引擎每帧都要用
-          QPainter SmoothPixmapTransform 把它缩到画布 —— 一张 6MP 图实测 5~10ms/帧，
-          三四张静态层就把 compose 顶到 30ms。这里在取播放器时按画布尺寸预缩一次，
-          之后引擎是 1:1 或小幅缩放。
-        """
+        """静态图只缩一次（不是每帧）；异步模式下交由后台线程执行，不阻塞渲染线程。"""
         try:
-            w, h = int(w), int(h)
-            if w <= 0 or h <= 0 or self.img is None or self.img.isNull():
+            if self._dead:
                 return
-            if getattr(self, "_max_key", None) == (w, h):
+            w, h = int(w), int(h)
+            if w <= 0 or h <= 0:
+                return
+            if self._max_size == (w, h):
                 return                     # 同一画布尺寸只处理一次（缓存命中会被反复调用）
+            self._max_size = (w, h)
+            if self._async:
+                cur = self.img
+                if (cur is not None and not cur.isNull()
+                        and cur.width() <= w and cur.height() <= h
+                        and self._max_key is None):
+                    self._max_key = (w, h)
+                    return
+                self._schedule_load()
+                return
+            if self.img is None or self.img.isNull():
+                return
             self._max_key = (w, h)
             if self.img.width() <= w and self.img.height() <= h:
                 return
@@ -3530,16 +3735,18 @@ class ImagePlayer:
         pass
 
     def warm_up(self):
-        pass  # 图片构造时已解码
+        pass  # 异步构造时已自动排入后台加载队列
 
     def current(self) -> QImage:
-        return self.img
+        return None if self._dead else self.img
 
     def close(self):
-        pass
+        self._dead = True
+        self._gen += 1
+        self.img = None
 
 
-def make_player(item: MediaItem, cue=False):
+def make_player(item: MediaItem, cue=False, max_size=None):
     """按素材类型建播放器。`cue=True` 只影响视频的 GPU 选择（见 `create_video_player`）。
 
     ⚠ 用**显式关键字参数**传"使用场景"，不把 `_cue_ctx` 这类标记挂到 `MediaItem` 上：
@@ -3549,7 +3756,7 @@ def make_player(item: MediaItem, cue=False):
         return create_video_player(item, cue=cue)
     if item.kind == "gif":
         return GifPlayer(item.path, async_load=True)
-    return ImagePlayer(item.path)
+    return ImagePlayer(item.path, async_load=True, max_size=max_size)
 
 
 # ---------------- 素材网格控件 ----------------
