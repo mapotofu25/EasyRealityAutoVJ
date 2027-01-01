@@ -10,20 +10,27 @@ from multiprocessing import shared_memory
 import numpy as np
 
 
-def _load_gil_memmove():
-    # PyDLL keeps the GIL. A GIL-releasing copy lets another Python thread
-    # take over for its whole switch interval, stretching a 0.5ms copy to 10ms+.
-    try:
-        lib = ctypes.PyDLL("msvcrt.dll" if os.name == "nt" else None)
-        fn = lib.memmove
-        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
-        fn.restype = ctypes.c_void_p
-        return fn
-    except Exception:                                          # noqa: BLE001
-        return ctypes.memmove
+def _load_shm_memmove():
+    # Use CDLL so ctypes releases the Python GIL during multi-megabyte shared-memory
+    # copies (16-60+ MB/frame across layers and sinks). Holding the GIL via PyDLL
+    # starves the Qt GUI main thread for hundreds of milliseconds; with main.py
+    # setting sys.setswitchinterval(0.001), releasing the GIL keeps the UI responsive
+    # while preserving single-writer SHM lease safety.
+    if os.name == "nt":
+        try:
+            lib = ctypes.CDLL("msvcrt.dll")
+            fn = lib.memmove
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            fn.restype = ctypes.c_void_p
+            return fn
+        except Exception:                                      # noqa: BLE001
+            pass
+    return ctypes.memmove
 
 
-gil_memmove = _load_gil_memmove()
+shm_memmove = _load_shm_memmove()
+# Backward-compatible alias imported by gpu_render_client and tests.
+gil_memmove = shm_memmove
 
 
 class InputBuffers:
@@ -53,12 +60,14 @@ class InputBuffers:
                 rec['shm'].close()
                 rec['shm'].unlink()
             rec['shm'] = shared_memory.SharedMemory(create=True, size=need)
-        # memmove releases the GIL so the GUI thread keeps painting output
-        # while the engine uploads multi-megabyte layer frames.
+        # CDLL memmove releases the GIL so the GUI thread keeps painting and
+        # processing input while the engine copies multi-megabyte layer frames.
+        # Keep numpy views pinned for the duration of the unlocked C copy.
         try:
-            _src = np.frombuffer(payload, dtype=np.uint8, count=need).ctypes.data
-            _dst = np.frombuffer(rec['shm'].buf, dtype=np.uint8, count=need).ctypes.data
-            gil_memmove(_dst, _src, need)
+            _src_arr = np.frombuffer(payload, dtype=np.uint8, count=need)
+            _dst_arr = np.frombuffer(rec['shm'].buf, dtype=np.uint8, count=need)
+            gil_memmove(_dst_arr.ctypes.data, _src_arr.ctypes.data, need)
+            del _src_arr, _dst_arr
         except Exception:
             rec['shm'].buf[:need] = payload
         self.version += 1

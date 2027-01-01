@@ -69,6 +69,12 @@ CUE_SERVO_MID_HI = 0.12
 # 真实拖动（seek）判定：新位置**持续一致**这么久就认（与跳多远无关）
 CUE_SEEK_DEBOUNCE = 6.0      # 秒。★ 2026-11-11：原 2.5s 在重复段落里两次野匹配就吸附 ⇒ 画面跳；放长到 6s
 CUE_SEEK_AGREE = 2.0         # 两次候选相差 <= 它 视为同一处
+# 高置信度远跳快确认通道（P8）：仅当连续 >= 4 帧均达到强指纹证据（votes >= 80）、
+# 按 rate 精准外推落在 ±0.5s 内且持续 >= 2.5s 时提前放行跳转；其余场景 100% 沿用 6.0s 防抖。
+CUE_SEEK_FAST_DEBOUNCE = 2.5
+CUE_SEEK_FAST_MIN_VOTES = 80
+CUE_SEEK_FAST_MIN_FRAMES = 4
+CUE_SEEK_FAST_AGREE = 0.5
 # ★★ 2026-10-18：**冷启动宽限期** —— 刚锁定的头 2 秒，锚点还不算数，出现相反位置直接改锚。
 #   理由：此刻没有历史可以保护旧锚；而变速播放票数上不去，等"一致确认"会白等 1.5 秒画面。
 JUMP_YOUNG_SEC = 2.0
@@ -103,8 +109,25 @@ class CuePositionTracker:
         self._miss = 0              # 连续丢票次数
         self._cand = -1             # 候选新歌
         self._cand_n = 0
+        self._far_cand = 0.0
+        self._far_t = 0.0
+        self._far_fast_cand = 0.0
+        self._far_fast_t = None
+        self._far_fast_n = 0
+        self._far_fast_rec_t = None
         self.paused = False
         self.last_status = "lost"
+
+    def _clear_far_fast(self):
+        self._far_fast_cand = 0.0
+        self._far_fast_t = None
+        self._far_fast_n = 0
+        self._far_fast_rec_t = None
+
+    def _clear_far_cand(self):
+        self._far_cand = 0.0
+        self._far_t = 0.0
+        self._clear_far_fast()
 
     # ---------------- 状态查询 ----------------
     def pos_sec_at(self, t_wall):
@@ -158,6 +181,7 @@ class CuePositionTracker:
         self._cand_n = 0
         self._vel = 1.0             # 位置推进速度（速度式伺服；见 feed）
         self._bad_t = 0.0           # 连续"严重不符"的起始时刻（防抖用）
+        self._clear_far_cand()
         self.last_status = "lost"
 
     def set_paused(self, paused):
@@ -173,7 +197,7 @@ class CuePositionTracker:
         self.beat_len = bl if bl > 1e-6 else DEFAULT_BEAT_LEN
 
     # ---------------- 输入 ----------------
-    def feed(self, song_id, offset_sec, votes, t_wall, beat_len=None):
+    def feed(self, song_id, offset_sec, votes=0, t_wall=0.0, beat_len=None, *, rec_t=None):
         """喂一次识别结果，返回 `(status, pos_beats, song_id)`。
 
         status：
@@ -192,6 +216,7 @@ class CuePositionTracker:
         if not ok:
             self._miss += 1
             self._cand, self._cand_n = -1, 0
+            self._clear_far_fast()
             if self.song_id >= 0 and self._miss <= self.hold_n:
                 self.last_status = "hold"
                 # 丢票期间继续按当前速度滑行；速度缓慢回到实测倍率（不长期挂 20% 偏差）
@@ -226,6 +251,7 @@ class CuePositionTracker:
             self._lock_t = float(t_wall)
             self._jump_cand = None
             self._jump_n = 0
+            self._clear_far_cand()
             self.last_status = "ok"
             return self.last_status, self.pos_beats_at(t_wall), self.song_id
 
@@ -264,12 +290,14 @@ class CuePositionTracker:
             _e = abs(_err)
             if _e <= CUE_SERVO_DEAD:
                 self._vel = _r                            # 噪声区：一点不抖
+                self._clear_far_fast()
             elif _e <= CUE_SERVO_SERIOUS:
                 # 中等误差：按比例平滑收敛，钳 ±12%（1 秒误差约 8 秒收干净）
                 _step = _err - (CUE_SERVO_DEAD if _err > 0 else -CUE_SERVO_DEAD)
                 _v = _r * (1.0 + CUE_SERVO_KP * _step)
                 self._vel = max(_r * (1.0 - CUE_SERVO_MID_HI),
                                 min(_r * (1.0 + CUE_SERVO_MID_HI), _v))
+                self._clear_far_fast()
             else:
                 # 远：先看这个「新位置」是不是一直站得住
                 _prev = float(getattr(self, "_far_cand", 0.0) or 0.0)
@@ -281,13 +309,53 @@ class CuePositionTracker:
                     self._far_cand = _new
                     self._far_t = _now
                     _persist = 0.0
-                if _persist >= CUE_SEEK_DEBOUNCE:
+                # 高置信度远跳快确认通道（P8）：连续 >=4 帧强指纹证据（votes >= 80）、
+                # 按 rate 精准外推落在 ±0.5s 内且持续 >= 2.5s 时提前放行跳转。
+                _fast_ready = False
+                if v >= CUE_SEEK_FAST_MIN_VOTES:
+                    _rec_t_val = None
+                    if rec_t is not None:
+                        try:
+                            _rt = float(rec_t)
+                            if _rt > 0.0:
+                                _rec_t_val = _rt
+                        except (TypeError, ValueError):
+                            _rec_t_val = None
+                    _prev_rt = getattr(self, "_far_fast_rec_t", None)
+                    _is_new_rec = (
+                        _rec_t_val is None
+                        or _prev_rt is None
+                        or abs(_rec_t_val - float(_prev_rt)) > 1e-6
+                    )
+                    _fprev = float(getattr(self, "_far_fast_cand", 0.0) or 0.0)
+                    _ft = getattr(self, "_far_fast_t", None)
+                    _fn = int(getattr(self, "_far_fast_n", 0) or 0)
+                    _fpred = (_fprev + (_now - float(_ft)) * _r) if (_ft is not None and _fn > 0) else None
+                    if _fpred is not None and abs(_new - _fpred) <= CUE_SEEK_FAST_AGREE:
+                        if _is_new_rec:
+                            _fn += 1
+                            self._far_fast_n = _fn
+                            if _rec_t_val is not None:
+                                self._far_fast_rec_t = _rec_t_val
+                        _fpersist = _now - float(_ft)
+                    else:
+                        self._far_fast_cand = _new
+                        self._far_fast_t = _now
+                        self._far_fast_n = 1
+                        self._far_fast_rec_t = _rec_t_val
+                        _fn = 1
+                        _fpersist = 0.0
+                    if _fn >= CUE_SEEK_FAST_MIN_FRAMES and _fpersist >= CUE_SEEK_FAST_DEBOUNCE:
+                        _fast_ready = True
+                else:
+                    self._clear_far_fast()
+                if _persist >= CUE_SEEK_DEBOUNCE or _fast_ready:
                     # 站住了 ⇒ 这就是真位置（拖动/跳转）⇒ **跳过去**，速度归位
                     self._vel = _r
                     self._pos_sec = max(0.0, _new)
                     self._last_off = _new
                     self._t_last = _now
-                    self._far_t = 0.0
+                    self._clear_far_cand()
                     self._bad_t = 0.0
                     self.last_status = "ok"
                     return self.last_status, self.pos_beats_at(t_wall), self.song_id
@@ -310,6 +378,7 @@ class CuePositionTracker:
             self._pos_sec = max(0.0, float(offset_sec or 0.0))
             self._t_last = float(t_wall)
             self._cand, self._cand_n = -1, 0
+            self._clear_far_cand()
             self.last_status = "switch"
             return self.last_status, self.pos_beats_at(t_wall), self.song_id
         # 还没确认：保持旧歌（继续按挂钟推进），不切

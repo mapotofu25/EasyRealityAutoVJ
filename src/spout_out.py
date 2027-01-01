@@ -150,8 +150,9 @@ class _FrameClock:
 class SpoutOut:
     """Spout 发送端。`send()` 可在渲染线程安全调用（只拷贝+入队）。"""
 
-    def __init__(self, name="EasyRealityAutoVJ"):
+    def __init__(self, name="EasyRealityAutoVJ", *, in_render_proc=False):
         self.name = str(name or "EasyRealityAutoVJ")
+        self._in_render_proc = bool(in_render_proc)
         self._q = queue.Queue(maxsize=2)
         self._dead = False
         self._thr = None
@@ -373,11 +374,12 @@ class SpoutOut:
             s.setSenderName(self.name)
             # ★ createOpenGL 必须在本线程：GL 上下文线程绑定（实测专用线程可行）
             s.createOpenGL()
-            # Match the renderer's Windows thread priority while the show is
-            # active. No busy wait and no process-wide or realtime priority.
+            # 主进程内保持 NORMAL(0) 防止抢占 GUI 主线程；独立渲染子进程内最多 ABOVE_NORMAL(1)。
             from output_thread_priority import set_current_priority
-            set_current_priority(2)
-            if hasattr(s, "sendTexture") and self.send_fps == 30:
+            set_current_priority(1 if self._in_render_proc else 0)
+            # 解除 30fps 硬编码限制：所有帧率均优先使用 _TextureUpload + sendTexture，
+            # 失败时自动回退 sendImage。
+            if hasattr(s, "sendTexture"):
                 try:
                     upload = _TextureUpload()
                 except (AttributeError, OSError, RuntimeError):

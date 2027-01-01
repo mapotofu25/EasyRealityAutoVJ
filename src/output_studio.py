@@ -255,6 +255,8 @@ class OutputPreview(QWidget):
         #   更新时 setPixmap 一次；父控件只画棋盘格/边框/文字，不再逐帧 QPainter 画图。
         self._card_labels = {}
         self._render_thread = None
+        self._bg_cache = None
+        self._bg_cache_key = None
         self.render_ready.connect(self.update, Qt.QueuedConnection)
 
     # ---------- 数据 ----------
@@ -833,10 +835,39 @@ class OutputPreview(QWidget):
             p.end()
         self._probe_paint(_t0, self.mode)
 
+    def _paint_checker_bg(self, p):
+        """按 (宽, 高, DPR, 主题) 缓存棋盘格背景 QPixmap，避免每帧全画布平铺重算。"""
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        try:
+            dpr = float(self.devicePixelRatioF() or 1.0)
+        except Exception:                                      # noqa: BLE001
+            dpr = 1.0
+        try:
+            tkey = "dark" if str(theme.current()) == "dark" else "light"
+        except Exception:                                      # noqa: BLE001
+            tkey = "light"
+        key = (w, h, round(dpr, 2), tkey)
+        pm = self._bg_cache
+        if pm is None or self._bg_cache_key != key:
+            pw = max(1, int(round(w * dpr)))
+            ph = max(1, int(round(h * dpr)))
+            pm = QPixmap(pw, ph)
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(QColor("#151515"))
+            bp = QPainter(pm)
+            try:
+                bp.drawTiledPixmap(0, 0, w, h, _CheckerTile.pixmap())
+            finally:
+                bp.end()
+            self._bg_cache = pm
+            self._bg_cache_key = key
+        p.drawPixmap(0, 0, pm)
+
     def _paint_off(self, p):
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillRect(self.rect(), QColor("#151515"))
-        p.fillRect(self.rect(), QBrush(_CheckerTile.image()))
+        self._paint_checker_bg(p)
         p.setPen(QColor(200, 200, 200, 220))
         p.setFont(QFont("Microsoft YaHei", 13, QFont.Bold))
         p.drawText(self.rect(), Qt.AlignCenter, "预览已关闭")
@@ -849,8 +880,7 @@ class OutputPreview(QWidget):
         """把整张预览画到 `p`（GUI 只画背景/边框/文字；图片内容由 QLabel 画）。"""
         self._sync_card_labels()
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillRect(self.rect(), QColor("#151515"))
-        p.fillRect(self.rect(), QBrush(_CheckerTile.image()))
+        self._paint_checker_bg(p)
         if self.mode == "single":
             self._paint_single(p)
         else:
@@ -961,20 +991,19 @@ class OutputPreview(QWidget):
         #   不再用 QLabel。现场截图出现“标题条画两遍/卡片错位”，根因是
         #   QLabel 与父控件两套几何/绘制叠加；现在只有一套绘制，彻底不会重复。
         _th = getattr(self, "_paint_thumbs", None) or self.thumbs
-        for s in self._unique_screens():
+        _uniq = self._unique_screens()
+        _is_multi = len(_uniq) >= 2
+        for s in _uniq:
             _t_one = time.perf_counter()
             r = OM._normalize_preview_rect(s.get("preview_rect"))
             if not r:
                 continue
             sr = self._rect_screen(*r)
             content = _th.get(str(s.get("id") or ""))
-            self._paint_frame(p, s, sr, content=content, transparent_center=False)
+            self._paint_frame(p, s, sr, content=content, transparent_center=False,
+                              is_multi=_is_multi)
             _rows.append("%s:%.0f" % (str(s.get("name") or "?")[:10],
                                       (time.perf_counter() - _t_one) * 1000.0))
-            try:
-                time.sleep(0)          # 每张卡让出 GIL，别把引擎/GUI 饿住
-            except Exception:                                  # noqa: BLE001
-                pass
         # 选中框
         s = self._screen(self.selected_id)
         if s is not None:
@@ -1062,7 +1091,7 @@ class OutputPreview(QWidget):
             p.setPen(_dash_pen("#ffffff", 2))
             p.drawRect(sr.adjusted(-2, -2, 2, 2))
 
-    def _paint_frame(self, p, s, sr, content=None, transparent_center=False):
+    def _paint_frame(self, p, s, sr, content=None, transparent_center=False, is_multi=None):
         col = _color(OM.effective_color(self.cfg, s))
         if not transparent_center:
             p.fillRect(sr, QColor("#000000"))
@@ -1080,11 +1109,12 @@ class OutputPreview(QWidget):
                     tgt = QRectF(sr.center().x() - tw / 2, sr.center().y() - th / 2, tw, th)
                     p.save()
                     p.setClipRect(sr)
-                    # ★ 2026-11-30（用户：预览卡糊）：缩略图现在按 `ui.preview.res`
-                    #   以 960 长边生成，卡片把它缩到 ~700px 显示。Qt 默认最近邻
-                    #   缩放会在下采样时丢细节（看起来"糊"），这里开平滑重采样。
-                    #   只对卡片里的这一张图生效，不改变其他绘制路径。
-                    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    # 多屏小卡片关闭昂贵的 CPU SmoothPixmapTransform（缩略图已由 GPU 按目标宽度
+                    # 下采样）；仅在单屏大预览且缩放比明显偏离 1.0 时开启平滑重采样。
+                    _is_multi_cards = (len(self._unique_screens()) >= 2
+                                       if is_multi is None else bool(is_multi))
+                    _smooth = (not _is_multi_cards) and (abs(sc - 1.0) > 0.08)
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, _smooth)
                     # ⚠ 2026-11-10 实测否决：这里曾尝试"预缩放 QPixmap 缓存"，
                     #   结果 paintEvent p95 从 6.0ms 涨到 95ms —— 缩略图内容每帧都变，
                     #   缓存必然 miss，而 `QPixmap.fromImage()` 每次都要走一遍 GPU 上传，
@@ -1455,6 +1485,7 @@ class ScreenSettingsPanel(QWidget):
         self.studio = studio
         self._loading = False
         self.screen = None
+        self._pending_screen = None
         self.setMinimumWidth(300)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(2, 2, 2, 2)
@@ -1562,11 +1593,31 @@ class ScreenSettingsPanel(QWidget):
         lay.addWidget(g5)
         lay.addStretch(1)
 
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if getattr(self, "_pending_screen", None) is not None:
+            self._pending_screen = None
+            try:
+                cfg = self.studio.active_config()
+                if not cfg:
+                    return
+                sid = str(getattr(self.studio, "selected_id", "") or "")
+                s = OM.screen_by_id(cfg, sid) or OM.main_screen(cfg)
+                if s is None:
+                    return
+                self.set_screen(s, cfg, cfg.get("mode", "multi"))
+            except Exception:                                  # noqa: BLE001
+                pass
+
     def set_screen(self, screen, cfg, mode):
-        self._loading = True
         self.screen = screen
         self.cfg = cfg
         self.mode = mode
+        if not self.isVisible():
+            self._pending_screen = (screen, cfg, mode)
+            return
+        self._pending_screen = None
+        self._loading = True
         t = (screen or {}).get("type")
         self.type.setText(OM.TYPE_LABELS.get(t, "-"))
         self.name.setText((screen or {}).get("name") or "")
@@ -2371,8 +2422,18 @@ class OutputStudio(QWidget):
         if not cfg:
             return
         s = OM.screen_by_id(cfg, self.selected_id) or OM.main_screen(cfg)
+        # 多路模式下主预览 panel（位于 perf_stack 第 0 页）与旧单屏 out_win 均不可见，
+        # 卡片只吃缩略图；若无消费者读 _preview_route_id，传 "" 避免把纯 Spout 独立屏
+        # 踢出 direct_only 零拷贝 FBO 路径。只要主预览或 out_win 可见仍正常切换路由。
         try:
-            self.main.engine.set_preview_route(self.selected_id)
+            _need_pv_route = True
+            if str((cfg or {}).get("mode") or "multi") == "multi":
+                _pv = getattr(self.main, "preview_panel", None)
+                _ow = getattr(self.main, "out_win", None)
+                _pv_vis = bool(_pv is not None and _pv.isVisible())
+                _ow_vis = bool(_ow is not None and _ow.isVisible())
+                _need_pv_route = _pv_vis or _ow_vis
+            self.main.engine.set_preview_route(self.selected_id if _need_pv_route else "")
         except Exception:
             pass
         name = ""
@@ -2404,29 +2465,46 @@ class OutputStudio(QWidget):
             self.main.out_win.setWindowTitle(title)
         except Exception:
             pass
-        # 旧输出设置面板右下角名称同步
+        # 旧输出设置面板右下角名称同步：多屏多路模式下 output_panel 已绑定到当前选中屏，
+        # 不再回写主屏名/勾选态以免覆写选屏状态。
         try:
             op = getattr(self.main, "output_panel", None)
-            if op is not None:
+            _bound_multi = bool(
+                cfg.get("mode") == "multi"
+                and getattr(op, "_screen", None) is not None
+                and self.main._multi_ui_active()
+            )
+            if op is not None and not _bound_multi:
                 if cfg.get("mode") == "multi":
-                    op.lbl_spout_name.setText(old_name or "-")
+                    if op.lbl_spout_name.text() != (old_name or "-"):
+                        op.lbl_spout_name.setText(old_name or "-")
                     comp = str(os.environ.get("COMPUTERNAME") or "")
-                    op.lbl_ndi_name.setText(("%s (%s)" % (comp, old_name)) if comp else old_name)
+                    _ndi_txt = ("%s (%s)" % (comp, old_name)) if comp else old_name
+                    if op.lbl_ndi_name.text() != _ndi_txt:
+                        op.lbl_ndi_name.setText(_ndi_txt)
                 else:
-                    op.lbl_spout_name.setText(str(cfg.get("spout_name") or "EasyRealityAutoVJ"))
+                    _sp_txt = str(cfg.get("spout_name") or "EasyRealityAutoVJ")
+                    if op.lbl_spout_name.text() != _sp_txt:
+                        op.lbl_spout_name.setText(_sp_txt)
                     _n = str(cfg.get("ndi_name") or "EasyRealityAutoVJ")
                     _comp = str(os.environ.get("COMPUTERNAME") or "")
-                    op.lbl_ndi_name.setText(("%s (%s)" % (_comp, _n)) if _comp else _n)
+                    _ndi_txt = ("%s (%s)" % (_comp, _n)) if _comp else _n
+                    if op.lbl_ndi_name.text() != _ndi_txt:
+                        op.lbl_ndi_name.setText(_ndi_txt)
                 # 旧输出设置面板的 Spout/NDI 勾选同步到主屏幕（避免两处显示不一致）
                 try:
                     main_s = OM.main_screen(cfg)
                     if main_s is not None:
-                        op.chk_spout.blockSignals(True)
-                        op.chk_spout.setChecked(bool(main_s.get("spout")))
-                        op.chk_spout.blockSignals(False)
-                        op.chk_ndi.blockSignals(True)
-                        op.chk_ndi.setChecked(bool(main_s.get("ndi")))
-                        op.chk_ndi.blockSignals(False)
+                        _sp_on = bool(main_s.get("spout"))
+                        if op.chk_spout.isChecked() != _sp_on:
+                            op.chk_spout.blockSignals(True)
+                            op.chk_spout.setChecked(_sp_on)
+                            op.chk_spout.blockSignals(False)
+                        _nd_on = bool(main_s.get("ndi"))
+                        if op.chk_ndi.isChecked() != _nd_on:
+                            op.chk_ndi.blockSignals(True)
+                            op.chk_ndi.setChecked(_nd_on)
+                            op.chk_ndi.blockSignals(False)
                 except Exception:
                     pass
         except Exception:
@@ -2488,12 +2566,8 @@ class OutputStudio(QWidget):
         #   （或不写），界面看起来“多屏输出没有窗口模式”。refresh_all 里已有同样的
         #   绑定逻辑，但 select_screen 不走 refresh_all，必须在这里补一次。
         try:
-            if str((cfg or {}).get("mode") or "multi") == "multi":
-                self.main.output_panel.set_screen(s)
-            else:
-                self.main.output_panel.set_screen(None)
-            self.main.output_panel.set_mode(
-                "single" if str((cfg or {}).get("mode")) == "single" else "multi")
+            _m = "single" if str((cfg or {}).get("mode") or "multi") == "single" else "multi"
+            self.main.output_panel.set_screen(s if _m == "multi" else None, mode=_m)
         except Exception:                                      # noqa: BLE001
             pass
         self._refresh_screen_badge(cfg)
@@ -2505,8 +2579,10 @@ class OutputStudio(QWidget):
         for i in range(self.cards_layout.count()):
             w = self.cards_layout.itemAt(i).widget()
             if isinstance(w, ScreenCard):
-                w.set_selected(w.screen.get("id") == self.selected_id)
-                w.update()
+                _want_sel = (w.screen.get("id") == self.selected_id)
+                if bool(w.property("selected")) != _want_sel:
+                    w.set_selected(_want_sel)
+                    w.update()
 
     def on_frame(self):
         """引擎出新帧时刷新输出页预览。
@@ -2570,7 +2646,16 @@ class OutputStudio(QWidget):
             #   硬压到 15fps；而判断用的是 `self.screens`（OutputStudio 没有这个属性），
             #   异常被吞掉 ⇒ 这段其实**从未生效**。现在直接删除硬上限，完全按
             #   `ui.preview.fps`（默认 30/60）走；要限速由用户设置控制。
-            interval = 0.0 if fps >= 29.0 else 1.0 / max(1.0, fps)
+            # 多屏模式（>=2 屏）自适应卡片预览帧率上限：2 屏 20fps、3+ 屏 15fps，
+            # 可被用户更低的 ui.preview.fps 进一步降低；外部输出端保持 30/60fps 全速。
+            _cfg_now = self.active_config() or {}
+            _n_screens = len(_cfg_now.get("screens") or ())
+            if str(_cfg_now.get("mode") or "multi") == "multi" and _n_screens >= 2:
+                _multi_cap = 15.0 if _n_screens >= 3 else 20.0
+                _eff_fps = min(fps, _multi_cap)
+                interval = (1.0 / max(1.0, _eff_fps)) * 0.85
+            else:
+                interval = 0.0 if fps >= 29.0 else 1.0 / max(1.0, fps)
             # ★ 2026-11-30（用户：多屏预览卡卡）：以前演出运行中这里把 interval
             #   硬压到 1/15s（"小卡片只是配置监看"）。但那让用户设的 30fps 失效，
             #   卡片看起来就是"顿"。生成侧已由引擎按 `ui.preview.fps` 独立限流，

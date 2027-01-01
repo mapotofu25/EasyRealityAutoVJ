@@ -113,10 +113,17 @@ class _ShmImages:
                                desc['display_w'], desc['display_h'],
                                desc['source_alpha'], desc.get('crop'), desc.get('flatten', False))
             if desc.get('kind') == 'nv12':
-                need = w * h * 3 // 2
+                nv12_size = w * h * 3 // 2
+                has_alpha = bool(desc.get('has_alpha', False))
+                need = nv12_size + (w * h if has_alpha else 0)
                 shm = self._shm(name, need)
-                return Nv12Frame(desc['source'], desc['seq'], w, h, shm.buf[:need],
-                                 desc['full_range'], desc.get('crop'))
+                mv = memoryview(shm.buf)
+                alpha_buf = mv[nv12_size:need] if has_alpha else None
+                return Nv12Frame(desc['source'], desc['seq'], w, h, mv[:nv12_size],
+                                 desc['full_range'], desc.get('crop'),
+                                 ycocg=bool(desc.get('ycocg', False)),
+                                 alpha=alpha_buf,
+                                 flatten=bool(desc.get('flatten', False)))
             shm = self._shm(name, need)
             mv = memoryview(shm.buf)[:need]
             img = QImage(mv, w, h, w * 4,
@@ -319,7 +326,7 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
     protect_console()
     try:
         from output_thread_priority import set_current_priority
-        set_current_priority(2)
+        set_current_priority(1)
         # Only resize UI previews in this process. A per-screen OpenCV
         # worker pool competes with the other screens on every preview.
         cv2.setNumThreads(1)
@@ -330,6 +337,8 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
     images = _ShmImages()
     sinks = {}
     spouts = {}
+    spout_direct_failed = set()
+    direct_spout_enabled = str(os.environ.get("AUTOVJ_SPOUT_DIRECT", "1")).strip() != "0"
     stage = None
     native_mon = None
     last_log = 0.0
@@ -412,38 +421,77 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
                      " window=%s fb=%s"
                      % (disp >= 0, disp, int(stage._w), int(stage._h),
                         _wsz, _fsz))
-            # Spout/NDI 由**引擎进程**里已验证的 SpoutOut/NDIOutput 发送；
-            # 本进程只把成品帧写进共享内存，避免在 GLFW 上下文旁再建 Spout GL。
-            # 每屏进程只负责自己这一路：SpoutOut 线程和 GLFW 上下文各自独立。
-            active_spouts = {str(sc.get("sid") or "") for sc in screens if sc.get("spout")}
-            for stale_sid in set(spouts) - active_spouts:
-                spouts.pop(stale_sid).close()
+            # 纯 Spout 屏（无 CPU sink 回传且未降级）优先走同 GL 上下文 FBO 零拷贝直出
+            # （sendFbo），零回读、零二次上传；若需要 sink 或直出失败/连续超时，则无缝切回
+            # 独立异步 SpoutOut 线程。
+            direct_targets = {}
+            async_spouts = {}
             for sc in screens:
                 sid = str(sc.get("sid") or "")
                 nm = str(sc.get("spout") or "").strip()
-                if nm:
-                    sp = spouts.get(sid)
-                    if sp is None or sp.name != nm:
-                        if sp is not None:
-                            try:
-                                sp.close()
-                            except Exception:                  # noqa: BLE001
-                                pass
+                if not nm:
+                    spout_direct_failed.discard(sid)
+                    continue
+                use_direct = bool(
+                    direct_spout_enabled
+                    and not sc.get("sink")
+                    and sid not in spout_direct_failed
+                    and not stage.spout_direct_failed(sid))
+                if use_direct:
+                    direct_targets[sid] = nm
+                else:
+                    async_spouts[sid] = nm
+            mapping = job.get("mapping")
+            if isinstance(mapping, dict):
+                msid = str(mapping.get("sid") or "__combined__")
+                mnm = str(mapping.get("spout") or "").strip()
+                if mnm:
+                    use_m_direct = bool(
+                        direct_spout_enabled
+                        and not mapping.get("sink")
+                        and msid not in spout_direct_failed
+                        and not stage.spout_direct_failed(msid))
+                    if use_m_direct:
+                        direct_targets[msid] = mnm
+                    else:
+                        async_spouts[msid] = mnm
+                else:
+                    spout_direct_failed.discard(msid)
+            stage.set_spout_targets(direct_targets)
+            for stale_sid in set(spouts) - set(async_spouts):
+                spouts.pop(stale_sid).close()
+            for sid, nm in async_spouts.items():
+                sp = spouts.get(sid)
+                if sp is None or sp.name != nm:
+                    if sp is not None:
                         try:
-                            from spout_out import SpoutOut
-                            spouts[sid] = SpoutOut(nm)
-                            _log(log_path, "SpoutOut 就绪 %s -> %s" % (sid, nm))
-                        except Exception as e:                 # noqa: BLE001
-                            _log(log_path, "SpoutOut 创建失败 %s：%s" % (nm, e))
+                            sp.close()
+                        except Exception:                      # noqa: BLE001
+                            pass
+                    try:
+                        from spout_out import SpoutOut
+                        spouts[sid] = SpoutOut(nm, in_render_proc=True)
+                        _log(log_path, "SpoutOut 就绪 %s -> %s" % (sid, nm))
+                    except Exception as e:                     # noqa: BLE001
+                        _log(log_path, "SpoutOut 创建失败 %s：%s" % (nm, e))
             t_all = time.perf_counter()
             _prof_rows = []
+            _job_bc_slots = set()
+            _job_nv12_slots = set()
             for sc in screens:
                 sid = str(sc.get("sid") or "")
+                nm = str(sc.get("spout") or "").strip()
+                use_direct = sid in direct_targets
                 layers = []
                 for lay in (sc.get("layers") or []):
                     img = images.get(lay)
                     if img is None:
                         continue
+                    slot_id = str(lay.get("slot") or ("L:%d" % id(img)))
+                    if isinstance(img, BcFrame):
+                        _job_bc_slots.add(slot_id)
+                    elif isinstance(img, Nv12Frame):
+                        _job_nv12_slots.add(slot_id)
                     d = dict(lay)
                     d["img"] = img
                     layers.append(d)
@@ -452,9 +500,10 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
                 _ow, _oh = int(sc.get("out_w") or _sw), int(sc.get("out_h") or _sh)
                 if sid not in logged_scene:
                     logged_scene.add(sid)
-                    _log(log_path, "scene %s %dx%d -> %dx%d display=%s spout=%s"
+                    _log(log_path, "scene %s %dx%d -> %dx%d display=%s spout=%s direct=%s"
                          % (sid, _sw, _sh, _ow, _oh, bool(sc.get("display")),
-                            str(sc.get("spout") or "")))
+                            nm, use_direct))
+                _send_fps = int(sc.get("send_fps") or 0)
                 scene = {"sid": sid,
                          "w": _sw,
                          "h": _sh,
@@ -463,32 +512,42 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
                          "alpha": bool(sc.get("alpha")),
                          "flash": int(sc.get("flash") or 0),
                          "display": bool(sc.get("display")),
-                         "spout": False,
-                         # Only continuous 30 Hz Spout jobs can tolerate a
-                         # one-frame pipeline. One-shot capture stays synchronous.
-                         "pipeline": (sc.get("pipeline") if sc.get("send_fps") == 30
-                                      and not sc.get("ndi") and len(screens) == 1 else None),
+                         "spout": use_direct,
+                         # 30fps 与 60fps（>=24）在异步回读路径均启用按 sid 隔离的 PBO 流水线。
+                         "pipeline": (sc.get("pipeline")
+                                      if (not use_direct and _send_fps >= 24
+                                          and not sc.get("ndi"))
+                                      else None),
                          "blackout": bool(sc.get("blackout")),
                          "layers": layers, "lut": lut,
                          "lut_gray": bool(sc.get("lut_gray")),
                          "postfx": sc.get("postfx")}
-                # Native display consumes the FBO directly. Only CPU consumers
-                # need a full output frame; interface previews read a small FBO.
-                readback = bool(sc.get("spout") or sc.get("sink"))
+                # Native display and direct FBO Spout consume the FBO directly.
+                # Only async Spout or CPU sinks require full output readback.
+                need_async_spout = bool(nm and not use_direct)
+                readback = bool(need_async_spout or sc.get("sink"))
                 _tc0 = time.perf_counter()
-                _raw_sink = bool(readback and sc.get("sink") and not sc.get("spout"))
+                _raw_sink = bool(readback and sc.get("sink") and not need_async_spout)
                 slot = _sink_target(sinks, sc["sink"], _ow, _oh) if _raw_sink else None
                 try:
                     if slot is None:
-                        out = stage.compose(scene, readback=readback, raw=_raw_sink)
+                        out = stage.compose(scene, readback=readback, raw=_raw_sink,
+                                            prune_textures=False)
                     else:
-                        out = stage.compose(scene, readback=True, raw=True, read_target=slot[0])
+                        out = stage.compose(scene, readback=True, raw=True,
+                                            read_target=slot[0], prune_textures=False)
                 except TypeError:
                     out = stage.compose(scene, readback=readback)
                 except Exception as e:                         # noqa: BLE001
                     _log(log_path, "compose 异常 %s：%s\n%s"
                          % (sid, e, traceback.format_exc()[-800:]))
                     out = None
+                if use_direct and stage.spout_direct_failed(sid):
+                    spout_direct_failed.add(sid)
+                    direct_targets.pop(sid, None)
+                    stage.set_spout_targets(direct_targets)
+                    _log(log_path, "Spout 直出失败/阻塞，自动切回异步 SpoutOut sid=%s name=%s err=%s"
+                         % (sid, nm, getattr(stage, "_spout_err", "")))
                 if out is not None:
                     if isinstance(out, tuple):
                         if slot is not None and out[0] is slot[0]:
@@ -537,6 +596,61 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
                     if small is not None:
                         _preview_write(preview, preview_seq, small)
                 out = slot = None
+            if hasattr(stage, "retain_texture_slots"):
+                stage.retain_texture_slots(_job_bc_slots, _job_nv12_slots)
+            if isinstance(mapping, dict) and stage.available:
+                msid = str(mapping.get("sid") or "__combined__")
+                mnm = str(mapping.get("spout") or "").strip()
+                use_m_direct = msid in direct_targets
+                mw = int(mapping.get("w") or 1920)
+                mh = int(mapping.get("h") or 1080)
+                need_m_async_spout = bool(mnm and not use_m_direct)
+                m_readback = bool(need_m_async_spout or mapping.get("sink"))
+                m_raw = bool(m_readback and mapping.get("sink") and not need_m_async_spout)
+                m_slot = _sink_target(sinks, mapping["sink"], mw, mh) if m_raw else None
+                m_fps = int(mapping.get("send_fps") or 0)
+                m_desc = {
+                    "sid": msid, "w": mw, "h": mh,
+                    "alpha": bool(mapping.get("alpha")),
+                    "display": bool(mapping.get("display")),
+                    "spout": use_m_direct,
+                    "pipeline": (mapping.get("pipeline")
+                                 if (not use_m_direct and m_fps >= 24
+                                     and not mapping.get("ndi"))
+                                 else None),
+                    "items": mapping.get("items") or [],
+                }
+                if m_slot is None:
+                    m_out = stage.compose_mapping(m_desc, readback=m_readback, raw=m_raw)
+                else:
+                    m_out = stage.compose_mapping(
+                        m_desc, readback=True, raw=True, read_target=m_slot[0])
+                if use_m_direct and stage.spout_direct_failed(msid):
+                    spout_direct_failed.add(msid)
+                    direct_targets.pop(msid, None)
+                    stage.set_spout_targets(direct_targets)
+                if m_out is not None:
+                    if isinstance(m_out, tuple):
+                        if m_slot is not None and m_out[0] is m_slot[0]:
+                            struct.pack_into("<q", m_slot[1].buf, 8, m_slot[3])
+                            struct.pack_into("<q", m_slot[1].buf, 0, m_slot[2])
+                        else:
+                            _sink_write_raw(sinks, mapping.get("sink"), m_out[0])
+                    else:
+                        sp = spouts.get(msid)
+                        if sp is not None:
+                            try:
+                                sp.send_fps = mapping.get("send_fps")
+                                sp.send_image(m_out)
+                            except Exception as e:             # noqa: BLE001
+                                _log(log_path, "SpoutOut Mapping 发送失败：%s" % e)
+                        if mapping.get("sink"):
+                            _sink_write(sinks, mapping.get("sink"), m_out)
+                if mapping.get("preview"):
+                    small = _preview_image(stage, m_out, _PREVIEW_W, _PREVIEW_H)
+                    if small is not None:
+                        _preview_write(preview, preview_seq, small)
+                m_out = m_slot = None
             if os.environ.get("AUTOVJ_RENDER_PROFILE"):
                 try:
                     with open(storage_join(str(data_root()), "render_prof.log"), "a", encoding="utf-8") as _pf:
@@ -554,6 +668,11 @@ def render_main(job_q, preview_name, preview_seq, log_path, acknowledgements=Non
                 last_log = now_l
                 st = stage.stats() if stage is not None else {}
                 _sp = []
+                for _sid in direct_targets:
+                    try:
+                        _sp.append("%s:direct=%d" % (_sid[:6], stage.spout_sent_count(_sid)))
+                    except Exception:                      # noqa: BLE001
+                        pass
                 for _sid, _spout in spouts.items():
                     try:
                         _sp.append("%s:send=%d/err=%s"

@@ -32,6 +32,15 @@ try:
 except Exception:                                              # noqa: BLE001
     pass
 
+# 调高分代 GC 阈值，显著减少 60fps 多屏高频临时场景字典分配导致的 80ms+ gen2 停顿；
+# 设环境变量 AUTOVJ_GC_DEFAULT=1 可恢复 Python 默认阈值。
+if str(os.environ.get("AUTOVJ_GC_DEFAULT", "")).strip() != "1":
+    try:
+        import gc
+        gc.set_threshold(50000, 20, 20)
+    except Exception:                                          # noqa: BLE001
+        pass
+
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtGui import QFont
 from PySide6.QtCore import Qt, QLockFile

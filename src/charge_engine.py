@@ -78,8 +78,15 @@ class ChargeBarEngine:
     #   白噪实测：单拍 ≤4 票、3 秒累计 ≤30；真歌单拍 30~260、3 秒累计 200+。
     SWITCH_WINDOW_SEC = 4.0   # 证据窗口（秒）
     SWITCH_TOTAL_VOTES = 60   # 窗口内同一新歌累计票数门槛（白噪≤30，真歌实测 78~300）
-    SWITCH_MIN_TICKS = 2      # 至少 2 个 tick 支持（防单帧偶发）
+    SWITCH_MIN_TICKS = 2      # 至少 2 个独立时间桶支持（防单帧/高刷重叠窗刷票）
     SWITCH_MIN_PEAK = 15      # 单拍峰值门槛（白噪峰值≤4）
+    # ★ 识别循环提速至 ~0.35s/拍后，相邻窗 92% 重叠；按时间分桶防同一簇噪声连刷 10 拍
+    SWITCH_EVIDENCE_INTERVAL_SEC = 1.2   # 非强票滑窗计票最小间隔（秒）
+    SWITCH_STRONG_INTERVAL_SEC = 0.5     # 强票（≥STRONG_VOTES）快速切歌最小间隔（秒）
+    LEAK_INTERVAL_SEC = 1.0              # 漏电最小间隔（秒）：最多每秒漏 1 格
+    CHARGE_MIN_INTERVAL_SEC = 0.8        # 非强票候选两次有效充电的最小间隔（秒）
+    MIN_CONFIRM_SPAN_SEC = 1.5           # 非强票（<40）确认所需的最小时间跨度（秒）
+    FIRST_TRACK_STRONG_SPAN_SEC = 1.0    # 首曲中强票（40~59）二次确认时间跨度（秒）
     REANCHOR_HITS = 3       # 候选连续 3 拍偏移漂移 → 重锚
     OFFSET_TOL_SEC = 0.35   # 候选只收锁定偏移 ±0.35s 内的票
     FIRST_TRACK_HITS = 2    # 空槽首曲最少充电拍数（跨时间复核门）
@@ -103,6 +110,7 @@ class ChargeBarEngine:
         self.cur_bar = 0
         self.slot_filled = False        # 漏电时代：已有歌进槽
         self.no_match_since = None      # 连续零指纹票的起始时刻（None=最近有票）
+        self._last_leak_t = None        # 上次漏电时刻（按时间而非按高刷拍数漏电）
         self.clear_candidate()
         self.break_count = 0
 
@@ -116,18 +124,23 @@ class ChargeBarEngine:
         self.non_coh_streak = 0
         self.cand_hits = 0
         self.cand_first_charge_sec = -1.0
+        self.cand_last_charge_t = None  # ★ 上次计入 cand_hits 的时刻（防重叠窗连刷）
         self.cand_last_delta = None    # 上一拍对齐差（delta 推进连续性校验用）
         self.cand_last_t = None        # ★ 上一拍的**实际时刻**：推进判据按真实经过时间算
-        self.cand_strong = False
+        self.cand_strong = False      # ★ 本候选是否拿到过"压倒性票数"（≥STRONG_VOTES）
         self.strong_streak = 0        # ★ 不同歌连续拿到 ≥STRONG_VOTES 的拍数
-        self._ev = []                 # ★ 换歌证据：(t, sid, votes)，滑动窗口用
-        self.strong_streak = 0        # ★ 不同歌连续拿到 ≥STRONG_VOTES 的拍数       # ★ 本候选是否拿到过"压倒性票数"（≥STRONG_VOTES）
+        self._ev = []                 # ★ 换歌证据：[bucket_t, sid, max_votes]，按时间分桶
 
     # ---- 内部 ----
-    def _leak_bars(self):
-        # 空槽期（首曲/无信号回待机后）不漏电；进槽后每拍漏两条
+    def _leak_bars(self, now_sec=None):
+        # 空槽期（首曲/无信号回待机后）不漏电；进槽后按真实时间节流漏电（≤1 格/秒）
         if not self.slot_filled:
             return
+        if now_sec is not None:
+            if (self._last_leak_t is not None
+                    and (now_sec - self._last_leak_t) < self.LEAK_INTERVAL_SEC):
+                return
+            self._last_leak_t = now_sec
         self.cur_bar = max(0, self.cur_bar - self.BAR_LEAK)
         self.cand_bar = max(0, self.cand_bar - self.BAR_LEAK)
 
@@ -146,6 +159,7 @@ class ChargeBarEngine:
         self.current_song_id = int(sid)
         self.cur_bar = self.BAR_CAP
         self.slot_filled = True
+        self._last_leak_t = float(now_sec)
         self.cand_anchor = float(off)
         self.cand_anchor_t = float(now_sec)
         self.cand_last_delta = float(off)
@@ -161,11 +175,18 @@ class ChargeBarEngine:
         out.offset_sec = float(off)
         return out
 
-    def _charge_candidate(self, votes, now_sec):
+    def _charge_candidate(self, votes, now_sec, *, force=False):
         if self.cand_first_charge_sec < 0.0:
             self.cand_first_charge_sec = now_sec
-        self.cand_hits += 1
-        self.cand_bar = min(self.BAR_CAP, self.cand_bar + votes)
+        _can_count = (
+            force
+            or self.cand_last_charge_t is None
+            or (now_sec - self.cand_last_charge_t) >= self.CHARGE_MIN_INTERVAL_SEC
+        )
+        if _can_count:
+            self.cand_hits += 1
+            self.cand_last_charge_t = now_sec
+            self.cand_bar = min(self.BAR_CAP, self.cand_bar + votes)
         if votes >= self.STRONG_VOTES:
             self.cand_strong = True
         self.cand_hold_until = now_sec + self.HOLD_SEC
@@ -180,8 +201,8 @@ class ChargeBarEngine:
         if self.tentative_song_id >= 0:
             self.cand_age_ticks += 1
 
-        # 1) 漏电时代每拍先漏电
-        self._leak_bars()
+        # 1) 漏电时代按真实时间节流漏电
+        self._leak_bars(now_sec)
 
         # 1.5) 持续无「有效票」→ 对应的歌已不在播放，退场不再强行保持。
         #     「有效票」= 达到入场门槛的票。指纹库 hash 量大，任何音频都会撞出 1~3 票噪声，
@@ -207,7 +228,9 @@ class ChargeBarEngine:
         if admitted and r.song_id == self.current_song_id:
             self.cur_bar = min(self.BAR_CAP, self.cur_bar + r.aligned_votes)
 
-        slot_open = (self.current_song_id < 0 or self.cur_bar < self.BAR_CAP)
+        # 已锁歌时需连续漏电 ≥4 格（约 4 秒无旧歌票）才允许弱票候选直接换槽；
+        # 真歌强票/中强票仍可通过上方滑窗 _do_switch 在 0.5~1.5s 内快速切换。
+        slot_open = (self.current_song_id < 0 or self.cur_bar <= self.BAR_CAP - 4)
 
         # 3) 候选（挑战者 / 空槽期第一首）
         if not admitted:
@@ -216,13 +239,26 @@ class ChargeBarEngine:
             self.break_count = 0
             self._age_candidate(now_sec)
         else:
-            # ★★ 换歌判定：**滑动窗口累计证据**（对单帧噪声免疫）
-            #   窗口 3s 内同一「非当前歌」累计 ≥120 票、≥2 个 tick、单拍峰值 ≥30 ⇒ 换歌。
-            #   实测：真歌 3 秒累计 200+；白噪累计 ≤30，不会被误判。
+            # ★★ 换歌判定：**按时间分桶的滑动窗口累计证据**（对单帧噪声与高刷重叠窗免疫）
+            #   0.35s/拍时相邻窗重叠 92%，同曲在时间桶间隔内合并取最高票，避免单簇假对齐连刷 10 拍。
             if self.current_song_id >= 0 and r.song_id != self.current_song_id:
-                self._ev.append((now_sec, int(r.song_id), int(r.aligned_votes)))
+                _ev_sid = int(r.song_id)
+                _ev_v = int(r.aligned_votes)
                 self._ev = [e for e in self._ev
                             if now_sec - e[0] <= self.SWITCH_WINDOW_SEC]
+                _min_gap = (self.SWITCH_STRONG_INTERVAL_SEC
+                            if _ev_v >= self.STRONG_VOTES
+                            else self.SWITCH_EVIDENCE_INTERVAL_SEC)
+                _merged = False
+                for _e in reversed(self._ev):
+                    if _e[1] == _ev_sid:
+                        if (now_sec - _e[0]) < _min_gap:
+                            if _ev_v > _e[2]:
+                                _e[2] = _ev_v
+                            _merged = True
+                        break
+                if not _merged:
+                    self._ev.append([now_sec, _ev_sid, _ev_v])
                 _agg = {}
                 for _t, _s, _v in self._ev:
                     _a = _agg.setdefault(_s, [0, 0, 0])
@@ -255,6 +291,7 @@ class ChargeBarEngine:
                     self.non_coh_streak = 0
                     self.cand_hits = 0
                     self.cand_first_charge_sec = -1.0
+                    self.cand_last_charge_t = None
                     self.cand_last_delta = None
                     self.cand_last_t = None
             else:
@@ -279,34 +316,29 @@ class ChargeBarEngine:
                     advancing = False
                 else:
                     dt = float(now_sec) - float(last_t)
-                    if dt <= 0.0:
+                    if dt <= 0.0 or dt > 4.5:
                         advancing = False
                     else:
-                        advancing = abs((r.offset_sec - last_d) - dt) <= 0.25
+                        # 兼容 DJ ±25% 变速（在 0.8~1.5s 间隔下不误杀 0.80×/1.20× 真曲）
+                        _adv_tol = max(0.25, min(0.8, 0.25 * dt + 0.15))
+                        _doff = r.offset_sec - last_d
+                        advancing = (_doff > 0.0 and abs(_doff - dt) <= _adv_tol)
                 if self.cand_bar == 0 or self.cand_anchor < 0.0:
                     self.cand_anchor = r.offset_sec
                     self.cand_anchor_t = now_sec
                     self.non_coh_streak = 0
-                # ★ 2026-11-11（用户：听歌识曲失效，超过 5 秒认不出）：
-                #   现场 `[R]` 日志里正确歌 `raw=60~81 / ptot=331 / hit=95%`，
-                #   `fp_lock_gate` 已按 warp 放行；但这一窗常常来自 9s 长窗，
-                #   `offset` 一次跳 9~12s，`advancing` 判据过不了 ⇒ 永远不充电；
-                #   而长窗间隔 > HOLD_SEC(6s)，候选每次都被清掉 ⇒ 永不确认。
-                #   `STRONG_VOTES=60` 本来就是“压倒性证据”档（真歌 57~247，
-                #   误匹配 ≤61），强票窗口不应再被 delta 连续性一票否决。
-                _strong_match = (r.aligned_votes >= self.STRONG_VOTES
-                                 or (self.current_song_id < 0
-                                     and r.aligned_votes >= self.FIRST_TRACK_STRONG_VOTES))
-                chargeable = ((advancing or _strong_match)
+                # ★ 强票直通严格限定 ≥ STRONG_VOTES(60)；首曲中强票(40~59)允许首拍记一充，
+                #   但仍须跨时间二次印证（≥1.0s），杜绝单帧 9s 长窗/偶发噪声误锁。
+                _strong_match = (r.aligned_votes >= self.STRONG_VOTES)
+                _first_mid_strong = (self.current_song_id < 0
+                                     and r.aligned_votes >= self.FIRST_TRACK_STRONG_VOTES)
+                chargeable = ((advancing or _strong_match or (_first_mid_strong and self.cand_hits == 0))
                               and r.aligned_votes >= self.CONFIRM_VOTES)
-                # ★★ 2026-10-19：**必须按'期望位置'判连续性**。
-                #   旧写法拿绝对偏移与锚点比，而窗口每拍前进 0.4~0.5s ⇒
-                #   必然超出 ±0.35s ⇒ 每拍都判'不连续' ⇒ 只能每 3 拍重锚时才充一次电
-                #   ⇒ 确认被拖到 3~20 秒（真机实测的主要根因）。
-                #   改为与'锚点+经过时间'比较：真匹配差值≈0，跳变/换歌仍然超差。
-                _pred = self.cand_anchor + max(0.0, now_sec - max(self.cand_anchor_t, 0.0)) \
-                    if self.cand_anchor_t >= 0.0 else self.cand_anchor
-                coherent = abs(r.offset_sec - _pred) <= self.OFFSET_TOL_SEC
+                _anchor_dt = max(0.0, now_sec - max(self.cand_anchor_t, 0.0)) \
+                    if self.cand_anchor_t >= 0.0 else 0.0
+                _pred = self.cand_anchor + _anchor_dt if self.cand_anchor_t >= 0.0 else self.cand_anchor
+                _coh_tol = max(self.OFFSET_TOL_SEC, min(1.2, 0.25 * _anchor_dt + 0.15))
+                coherent = abs(r.offset_sec - _pred) <= _coh_tol
                 # 强票窗口允许直接重锚并充电（长窗 offset 本来就会跳一个窗长）
                 if _strong_match:
                     self.cand_anchor = r.offset_sec
@@ -315,7 +347,7 @@ class ChargeBarEngine:
                 if coherent or _strong_match:
                     self.non_coh_streak = 0
                     if chargeable:
-                        self._charge_candidate(r.aligned_votes, now_sec)
+                        self._charge_candidate(r.aligned_votes, now_sec, force=_strong_match)
                 else:
                     # 偏移漂移：连续 REANCHOR_HITS 拍就重锚（不清零已充电量）；
                     # 重锚同样必须推进连续+高票才充电——否则假匹配每 3 拍白拿一充
@@ -325,20 +357,35 @@ class ChargeBarEngine:
                         self.cand_anchor_t = now_sec
                         self.non_coh_streak = 0
                         if chargeable:
-                            self._charge_candidate(r.aligned_votes, now_sec)
+                            self._charge_candidate(r.aligned_votes, now_sec, force=_strong_match)
                     else:
                         self._age_candidate(now_sec)
 
-        # 4) 换槽：候选充满，且槽位为空 或 槽内歌已不满格
+        # 4) 换槽：候选充满，且槽位为空 或 槽内歌已明显漏电
         bar_full = (self.tentative_song_id >= 0 and self.cand_bar >= self.BAR_CAP)
-        first_track_gate = True
+        _cand_span = (now_sec - self.cand_first_charge_sec) if self.cand_first_charge_sec >= 0.0 else 0.0
         if bar_full and not self.slot_filled:
-            # ★ 2026-11-11（用户：以前 5 秒内能认出）：强票窗口（≥STRONG_VOTES）
-            #   一次就够。以前空槽必须等 2 次候选充电；现在正确歌常常只从 9s
-            #   长窗每 ~12s 来一次，等第二击就超过 5 秒（现场正是这样）。
-            first_track_gate = (self.cand_hits >= self.FIRST_TRACK_HITS
-                                or (self.current_song_id < 0
-                                    and r.aligned_votes >= self.FIRST_TRACK_STRONG_VOTES))
+            # 空槽首曲：压倒性真歌强票（≥STRONG_VOTES=60）一拍直通；
+            # 中强票（40~59）需跨 ≥1.0s 二次印证；弱票（<40）需跨 ≥1.5s 二次印证。
+            first_track_gate = (
+                self.cand_strong
+                or (r.aligned_votes >= self.FIRST_TRACK_STRONG_VOTES
+                    and self.cand_hits >= self.FIRST_TRACK_HITS
+                    and _cand_span >= self.FIRST_TRACK_STRONG_SPAN_SEC)
+                or (self.cand_hits >= self.FIRST_TRACK_HITS
+                    and _cand_span >= self.MIN_CONFIRM_SPAN_SEC)
+            )
+        elif bar_full and self.slot_filled:
+            # 已锁歌换槽：禁止单拍抢槽；强票需 ≥2 拍跨 ≥0.5s，非强票需 ≥2 拍跨 ≥1.5s
+            first_track_gate = (
+                (self.cand_strong
+                 and self.cand_hits >= self.FIRST_TRACK_HITS
+                 and _cand_span >= self.SWITCH_STRONG_INTERVAL_SEC)
+                or (self.cand_hits >= self.FIRST_TRACK_HITS
+                    and _cand_span >= self.MIN_CONFIRM_SPAN_SEC)
+            )
+        else:
+            first_track_gate = True
 
         # ★ 2026-10-19：旧歌电量满格时 slot_open=False，新歌要等它每秒漏 1 格（10 格≈4s）。
         #   但若新候选拿到过 ≥STRONG_VOTES 的压倒性票数（真歌 100+，白噪 ≤4），
@@ -349,6 +396,7 @@ class ChargeBarEngine:
             self.current_song_id = self.tentative_song_id
             self.cur_bar = self.BAR_CAP
             self.slot_filled = True
+            self._last_leak_t = float(now_sec)
             out.song_id = self.current_song_id
             self.clear_candidate()
             self.break_count = 0

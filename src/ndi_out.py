@@ -20,10 +20,21 @@ import os
 import threading
 import time
 
-try:
-    from PySide6.QtGui import QImage
-except Exception:                                              # noqa: BLE001
-    QImage = None
+_QIMAGE_CLS = None
+_QIMAGE_TRIED = False
+
+
+def _get_qimage_cls():
+    """惰性导入 QImage，确保独立 NDI 子进程（AVJ-ndi-proc）启动时彻底零 Qt/PySide6 导入。"""
+    global _QIMAGE_CLS, _QIMAGE_TRIED
+    if not _QIMAGE_TRIED:
+        _QIMAGE_TRIED = True
+        try:
+            from PySide6.QtGui import QImage as _QI
+            _QIMAGE_CLS = _QI
+        except Exception:                                      # noqa: BLE001
+            _QIMAGE_CLS = None
+    return _QIMAGE_CLS
 
 # ⚠⚠ 日志必须**按 key 去重**，不能全局只打一次（2026-10-01 修）
 #   原来用 `_ERR_ONCE = {"shown": False}`：第一条日志之后**所有**日志永久静默。
@@ -109,8 +120,42 @@ _FRAME_SAMPLES = 4800
 _MAX_FRAMES_PER_CALL = 4
 
 
-def _mbi_readable(addr, size=8):
-    """该地址是否落在已提交、可读的内存页里（探测野指针用）。"""
+def ndi_audio_enabled(cfg=None):
+    """判定 NDI 音频输出是否启用（默认 False：纯 VJ 画面直出）。
+
+    优先级：
+      1. 环境变量 `AUTOVJ_NDI_AUDIO=1` 强制开启、`AUTOVJ_NDI_AUDIO=0` 强制关闭；
+      2. 配置项 `cfg["output"]["ndi_audio"]`（兼容 Config、完整 dict 或 output 子 dict）；
+      3. 默认 False。
+    """
+    env = os.environ.get("AUTOVJ_NDI_AUDIO")
+    if env is not None:
+        val = str(env).strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+        if val in ("0", "false", "no", "off"):
+            return False
+    if cfg is None:
+        return False
+    data = getattr(cfg, "data", cfg)
+    if isinstance(data, dict):
+        out = data.get("output")
+        if isinstance(out, dict):
+            return bool(out.get("ndi_audio", False))
+        if "ndi_audio" in data:
+            return bool(data.get("ndi_audio", False))
+    return False
+
+
+_USER_PTR_MIN = 0x10000
+_USER_PTR_MAX = 0x00007FFFFFFFFFFF
+_WRITABLE_PROTS = 0x04 | 0x08 | 0x40 | 0x80   # RW / WRITECOPY / ERW / EWC
+
+
+def _mbi_readable(addr, size=8, writable=False):
+    """该地址是否落在已提交、可读（及可选可写）的内存页里（探测野指针用）。"""
+    if os.name != "nt":
+        return False
     try:
         from ctypes import wintypes
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -122,7 +167,11 @@ def _mbi_readable(addr, size=8):
                         ("RegionSize", ctypes.c_size_t),
                         ("State", wintypes.DWORD), ("Protect", wintypes.DWORD),
                         ("Type", wintypes.DWORD)]
-        if not addr:
+
+        k32.VirtualQuery.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(MBI), ctypes.c_size_t]
+        k32.VirtualQuery.restype = ctypes.c_size_t
+        if not addr or addr < _USER_PTR_MIN or addr > _USER_PTR_MAX:
             return False
         mbi = MBI()
         if not k32.VirtualQuery(ctypes.c_void_p(addr), ctypes.byref(mbi),
@@ -131,61 +180,96 @@ def _mbi_readable(addr, size=8):
         # 0x1000 = MEM_COMMIT；0x01 = PAGE_NOACCESS；0x100 = PAGE_GUARD
         if mbi.State != 0x1000 or (mbi.Protect & 0x01) or (mbi.Protect & 0x100):
             return False
+        if writable and not ((mbi.Protect & 0xFF) & _WRITABLE_PROTS):
+            return False
         base = mbi.BaseAddress or 0
         return base <= addr and addr + size <= base + mbi.RegionSize
     except Exception:                                          # noqa: BLE001
         return False
 
 
-def _fix_audio_metadata(a, span=1024):
+def _fix_audio_metadata(a, span=1024, *,
+                        expected_sr=_AUDIO_SR,
+                        expected_channels=2,
+                        expected_samples=_FRAME_SAMPLES):
     """修 cyndilib 0.1.1 的致命 bug：音频帧的 `p_metadata` 是**野指针**。
 
-    ## 为什么必须修（2026-10-01 实测，见 `_NDI音频诊断.md`）
-    cyndilib 的 `ndi_structs.pyx:87 audio_frame_create_default()` 用 `malloc`（**不清零**）
-    建 `NDIlib_audio_frame_v3_t`，却漏了 `p_metadata = NULL`
-    —— 对照同文件的**视频**版本 `video_frame_create_default()` 是有这一行的。
-    `audio_frame_copy()` 也不复制它。
-    实测在对象内存里扫出的 3 个音频帧结构体，`p_metadata` **3/3 都是垃圾**
-    （读出来是残留的 JSON 文本，典型的"malloc 到别人用过的堆块"）；视频则是 NULL。
-
-    **后果**：只要真有接收端在听，NDI 会把这个指针当 C 字符串读 ⇒
-    `0xC0000005` 访问冲突，发送进程 1 秒内必崩（跨进程实验：只发视频 exit=0，
-    只发音频 exit=3221225477）。没有接收端时反而不崩，所以很容易误判成"没接收端才会崩"。
-
-    **修法**：在 `set_audio_frame()` 之后、`open()` **之前**，
-    把"母板"帧结构体的 `p_metadata` 置 NULL
-    （`open()` 时的 `audio_frame_copy()` 会把母板拷进 3 个 buffer item，所以改母板就够）。
-    对照实验：置 NULL 后同样的回环测试从"必崩"变成稳定跑满 8 秒、
-    接收端收到 42 帧**全部非静音**。
-
-    ⚠ 用结构体特征（sample_rate / 声道数 / FourCC=FLTp）来认帧，而不是硬编码偏移，
-      这样 cyndilib 结构变了也不会误写别人内存。
+    ## P7 加固（内存特征多重交叉校验 + 失败安全降级）
+    仅在 64 位 Windows 上按 NDIlib_audio_frame_v3_t 布局交叉验证全部关键字段：
+      - `p` 8 字节对齐且位于用户态可写已提交页（64 字节）；
+      - `sample_rate` (p+0) == expected_sr、`no_channels` (p+4) == expected_channels；
+      - `no_samples` (p+8) 在 `[0, max(expected_samples, 65536)]` 合法范围内；
+      - `FourCC` (p+24) == `'FLTp'` (0x70544C46)；
+      - `p_data` (p+32) 为 NULL 或 4 字节对齐的用户态合法指针；
+      - `channel_stride_in_bytes` (p+40) 为 4 的倍数、在合法上限内且当
+        `no_samples > 0` 且非零时满足 `>= no_samples * 4`；
+      - 检查 `p_metadata` (p+48) 并清零后回读确认。
+    返回成功校验并修复的结构体数量；返回 0 时调用方必须禁用音频帧提交，
+    宁可静默降级为纯视频也绝不触发 0xC0000005 进程闪退。
     """
+    if os.name != "nt" or ctypes.sizeof(ctypes.c_void_p) != 8:
+        _log("⚠ 非 64 位 Windows 环境，跳过 cyndilib 音频帧元数据修复并降级禁用音频",
+             key="pmeta-unsupported")
+        return 0
     try:
         base = id(a)
+        max_samples = max(int(expected_samples or _FRAME_SAMPLES), 65536)
+        max_stride = max_samples * 4
         n = 0
+        wild_cleared = 0
+        stale_cleared = 0
         for off in range(8, span, 8):
+            if not _mbi_readable(base + off, 8):
+                break
             p = ctypes.c_void_p.from_address(base + off).value or 0
-            if not _mbi_readable(p, 64):
+            if (p & 7) != 0 or not _mbi_readable(p, 64, writable=True):
                 continue
-            if ctypes.c_int.from_address(p + 0).value != _AUDIO_SR:   # sample_rate
+            if ctypes.c_int.from_address(p + 0).value != int(expected_sr):     # sample_rate
                 continue
-            if ctypes.c_int.from_address(p + 4).value != 2:           # no_channels
+            if ctypes.c_int.from_address(p + 4).value != int(expected_channels):  # no_channels
+                continue
+            no_samples = ctypes.c_int.from_address(p + 8).value                # no_samples
+            if no_samples < 0 or no_samples > max_samples:
                 continue
             # FourCC: 'FLTp' little-endian = 0x70544C46
             if (ctypes.c_int.from_address(p + 24).value & 0xFFFFFFFF) != 0x70544C46:
                 continue
-            ctypes.c_void_p.from_address(p + 48).value = None         # p_metadata = NULL
+            p_data = ctypes.c_void_p.from_address(p + 32).value or 0           # p_data
+            if p_data != 0 and (
+                    (p_data & 3) != 0
+                    or p_data < _USER_PTR_MIN
+                    or p_data > _USER_PTR_MAX):
+                continue
+            stride = ctypes.c_int.from_address(p + 40).value                   # channel_stride_in_bytes
+            if stride < 0 or (stride & 3) != 0 or stride > max_stride:
+                continue
+            if no_samples > 0 and stride > 0 and stride < no_samples * 4:
+                continue
+            raw_meta = ctypes.c_void_p.from_address(p + 48).value or 0         # p_metadata
+            if raw_meta != 0:
+                is_wild = (
+                    raw_meta < _USER_PTR_MIN
+                    or raw_meta > _USER_PTR_MAX
+                    or (raw_meta & 7) != 0
+                    or not _mbi_readable(raw_meta, 1)
+                )
+                if is_wild:
+                    wild_cleared += 1
+                else:
+                    stale_cleared += 1
+                ctypes.c_void_p.from_address(p + 48).value = None
+                if (ctypes.c_void_p.from_address(p + 48).value or 0) != 0:
+                    continue
             n += 1
         if n:
-            _log("已修 cyndilib 音频帧野指针：%d 个帧结构体的 p_metadata 置 NULL"
-                 "（不修的话一开声音就 0xC0000005 崩溃）" % n, key="pmeta")
+            _log("已校验 cyndilib 音频帧结构体 %d 个（清零野指针 %d / 残留指针 %d）"
+                 % (n, wild_cleared, stale_cleared), key="pmeta")
         else:
-            _log("⚠ 没找到音频帧结构体，p_metadata 野指针**未修**"
-                 "（若此后音频一开就崩，就是这里）", key="pmeta-miss")
+            _log("⚠ 未通过 cyndilib 音频帧多重特征校验，将禁用本次音频帧提交以防 0xC0000005 闪退",
+                 key="pmeta-miss")
         return n
     except Exception as e:                                     # noqa: BLE001
-        _log("修 p_metadata 失败：%s（音频可能一开就崩）" % e, key="pmeta-err")
+        _log("修 p_metadata 失败：%s（将禁用音频帧提交以防崩溃）" % e, key="pmeta-err")
         return 0
 
 
@@ -271,8 +355,13 @@ class NDIOutput:
     #   视频线程刚建好 sender，音频线程 ~20ms 后就 feed_audio ⇒ 立刻崩/丢。
     _WARMUP_SECS = 0.3
 
-    def __init__(self, name="EasyRealityAutoVJ"):
+    def __init__(self, name="EasyRealityAutoVJ", *,
+                 in_child_proc=False, enable_audio=False):
         self.name = name
+        self._in_child_proc = bool(in_child_proc)
+        self._enable_audio = bool(enable_audio)
+        self._audio_disabled_pmeta = False
+        self._const_bits_ro = False
         # ★★ 2026-10-08：**视频与音频各用一把锁**（原来是共用 `self._lock`）。
         #   原因见 `_vlock/_alock` 定义处（用户报「开了 NDI 音频之后画面掉帧」）。
         self._vlock = threading.Lock()   # 只保护视频帧提交（渲染线程）
@@ -340,6 +429,23 @@ class NDIOutput:
         """发送端是否已被 close（close 后视频线程 `_vstop=True`，需重建）。"""
         return bool(getattr(self, "_vstop", False))
 
+    def stats(self):
+        return {
+            "sent": int(self._vsend_ok),
+            "dropped": int(self._dropped),
+            "size": (int(self._w or 0), int(self._h or 0)),
+            "block_ms": float(self._vsend_block_ms),
+            "audio_ok": int(self._audio_ok),
+            "audio_dropped": int(self._audio_dropped),
+        }
+
+    def reset_stats(self):
+        self._vsend_ok = 0
+        self._dropped = 0
+        self._audio_ok = 0
+        self._audio_dropped = 0
+        self._vsend_block_ms = 0.0
+
     def last_error(self):
         """返回并清空最近一次 NDI 错误（None = 正常）。与 SpoutOut 同名同语义。"""
         e = str(getattr(self, "_last_err", "") or "")
@@ -347,6 +453,17 @@ class NDIOutput:
             self._last_err = ""
             return e
         return None
+
+    def open(self, w=None, h=None, enable_audio=None):
+        """打开（或按新分辨率/音频开关重建）NDI 发送端。"""
+        if enable_audio is not None:
+            want = bool(enable_audio)
+            if want != self._enable_audio:
+                self._enable_audio = want
+                self._audio_disabled_pmeta = False
+                if self._inited:
+                    self.close()
+        return self._ensure(w, h)
 
     def _ensure(self, w=None, h=None):
         """确保发送端按 (w, h) 就绪；成功返回 True。
@@ -376,36 +493,44 @@ class NDIOutput:
         try:
             from cyndilib.sender import Sender
             from cyndilib.video_frame import VideoSendFrame
-            from cyndilib.audio_frame import AudioSendFrame
-            s = Sender(self.name)
-            # ⚠ cyndilib 的 Sender **没有 set_ndi_name() 方法**（只有 name / ndi_name 属性）。
-            # 2026-09-24 实测报 `'Sender' object has no attribute 'set_ndi_name'`，
-            # 而这个异常被本函数的 except 吃掉 → NDI 输出**一直静默不可用**。
-            # 名字在 Sender(name) 里已经设过，这里只是显式再赋一次属性（失败也无所谓）。
-            try:
-                s.ndi_name = self.name
-            except Exception:
-                pass
-            # 视频帧：BGRA（QImage RGB32 内存序一致）—— 尺寸必须在 open() 之前定死
-            v = VideoSendFrame()
-            v.set_resolution(int(w), int(h))
-            v.set_fourcc(0x41524742)  # 'BGRA' little-endian
-            # ⚠ 第二个坑：set_frame_rate 的签名是 (value: Fraction)，**只能传 1 个位置参数**。
-            # 旧代码写 set_frame_rate(60, 1) → TypeError → 同样被吞掉，NDI 开不起来。
-            v.set_frame_rate(60)
-            v.set_progressive(True)
-            s.set_video_frame(v)
-            # 音频帧：float32 立体声 **固定 48k**（NDI 规范要求；见 _AUDIO_SR 的说明）
-            a = AudioSendFrame()
-            try:
-                a.sample_rate = _AUDIO_SR
-                a.num_channels = 2
-                a.set_max_num_samples(_FRAME_SAMPLES)
-            except Exception:
-                pass
-            s.set_audio_frame(a)
-            # ★★ 必须在 open() 之前修掉 cyndilib 的 p_metadata 野指针（见 _fix_audio_metadata）
-            _fix_audio_metadata(a)
+
+            def _make_video_sender():
+                _s = Sender(self.name)
+                try:
+                    _s.ndi_name = self.name
+                except Exception:
+                    pass
+                _v = VideoSendFrame()
+                _v.set_resolution(int(w), int(h))
+                _v.set_fourcc(0x41524742)  # 'BGRA' little-endian
+                _v.set_frame_rate(60)
+                _v.set_progressive(True)
+                _s.set_video_frame(_v)
+                return _s, _v
+
+            s, v = _make_video_sender()
+            a = None
+            # 默认纯视频模式（enable_audio=False）：完全不创建 AudioSendFrame、
+            # 不调用 _fix_audio_metadata，消除音视频串行化阻塞与野指针崩溃面。
+            if self._enable_audio and not self._audio_disabled_pmeta:
+                from cyndilib.audio_frame import AudioSendFrame
+                a = AudioSendFrame()
+                try:
+                    a.sample_rate = _AUDIO_SR
+                    a.num_channels = 2
+                    a.set_max_num_samples(_FRAME_SAMPLES)
+                except Exception:
+                    pass
+                s.set_audio_frame(a)
+                # ★★ 必须在 open() 之前校验并清零 p_metadata 野指针；失败则安全降级纯视频。
+                if _fix_audio_metadata(a, expected_sr=_AUDIO_SR,
+                                       expected_channels=2,
+                                       expected_samples=_FRAME_SAMPLES) <= 0:
+                    self._audio_disabled_pmeta = True
+                    a = None
+                    _log("⚠ NDI 音频帧元数据指针校验失败：已安全降级为纯视频模式，避免 0xC0000005 闪退",
+                         key="pmeta-disable")
+                    s, v = _make_video_sender()
             s.open()
             self._opened_at = time.perf_counter()   # ★ 开始算静默期（见 _WARMUP_SECS）
             self._sender, self._video, self._audio = s, v, a
@@ -524,10 +649,12 @@ class NDIOutput:
         if not self._ensure(w, h):
             return
         try:
+            QImage = _get_qimage_cls()
+            snap_img = QImage(img) if QImage is not None else img
             _old = None
             with self._vcv:
                 _old = self._vq
-                self._vq = (img, w, h, True)
+                self._vq = (snap_img, w, h, True)
                 self._vcv.notify()
             if _old is not None and not bool(_old[3] if len(_old) > 3 else False):
                 self._vbuf_pool.release(_old[0])
@@ -554,6 +681,13 @@ class NDIOutput:
         ⚠⚠ 队列里的帧是**独立拷贝**（见 `send_video`）：本线程慢慢提交期间，
           渲染线程可以放心继续画它的画布，不会互相踩内存（这是修"闪黑屏"的关键）。
         """
+        # 主进程内降为 BELOW_NORMAL(-1) 防止 NDI 提交/SpeedHQ 抢占 GUI 主线程；
+        # 独立子进程内保持 NORMAL(0)。
+        try:
+            from output_thread_priority import set_current_priority
+            set_current_priority(0 if getattr(self, "_in_child_proc", False) else -1)
+        except Exception:                                      # noqa: BLE001
+            pass
         while not self._vstop:
             item = None
             try:
@@ -586,11 +720,28 @@ class NDIOutput:
                         self._dropped += 1
                         continue
                     if is_img:
+                        QImage = _get_qimage_cls()
                         img = snap
-                        if img.format() == QImage.Format_ARGB32:
-                            img = img.convertToFormat(
-                                QImage.Format_ARGB32_Premultiplied)
-                        v.write_data(memoryview(img.bits()))
+                        if QImage is not None:
+                            _fmt = img.format()
+                            if (_fmt not in (
+                                    QImage.Format_ARGB32_Premultiplied,
+                                    QImage.Format_RGB32,
+                                    QImage.Format_ARGB32)
+                                    or int(img.bytesPerLine()) != int(w) * 4):
+                                img = img.convertToFormat(
+                                    QImage.Format_ARGB32_Premultiplied)
+                        # 小端 ARGB32 / ARGB32_Premultiplied / RGB32 内存序均为 BGRA；
+                        # 若 cyndilib 要求可写 buffer，首次触发 BufferError 后记住标志，
+                        # 后续热路径直接走 bits()，避免 60Hz 反复抛异常。
+                        if not getattr(self, "_const_bits_ro", False):
+                            try:
+                                v.write_data(memoryview(img.constBits()))
+                            except (BufferError, TypeError):
+                                self._const_bits_ro = True
+                                v.write_data(memoryview(img.bits()))
+                        else:
+                            v.write_data(memoryview(img.bits()))
                     else:
                         v.write_data(snap)
                     if hasattr(self._sender, "send_video_async"):
@@ -629,6 +780,9 @@ class NDIOutput:
             pass
 
     def feed_audio(self, pcm_interleaved, sr):
+        # 纯视频模式或元数据校验降级时直接 O(1) 返回，绝不触碰音频缓冲或锁。
+        if not getattr(self, "_enable_audio", False) or getattr(self, "_audio_disabled_pmeta", False):
+            return
         # 音频线程拿不到画布尺寸 → `_ensure()` 不带参数：
         # 发送端还没按视频分辨率建立时返回 False（这段音频先不发），建立之后返回 True。
         # NDI 是音画同步输出，视频没起来时音频也没有意义。
@@ -844,6 +998,8 @@ class NDIOutput:
                 except Exception:                                  # noqa: BLE001
                     pass
 
+    send_audio = feed_audio
+
     def close(self):
         # ★ 先停视频提交线程（它可能正卡在 SDK 里，用超时 join 兜底）
         self._vstop = True
@@ -883,15 +1039,20 @@ _inst = None
 _inst_lock = threading.Lock()
 
 
-def get_ndi(name):
-    """本机输出的 NDI 发送端（源名 = name）。"""
+def get_ndi(name, *, enable_audio=None, cfg=None):
+    """本机输出的 NDI 发送端（源名 = name，默认纯视频模式）。"""
     global _inst
+    want_audio = bool(enable_audio) if enable_audio is not None else ndi_audio_enabled(cfg)
     with _inst_lock:
-        if _inst is None:
-            _inst = NDIOutput(name)
-        elif _inst.name != name:
-            _inst.close()
-            _inst = NDIOutput(name)
+        if (_inst is not None and _inst.name == name and not _inst.is_dead()
+                and bool(getattr(_inst, "_enable_audio", False)) == want_audio):
+            return _inst
+        if _inst is not None:
+            try:
+                _inst.close()
+            except Exception:                                  # noqa: BLE001
+                pass
+        _inst = NDIOutput(name, enable_audio=want_audio)
         return _inst
 
 

@@ -301,6 +301,7 @@ LOCK_TOT_WARP     = 120    # ② 变速兜底：总票
 LOCK_VOTES_WARP   = 15     # ② 变速兜底：单点票
 LOCK_HIT_WARP     = 0.60   # ② 变速兜底：命中率
 LOCK_LEAD_WARP    = 2.0    # ② 变速兜底：领先倍数
+LOCK_WARP_ALT_CONC = 0.10  # ② 单点替代领先时的票集中度下限（votes / tot，防曲库外高总票散票误锁）
 LOCK_HIT_RECODE   = 0.85   # ③ 重编码兜底：命中率（比 ② 更严）
 LOCK_TOT_RECODE   = 40     # ③ 重编码兜底：总票下限（只挡"总共几十票"的弱匹配）
 LOCK_VOTES_RECODE = 5      # ③ 重编码兜底：单点票下限（白噪峰值≤4，5 是安全下界）
@@ -396,19 +397,18 @@ LIB_BPM_LEAD_MIN = 1.6
 #   `match` 按单点票选曲会在变速时选错），对这 N 首各做一次全曲 chroma 扫描。
 #   实测（3 首候选含精扫）：14~25 ms，分数 0.41~0.95（真曲）对 0.18~0.30（无关曲）。
 CHROMA_COLD_ON = True        # 总开关（关掉就退回"只靠票数门槛"）
-CHROMA_COLD_GATE = 0.34      # 分数门槛（见 bandfeat.CHROMA_COLD_GATE 的标定）
+CHROMA_COLD_GATE = 0.38      # 分数门槛（高于异曲上限 0.288，低于真曲下限 0.412）
 # ★ 2026-10-29 照 KDJ 原文补的两条（「最弱窗」和「领先」），冷启动也一样要过。
 #   离线标定（4 首 × 1.00/0.80/1.20，各扫全库）：
 #     真曲 12 条：分 0.412~0.948  弱 0.320~0.931  领 +0.098~+0.576
 #     异曲 48 条：分 0.139~0.288  弱 -0.020~0.229 领 +0.000~+0.070
 #   ⇒ 三条同时卡：正 100% / 负 0%（tools 里那一轮原话见 _test_kdj_gate2 注释）。
-#   门槛比离线最低再降一档，给真机的分数衰减留余量。
-CHROMA_COLD_WEAK = 0.25      # 冷启动：最弱窗下限
-CHROMA_COLD_LEAD = 0.06      # 冷启动：领先下限
+#   收紧至严格高于异曲上限（0.288 / 0.229 / 0.070），避免高刷识别下曲库外曲目擦边误锁。
+CHROMA_COLD_WEAK = 0.28      # 冷启动：最弱窗下限（异曲最高 0.229，真曲最低 0.320）
+CHROMA_COLD_LEAD = 0.085     # 冷启动：领先下限（异曲最高 0.070，真曲最低 0.098）
 CHROMA_COLD_TOPN = 3         # 只看指纹总票前 N 首
-# ⚠ 必须 ≤ 识别 tick 周期（0.5s）：`ChargeBarEngine.DELTA_ADVANCE_SEC=0.5` 要求
-#   相邻拍的偏移推进恰好 0.5 秒，跳窗一次就变成 1.0 ⇒ 被判"不连续"而永远确认不了。
-CHROMA_COLD_COOLDOWN = 0.4   # 两次尝试的最小间隔（秒）
+# 冷却 0.8s：避免 0.35~0.4s 重叠窗连续互证，同时仍兼容 0.80×/1.20× 变速推进校验
+CHROMA_COLD_COOLDOWN = 0.8   # 两次尝试的最小间隔（秒）
 CHROMA_COLD_POS_TOL = 1.5    # 两窗位置推进的自洽容差（秒）
 # 0.80~1.25 分 **19 档**（原文「0.80-1.25× 分 19 档」）。
 # 之前是 10 档（步长 0.05），粗扫偏差最大 0.025 —— refine 的 ±0.02 补不回来，
@@ -591,36 +591,15 @@ def fp_agree_ok(now, sid, off, obs, min_sec=None, rate_lo=None, rate_hi=None):
     return False
 
 
-def _fp_gate_label(sid, votes, tot, second_best, second_tot, hit_rate):
-    """初次锁定「这首歌能不能认」的证据门槛（纯函数，便于离线回归）。
+def _fp_gate_label(sid, votes, tot, second_best, second_tot, hit_rate, win_scale=1.0):
+    """初次锁定/换歌挑战「这首歌能不能认」的证据门槛（纯函数，便于离线回归）。
 
     `votes`  = 最佳**单一对齐位置**的票数（`fp.match` 的返回值）
     `tot`    = 该曲**跨所有对齐位置**的总票（重复段落会把票摊开）
     `second_best` = 其它歌里**最佳单对齐票**的最高值
     `second_tot`  = 其它歌里**总票**的最高值
     `hit_rate` = 查询哈希里有多大比例在库里出现过（0~1）
-
-    三条判据（**或**关系）：
-
-    ① 常规直通：`tot ≥ 80 且 votes ≥ 80`
-       原速播放时单点票很高（实测真歌 110~227），跨歌误认只有 30~61 —— 这条最干净。
-
-    ② 变速兜底（2026-10-25 加，用户实测「DJ 录的视频」认不出）：
-       DJ 混音视频常被 beatmatch 调速：**保留音高、只改速度** ⇒ 谱峰频率不变、
-       哈希照样命中（实测 94~97%），但位置整体漂移 ⇒ 票被摊到十几个 delta，
-       单点只剩 15~90，被"单点 ≥80"整条拦死。此时四条同时成立才放行：
-         · 命中率 ≥60%     —— 库里确实有这段录音（别的歌到不了这个数）
-         · 总票 ≥120       —— 证据总量够（4.5s 窗口实测 240~750）
-         · 总票 ≥2× 第二名 —— 混音里另一首可能同时可闻，只要求总票明显领先
-         · 单点 ≥15 票     —— 不是纯噪声凑出来的
-       ※ 四条**同时**成立才放行，缺一不可；放行时会记 `gate=warp`。
-
-    ③ 重编码/低单点兜底（2026-10-27 加，QA 实测 B 站重编码正确 top1 被门栏几乎全拦）：
-       B 站/重编码音频「正确 top1 + 高命中率 + 低单点票」（揽月 votes 6~9），
-       够不到 ① 的 `单点≥80`、② 的 `单点≥15`。把「单点票」降级为弱噪声下限（≥5，
-       白噪峰值≤4），改由「命中率 ≥85% + 总票 ≥40 + 总票 ≥3× 第二名」守底线：
-       硬误发生时**真歌也在库里**，真歌总票 ≥ 误匹配歌总票 ⇒ 领先 ≥3× 对硬误恒不成立、
-       对正确（byte-identical / 真重编码）恒成立。放行时记 `gate=recode`。
+    `win_scale` = 相对默认 4.5s 窗口的长度倍率（9.0s 长窗为 2.0，防止长窗总票翻倍擦边过门）
     """
     if sid is None or int(sid) < 0:
         return "none"
@@ -628,26 +607,28 @@ def _fp_gate_label(sid, votes, tot, second_best, second_tot, hit_rate):
         votes, tot = int(votes or 0), int(tot or 0)
         second_best, second_tot = int(second_best or 0), int(second_tot or 0)
         hit_rate = float(hit_rate or 0.0)
+        ws = max(1.0, float(win_scale or 1.0))
     except (TypeError, ValueError):
         return "none"
     # ① 常规直通（原速高票，最干净，逐值不变）
     if tot >= LOCK_TOT_STRICT and votes >= LOCK_VOTES_STRICT:
         return "strict"
-    # ② 变速兜底（DJ 混音/调速，逐值不变）
-    #   ★ 2026-11-11：曲库有同曲的不同版本时，`second_tot` 会被另一个版本抬高，
-    #   但 `second_best`（另一首的最佳单点）仍然很低（现场 A 组 5 票 vs 正确 67 票）。
-    #   此时不该因为"总票没领先 2 倍"就拒绝正确歌；允许用单点票领先作为替代证据。
-    _lead_ok = (tot >= LOCK_LEAD_WARP * max(1, second_tot)
-                or second_best <= max(5, votes // 2))
-    if (hit_rate >= LOCK_HIT_WARP and tot >= LOCK_TOT_WARP
-            and votes >= LOCK_VOTES_WARP
+    # ② 变速兜底（DJ 混音/调速；长窗按窗长倍率抬高总票与单点下限）
+    #   ★ 同曲不同版本时允许单点票替代总票领先，但要求单点≥20、≥3×次高单点且集中度≥10%，
+    #     挡住曲库外歌曲的高总票散票偶发峰值。
+    _tot_warp = int(round(LOCK_TOT_WARP * ws))
+    _votes_warp = int(round(LOCK_VOTES_WARP * min(1.5, ws)))
+    _alt_lead_ok = (votes >= max(_votes_warp, 20)
+                    and second_best <= max(3, votes // 3)
+                    and votes >= LOCK_WARP_ALT_CONC * max(1, tot))
+    _lead_ok = (tot >= LOCK_LEAD_WARP * max(1, second_tot) or _alt_lead_ok)
+    if (hit_rate >= LOCK_HIT_WARP and tot >= _tot_warp
+            and votes >= _votes_warp
             and _lead_ok):
         return "warp"
-    # ③ 重编码/低单点兜底（★ 新增）
-    #   ⚠ 这里**不加**单点替代领先：白噪样本实测 votes=5 / tot=75 / second_best=3，
-    #   一旦放宽就会被误认。白噪的单点票正好卡在 5，而 ③ 本来就是为
-    #   「重编码真歌 votes 6~9」准备的 —— 让 ③ 继续用「总票 ≥3× 第二名」守门。
-    if (hit_rate >= LOCK_HIT_RECODE and tot >= LOCK_TOT_RECODE
+    # ③ 重编码/低单点兜底
+    _tot_recode = int(round(LOCK_TOT_RECODE * ws))
+    if (hit_rate >= LOCK_HIT_RECODE and tot >= _tot_recode
             and votes >= LOCK_VOTES_RECODE
             and tot >= LOCK_LEAD_RECODE * max(1, second_tot)):
         return "recode"
@@ -655,8 +636,9 @@ def _fp_gate_label(sid, votes, tot, second_best, second_tot, hit_rate):
 
 
 
-def fp_lock_gate(sid, votes, tot, second_best, second_tot, hit_rate):
-    return _fp_gate_label(sid, votes, tot, second_best, second_tot, hit_rate) != "none"
+def fp_lock_gate(sid, votes, tot, second_best, second_tot, hit_rate, win_scale=1.0):
+    return _fp_gate_label(sid, votes, tot, second_best, second_tot, hit_rate,
+                          win_scale=win_scale) != "none"
 
 
 def _match_evidence(db):
@@ -753,7 +735,10 @@ class RateEstimator:
     #   ⇒ 做法：只把"**合理步进**"的样本存进历史（野匹配一步 30~250s，直接判越界丢掉），
     #     再用"历史里最早那条 ↔ 最新那条"的**长基线**算速率。
     WIN_SEC = 15.0       # 历史窗口（长基线；15s 足够 12 秒一窗的慢识别，也能较快跟真变速）
+    WIN_SEC_SLOW = 30.0  # 低采样率借点窗口（P8）：15s 内不足 3 点时向 30s 借点做最小二乘
     MIN_SPAN = 5.0       # 至少跨这么久才算一次速率（比它短就等）
+    TWO_PT_MIN_SPAN = 6.0  # 仅剩 2 个有效点时的最小基线跨度（秒）
+    TWO_PT_ALPHA = 0.35    # 仅剩 2 点时与当前平滑倍率的阻尼融合权重（0.35 新斜率 + 0.65 旧倍率）
     STEP_ALPHA = 0.6     # 长基线估计的跟随系数（估计本身已很平滑，可以跟得快）
 
     def __init__(self, tau=3.0):
@@ -825,31 +810,49 @@ class RateEstimator:
         self._last_off = off
         self._last_t = wall_t
         self._hist.append((wall_t, off))
-        while len(self._hist) > 2 and (wall_t - self._hist[0][0]) > self.WIN_SEC:
+        _slow_win = max(float(self.WIN_SEC), float(self.WIN_SEC_SLOW))
+        while len(self._hist) > 2 and (wall_t - self._hist[0][0]) > _slow_win:
             self._hist.pop(0)
         if len(self._hist) < 2:
             return self.rate
-        t0, o0 = self._hist[0]
+        # 常规优先用 WIN_SEC (15s) 内样本；仅当 15s 内不足 3 个点时（高负载 8~12s 一窗），
+        # 自动向 WIN_SEC_SLOW (30s) 借点凑足至少 3 个样本做最小二乘线性回归，提升抗噪能力。
+        win_pts = [p for p in self._hist if (wall_t - p[0]) <= self.WIN_SEC]
+        if len(win_pts) < 3:
+            slow_pts = [p for p in self._hist if (wall_t - p[0]) <= _slow_win]
+            if len(slow_pts) >= 3:
+                win_pts = slow_pts[-3:]
+            elif len(slow_pts) >= 2:
+                win_pts = slow_pts
+            else:
+                win_pts = self._hist[-2:]
+        _n = len(win_pts)
+        t0, o0 = win_pts[0]
         span = wall_t - t0
-        if span < self.MIN_SPAN:
+        _two_pt = (_n < 3)
+        _min_span = (
+            max(float(self.MIN_SPAN), float(self.TWO_PT_MIN_SPAN))
+            if _two_pt else float(self.MIN_SPAN)
+        )
+        if span < _min_span:
             return self.rate          # 基线太短 ⇒ 噪声主导，先等
         # ★★★ 2026-10-18：**最小二乘拟合**，不再用"两端相减"。
         #   `off` 是 2~4 秒一格的阶梯，任一端点抖一格（±1s）在 4s 窗里就是 ±25% 的斜率误差，
         #   而且端点噪声与"这条样本被接受"相关 ⇒ EMA 会被系统性地拉偏（实测 r=0.970 ⇒ 慢 1.7%）。
         #   最小二乘用上全部历史点，单点噪声被摊薄，且**无偏**。
-        _n = len(self._hist)
         if _n >= 3:
-            _mt = sum(p[0] for p in self._hist) / _n
-            _mo = sum(p[1] for p in self._hist) / _n
-            _num = sum((p[0] - _mt) * (p[1] - _mo) for p in self._hist)
-            _den = sum((p[0] - _mt) ** 2 for p in self._hist)
+            _mt = sum(p[0] for p in win_pts) / _n
+            _mo = sum(p[1] for p in win_pts) / _n
+            _num = sum((p[0] - _mt) * (p[1] - _mo) for p in win_pts)
+            _den = sum((p[0] - _mt) ** 2 for p in win_pts)
             r_win = (_num / _den) if _den > 1e-9 else self.rate
         else:
             r_win = (off - o0) / span
         # Clean recent offsets can follow a fader; noisy/quantized ones keep the long fit.
-        short_rate = recent_rate(self._hist)
+        short_rate = recent_rate(win_pts)
         if short_rate is not None:
             r_win = short_rate
+            _two_pt = False
         if not (self.MIN_R <= r_win <= self.MAX_R):
             return self.rate
         # ★ 离群闸门：单次偏离不采信，**连续 OUT_N 次**才认定是真变速（绝不死锁）
@@ -861,7 +864,13 @@ class RateEstimator:
             self._out_n = 0
             return self.rate
         self._out_n = 0
-        if not self._ready:
+        if _two_pt:
+            # 仅剩 2 点时强制与当前平滑倍率阻尼融合（0.35 新斜率 + 0.65 旧倍率），
+            # 防止单次两点噪声拉偏全局播放倍率。
+            _cur = float(self.rate or 1.0)
+            self.rate = _cur + float(self.TWO_PT_ALPHA) * (r_win - _cur)
+            self._ready = True
+        elif not self._ready:
             self.rate = r_win       # 首个可信样本：直接采用（响应快）
             self._ready = True
         else:
@@ -2436,17 +2445,34 @@ class AudioEngine:
         self._dev_worker = threading.Thread(
             target=self._dev_loop, daemon=True, name="autovj-audio-dev")
         self._dev_worker.start()
-        # ---- NDI 音频转发：**独立线程 + 有界队列**（见 _ndi_audio_loop）----
-        # ⚠ 铁律：`ndi.feed_audio()` 要写 cyndilib 缓冲并 send_audio，接收端稍慢就会
-        #   把它拖住 ⇒ **绝不能放在采集线程上** —— 那条线程还担着能量分析、拍钟、
-        #   指纹识别，一堵就是整场掉拍。这里只入队（deque 带 maxlen ⇒ 满自动丢最老）。
+        # ---- NDI 音频转发：**惰性独立线程 + 有界队列**（见 _ndi_audio_loop）----
+        # 默认纯视频模式下绝不启动转发线程，仅在用户显式开启 NDI 音频时按需启动。
         self._ndi_q = deque(maxlen=_NDI_Q_MAX)
         self._ndi_cv = threading.Condition()
         self._ndi_stop = False
         self._ndi_fwd_logged = False   # ★ 首次转发写一行取证日志（见 _ndi_audio_loop）
-        self._ndi_thread = threading.Thread(
+        self._ndi_thread = None
+
+    def _ndi_audio_gate_open(self):
+        env = os.environ.get("AUTOVJ_NDI_AUDIO")
+        if env is not None:
+            val = str(env).strip().lower()
+            if val in ("0", "false", "no", "off"):
+                return False
+            if val in ("1", "true", "yes", "on"):
+                return True
+        return bool(getattr(self.state, "ndi_audio_on", False))
+
+    def _ensure_ndi_thread(self):
+        if self._ndi_stop:
+            return
+        t = self._ndi_thread
+        if t is not None and t.is_alive():
+            return
+        t = threading.Thread(
             target=self._ndi_audio_loop, daemon=True, name="autovj-ndi-audio")
-        self._ndi_thread.start()
+        self._ndi_thread = t
+        t.start()
 
     def _dev_loop(self):
         sc = None
@@ -2482,6 +2508,8 @@ class AudioEngine:
                 continue
             if item is None:
                 continue
+            if not self._ndi_audio_gate_open():
+                continue
             fn = self.state.ndi_feed
             if fn is None:
                 continue
@@ -2501,8 +2529,11 @@ class AudioEngine:
                 pass
 
     def push_ndi_audio(self, pcm_interleaved, sr):
-        """采集线程调用：**只入队**（O(1) 不阻塞），真正发送在 `_ndi_audio_loop`。"""
+        """采集线程调用：**只入队**（O(1) 不阻塞），未启用 NDI 音频时直接跳过。"""
+        if not self._ndi_audio_gate_open() or self.state.ndi_feed is None:
+            return
         try:
+            self._ensure_ndi_thread()
             with self._ndi_cv:
                 self._ndi_q.append((pcm_interleaved, sr))
                 self._ndi_cv.notify()
@@ -3225,18 +3256,20 @@ class AudioEngine:
                 #   后续换歌由 charge_engine 的确认和滑窗规则把关。
                 _current_sid = int(getattr(eng, "current_song_id", -1))
                 _tot = int((getattr(fp_db, "last_song_votes", {}) or {}).get(sid, 0))
-                if sid >= 0 and _current_sid < 0:
-                    # ★★ 2026-10-22：**初次锁定还要求"单拍峰值 ≥80 票"**。
-                    #   实测真歌峰值 124~227，跨歌误认（同专辑相似曲）峰值 30~61；
-                    #   只看总票会放过后者（总票被多位置摊高）。这条把误认压到 0。
-                    # 2026-10-25：判定抽成纯函数 `fp_lock_gate`（见模块级定义），
-                    #   因为"DJ 录的视频"要加一条新的放行条件，得能离线回归。
+                # ★ 不仅空槽首曲过 fp_lock_gate，已锁定时出现的「异曲挑战者」也必须过门：
+                #   否则切到曲库外歌曲时，5~15 票散票会绕过门槛直接灌进换歌滑窗并阻止退场。
+                #   算第二名时排除即将退场的 _current_sid，避免真 DJ 混音过渡期旧歌拖累新歌领先比。
+                _is_challenger = (sid >= 0 and _current_sid >= 0 and int(sid) != _current_sid)
+                if sid >= 0 and (_current_sid < 0 or _is_challenger):
                     _second, _second_tot = 0, 0
                     try:
+                        _excl = {int(sid)}
+                        if _is_challenger:
+                            _excl.add(_current_sid)
                         _sv = getattr(fp_db, "last_song_best", {}) or {}
-                        _second = max((int(v) for k, v in _sv.items() if k != sid), default=0)
+                        _second = max((int(v) for k, v in _sv.items() if int(k) not in _excl), default=0)
                         _tv = getattr(fp_db, "last_song_votes", {}) or {}
-                        _second_tot = max((int(v) for k, v in _tv.items() if k != sid), default=0)
+                        _second_tot = max((int(v) for k, v in _tv.items() if int(k) not in _excl), default=0)
                     except Exception:                        # noqa: BLE001
                         _second, _second_tot = 0, 0
                     _hr = float(getattr(fp_db, "last_hit_rate", 0.0) or 0.0)
@@ -3245,12 +3278,9 @@ class AudioEngine:
                                        int(_second_tot), round(_hr, 2))
                     _gate_ok = fp_lock_gate(sid, int(votes or 0), _tot,
                                             _second, _second_tot, _hr)
-                    # ★★ 2026-10-29 变速认歌：短窗票不够 ⇒ 用**长窗**再认一次。
-                    #   票数超线性于窗长（见 FP_WIN_LONG_SEC 的实测表）：1.08 倍速在
-                    #   4.5s 窗上只有 51 票（永远锁不上），9.0s 窗上有 103 票（过 80）。
-                    #   只在短窗没过门槛时触发 ⇒ 正常播放（票 100~300）零额外开销。
+                    # ★★ 2026-10-29 变速认歌：仅空槽期短窗票不够 ⇒ 用**长窗**再认一次（按窗长倍率缩放门槛）。
                     _win_used = FP_WIN_SEC
-                    if (not _gate_ok) and FP_WIN_LONG_SEC > FP_WIN_SEC + 0.1:
+                    if (not _gate_ok) and (not _is_challenger) and FP_WIN_LONG_SEC > FP_WIN_SEC + 0.1:
                         _short = _match_evidence(fp_db)
                         try:
                             _now_l = _t.perf_counter()
@@ -3262,10 +3292,9 @@ class AudioEngine:
                                 if _r2 is not None:
                                     (_s2, _v2, _o2, _t2, _sec2, _sect2, _hr2, _w2) = _r2
                                     _tot2 = int(_t2)
-                                    # ★ 这一窗的 off 是**长窗起点**，比短窗起点早
-                                    #   (长窗 - 短窗) 秒的原曲时间 ⇒ 后面做"窗口末端
-                                    #   补偿"时必须用 _w2，不能写死 FP_WIN_SEC。
-                                    if fp_lock_gate(_s2, int(_v2), _tot2, int(_sec2), int(_sect2), _hr2):
+                                    _wscale = max(1.0, float(_w2) / float(FP_WIN_SEC))
+                                    if fp_lock_gate(_s2, int(_v2), _tot2, int(_sec2), int(_sect2), _hr2,
+                                                    win_scale=_wscale):
                                         # ★★ 2026-10-29（真机偶发位置窜动）：
                                         #   长窗票多，但**在重复段落上更容易锁到"另一处出现"**
                                         #   —— 实测西行谣 1 次 dmax=1.65s / 位置速率 4.96 拍/秒
@@ -3333,7 +3362,6 @@ class AudioEngine:
                         self._last_gate = "none"
                         sid, votes, off = -1, 0, 0.0
                         self._cold_why = "-"     # 冷启动原因码（见 _chroma_coldstart_try）
-                        self._cold_why = "-"     # 冷启动原因码（见 _chroma_coldstart_try）
                         # ★★★ 2026-10-29 冷启动 chroma：票数门槛全灭时用音级能量相关直接找人。
                         #   为什么放在**这个分支里**：只有这里能保证 `_gate_ok is False`
                         #   （前面放在 `eng.tick` 之前那种位置实测一次都没进过，日志里
@@ -3346,7 +3374,7 @@ class AudioEngine:
                         #     低于 STRONG_VOTES(60) 不至于"单拍算两拍"直接确认。
                         _now_c = _t.perf_counter()
                         _cd_gap = _now_c - float(getattr(self, "_cold_t", 0.0) or 0.0)
-                        if CHROMA_COLD_ON and _cd_gap >= CHROMA_COLD_COOLDOWN:
+                        if (not _is_challenger) and CHROMA_COLD_ON and _cd_gap >= CHROMA_COLD_COOLDOWN:
                                 self._cold_t = _now_c
                                 _fn = getattr(self, "_chroma_coldstart_try", None)
                                 if _fn is None:
@@ -3407,7 +3435,8 @@ class AudioEngine:
                     else:
                         # 取证：区分"走常规门槛 / 变速兜底 / 重编码兜底"——兜底放行的日志要能回看
                         self._last_gate = _fp_gate_label(
-                            sid, votes, _tot, _second, _second_tot, _hr)
+                            sid, votes, _tot, _second, _second_tot, _hr,
+                            win_scale=max(1.0, float(_win_used) / float(FP_WIN_SEC)))
                 # ★★ 2026-10-27（C 组误识别修复）：**库内 BPM ↔ 实时 BPM 一致性校验**。
                 #   实机验收：B 站 200BPM Frenchcore 误锁到 142BPM 的「西行谣」（差 41%），
                 #   而真正的变速样本只有 ±3/5/8% ⇒ 一条 15% 容差即可干净分开。
@@ -3462,19 +3491,18 @@ class AudioEngine:
                             #   但实时 BPM 检测锁到 219.5（实际 175，差 5:4 的节奏层级），
                             #   于是每窗 bpmok=0，放了一分钟一次都没认出来。
                             #   chroma 与节拍无关，正是这种场景的仲裁者；成本 5~6 毫秒。
+                            _is_cur = (_cur_sid >= 0 and int(_cur_sid) == int(sid))
                             _cx2 = None
-                            # ⚠ 只在**指纹本身很硬**时才允许推翻：命中率 ≥0.90 且总票
-                            #   ≥120。否则等于让一次低票误匹配借 chroma 上位
-                            #   （2026-10-29 三首回归里的 dmax 10.68 就是 `votes=37`
-                            #    的低票位置，虽然它来自指纹本身，但不该给同类开口子）。
                             _hit_now = float(getattr(fp_db, "last_hit_rate", 0.0) or 0.0)
                             _strong = (_hit_now >= CHROMA_BPMVETO_HIT
                                        and int(_tot or 0) >= CHROMA_BPMVETO_TOT)
                             try:
-                                if (CHROMA_BPMVETO_ON and _strong
-                                        and int(getattr(self, "_bpm_veto_streak", 0) or 0) >= 2):
-                                    # 只有连续第 3 窗（马上要丢歌）才花 100~400ms 做 chroma 复核；
-                                    # 单窗 BPM 抖动直接 hold，不跑重活。
+                                _cx_gap = _now - float(getattr(self, "_bpm_cx_t", 0.0) or 0.0)
+                                if (CHROMA_BPMVETO_ON and _strong and (not _is_cur)
+                                        and _cx_gap >= CHROMA_COOLDOWN):
+                                    # 新歌/未锁定且指纹本身极强（hit≥0.90/tot≥120）：立即用 chroma 仲裁，
+                                    # 救回 5:4 等节奏层级误估的真歌，同时不给曲库外曲目免费放行前 2 拍。
+                                    self._bpm_cx_t = _now
                                     _cx2 = self._chroma_try(
                                         sig, int(sid), float(off) * 10.0,
                                         float(getattr(self.state, "recognized_rate",
@@ -3487,36 +3515,23 @@ class AudioEngine:
                                     and float(_cx2["score"]) >= CHROMA_BPMVETO_SCORE
                                     and float(_cx2["weak"]) >= CHROMA_BPMVETO_WEAK
                                     and float(_cx2["lead"]) >= CHROMA_BPMVETO_LEAD):
-                                # 位置改用 chroma 给的（它比指纹的整帧偏移细）
                                 off = float(_cx2["target"]) / 10.0
                                 self._last_gate = "bpm+cx"
-                                # 2 = 否决被推翻；`!= 0` 的判据都按"通过"处理
-                                #    （界面上的"库内 BPM"照常发布）
                                 self._bpm_ok_flag = 2
                                 self._bpm_veto_streak = 0
                             else:
-                                # ★★★ 2026-11-12（用户：码表内容来回跳 / 偏差明显）：
-                                #   **已经锁定的曲目，BPM 不符不再丢歌**。
-                                #   实时 BPM 在 breakdown/大混响/半速段落会跳（现场实测
-                                #   142 的歌被估成 198.5/150.5），BPM 否决把 sid 清零后
-                                #   码表掉锁 → 下一窗重新认歌/重锚 ⇒ 画面跳。
-                                #   指纹已经锁定且位置连续时，BPM 只用于“初认护栏/显示”，
-                                #   不参与“已锁定歌还要不要继续跟”的判定。
-                                _is_cur = (_cur_sid >= 0 and int(_cur_sid) == int(sid))
+                                # 已锁定曲目：BPM 抖动不掉锁；
+                                # 未锁定/挑战者：BPM 不符且未通过 chroma 仲裁 ⇒ 首拍即否决，
+                                # 不再放行前 2 拍（防止高刷识别或强票通道在否决生效前把错歌锁死）。
                                 if _is_cur:
                                     self._bpm_veto_streak = 0
                                     self._last_gate = "bpm_hold"
                                     self._bpm_ok_flag = 2
                                 else:
-                                    # 新歌/未锁定：保留原来的 3 窗否决护栏
                                     self._bpm_veto_streak = int(
                                         getattr(self, "_bpm_veto_streak", 0) or 0) + 1
-                                    if self._bpm_veto_streak < 3:
-                                        self._last_gate = "bpm_hold"
-                                        self._bpm_ok_flag = 2
-                                    else:
-                                        self._last_gate = "bpm"
-                                        sid, votes, off = -1, 0, 0.0
+                                    self._last_gate = "bpm"
+                                    sid, votes, off = -1, 0, 0.0
                                 # ★★★ 2026-11-02：**否决识别的同一时刻也要怀疑实时 BPM**，
                                 #   否则「BPM 错 → 校验否决 → 认不到歌 → 不解锁 BPM」自锁。
                                 #   只在指纹确实认得这首歌时做（低票误匹配没有重估的意义）。
@@ -3612,12 +3627,17 @@ class AudioEngine:
                 # 原始匹配票数（未过确认门槛）—— 取证用：区分"匹配不到"与"没确认"
                 _lm0 = getattr(self, "_last_match", None)
                 _prev_off = float(_lm0[2]) if _lm0 else None
+                _prev_t = float(getattr(self, "_last_match_t", 0.0) or 0.0)
                 self._last_match = (sid, int(votes or 0), float(_off_norm),
                                     1 if _hint is not None else 0)
                 self._last_match_t = _now
-                # 电荷条内部状态取证：adv = 本次 offset 是否比上次推进 0.5s±0.4（充电判据）
-                self._last_adv = (1 if (_prev_off is not None and
-                                        abs((float(off) - _prev_off) - 0.5) <= 0.4) else 0)
+                # 电荷条内部状态取证：与 ChargeBarEngine 同口径，按归一化偏移 _off_norm
+                # 与真实经过时间 _adv_dt（±0.25s 容差）判定是否连续推进。
+                _adv_dt = (_now - _prev_t) if _prev_t > 0.0 else 0.0
+                self._last_adv = (
+                    1 if (_prev_off is not None and _adv_dt > 0.0
+                          and abs((float(_off_norm) - _prev_off) - _adv_dt) <= 0.25)
+                    else 0)
                 eng.tick(FpResult(matched=(votes > 0), song_id=sid,
                                   aligned_votes=votes, offset_sec=off), _t.time())
                 cur = eng.current_song_id
@@ -4364,20 +4384,25 @@ class AudioEngine:
                     #   这里记录「值发生变化时」的一行，三者立刻可辨。
                     #   ⚠ 代价只有每块一次 bool 比较 + 元组比较（~10ns），不进热路径；
                     #     不能用「只写一次」—— 万一是启动后才被回滚成 False，只写一次就漏了。
-                    _gate_now = (bool(st.ndi_audio_on), st.ndi_feed is not None,
+                    _ndi_aud_on = self._ndi_audio_gate_open()
+                    _gate_now = (_ndi_aud_on, st.ndi_feed is not None,
                                  bool(getattr(st, "ndi_running", False)))
                     if _gate_now != _ndi_diag_last:
+                        _was_on = bool(_ndi_diag_last[0]) if _ndi_diag_last else False
                         _ndi_diag_last = _gate_now
-                        try:
-                            from ndi_out import _health_write
-                            _health_write(
-                                "采集门控快照：ndi_audio_on=%r  ndi_feed=%s  "
-                                "ndi_running=%r  sr=%s  mono=%r"
-                                % (_gate_now[0],
-                                   "已接" if _gate_now[1] else "None(未接)",
-                                   _gate_now[2], sr, bool(mono)))
-                        except Exception:                          # noqa: BLE001
-                            pass
+                        # 默认关闭 NDI 音频时不向 output_health.log 刷无关门控快照，
+                        # 仅在 NDI 音频启用或由开转关时落盘诊断。
+                        if _ndi_aud_on or _was_on:
+                            try:
+                                from ndi_out import _health_write
+                                _health_write(
+                                    "采集门控快照：ndi_audio_on=%r  ndi_feed=%s  "
+                                    "ndi_running=%r  sr=%s  mono=%r"
+                                    % (_gate_now[0],
+                                       "已接" if _gate_now[1] else "None(未接)",
+                                       _gate_now[2], sr, bool(mono)))
+                            except Exception:                          # noqa: BLE001
+                                pass
                     # 实时透传能量伽马校正（用户调滑块后下一块立即生效，不能在启动时只拷贝一次）
                     analyzer.energy_scale = self.energy_scale
                     # ★★ 2026-10-08：改用 `_BlockAssembler.read()` —— 按驱动原生包长取数
@@ -4588,9 +4613,8 @@ class AudioEngine:
                     #   且因为**没有任何日志**（旧代码连异常都吞）而拖了很多轮才抓到。
                     #   ⚠ 修复要点：统一用模块级别的 `np`（不是 `_np`）。
                     try:
-                        # ★ 加 st.ndi_running：「未开始自动VJ」时连拷贝都省掉，
-                        #   与 NDI 音频门控语义一致（见 AudioState.ndi_running）。
-                        if st.ndi_audio_on and st.ndi_running and st.ndi_feed is not None:
+                        # ★ 加 st.ndi_running：「未开始自动VJ」或未开启 NDI 音频时连拷贝都省掉。
+                        if _ndi_aud_on and st.ndi_running and st.ndi_feed is not None:
                             arr = np.asarray(data, dtype=np.float32)
                             if arr.ndim == 1:
                                 arr = np.column_stack([arr, arr])
@@ -4625,11 +4649,9 @@ class AudioEngine:
                                     st.lan_failed = ls["error"] or ""
                             except Exception:                      # noqa: BLE001
                                 pass
-                    # ★ 采集侧心跳（每 10s 一行）：现场"到底有没有在投递音频"的**唯一硬证据**。
-                    #   blk=采集到的块数 / push=成功入队次数 / 队列当前长度 / 错误。
-                    #   若 push 恒为 0 而 blk 在涨 ⇒ 门控或异常吞掉了投递；
-                    #   若 push 在涨但下游无「首次取到 PCM」⇒ 转发线程/队列出问题。
-                    if time.perf_counter() - _hb_t0 >= 10.0:
+                    # ★ 采集侧心跳（每 10s 一行）：仅在启用 NDI 音频时落盘，
+                    #   默认纯视频模式不再每 10 秒刷无关日志。
+                    if _ndi_aud_on and time.perf_counter() - _hb_t0 >= 10.0:
                         _hb_t0 = time.perf_counter()
                         try:
                             from ndi_out import _health_write
@@ -4637,7 +4659,7 @@ class AudioEngine:
                                 "采集心跳：blk=%d push=%d empty=%d qlen=%d "
                                 "ndi_audio_on=%r ndi_running=%r ndi_feed=%s err=%s"
                                 % (_blk_ok, _push_ok, _blk_empty,
-                                   len(self._ndi_q), bool(st.ndi_audio_on),
+                                   len(self._ndi_q), bool(_ndi_aud_on),
                                    bool(getattr(st, "ndi_running", False)),
                                    "已接" if st.ndi_feed is not None else "None",
                                    _push_err or "-"))

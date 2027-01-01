@@ -102,6 +102,32 @@ void main() {
 }
 """
 
+_SPOUT_VERT = """
+#version 330 core
+out vec2 v_uv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    v_uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+
+_SPOUT_FRAG = """
+#version 330 core
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 o_color;
+void main() {
+    // out_fbo stores top-down BGRA for QImage readback; swap R/B to RGBA
+    // while preserving top-down orientation for Spout sendFbo(..., False).
+    o_color = texture(u_tex, v_uv).bgra;
+}
+"""
+
+_SPOUT_SLOW_MS = 80.0
+_SPOUT_SLOW_LIMIT = 3
+_SPOUT_FAIL_LIMIT = 3
+
 _BLEND_NORMAL = 0
 _BLEND_ADD = 1
 _BLEND_SCREEN = 2
@@ -193,11 +219,22 @@ class SceneStage:
         self._spout_targets = {}
         self._spout_senders = {}
         self._spout_err = ""
+        self._spout_fbo = None
+        self._spout_fbo_key = None
+        self._spout_fbos = {}
+        self._spout_prog = None
+        self._spout_vao = None
+        self._spout_failed = set()
+        self._spout_slow_streak = {}
+        self._spout_fail_streak = {}
+        self._spout_sent = {}
         self._fbo_a = None
         self._fbo_b = None
         self._fbo_key = None
+        self._work_fbos = {}
         self._fbo_out = None
         self._fbo_out_key = None
+        self._out_fbos = {}
         self._tex_slots = {}
         self._bc_textures = None
         self._nv12_textures = None
@@ -220,9 +257,12 @@ class SceneStage:
         self._pack_buffers = []
         self._pack_key = None
         self._pack_time = 0.0
+        self._pack_states = {}
         self._pack_disabled = False
         self._destination_blend = None
         self._postprocess = None
+        self._postprocesses = {}
+        self._readback_pools = {}
         self._build_pass = None
         self._preview_fbos = {}
         self._total_ms = 0.0
@@ -377,42 +417,78 @@ class SceneStage:
         key = (int(w), int(h))
         if self._fbo_key == key and self._fbo_a is not None:
             return self._fbo_a, self._fbo_b
+        cached = self._work_fbos.get(key)
+        if cached is not None:
+            self._fbo_a, self._fbo_b = cached
+            self._fbo_key = key
+            return self._fbo_a, self._fbo_b
         try:
-            if self._fbo_a is not None:
-                self._fbo_a.release()
-            if self._fbo_b is not None:
-                self._fbo_b.release()
+            if len(self._work_fbos) >= 4:
+                old_key = next(iter(self._work_fbos))
+                old_a, old_b = self._work_fbos.pop(old_key)
+                for fb in (old_a, old_b):
+                    try:
+                        fb.color_attachments[0].release()
+                        fb.release()
+                    except Exception:                          # noqa: BLE001
+                        pass
             ta = self._ctx.texture((w, h), 4)
             tb = self._ctx.texture((w, h), 4)
             for t in (ta, tb):
                 t.filter = (moderngl.LINEAR, moderngl.LINEAR)
                 t.repeat_x = False
                 t.repeat_y = False
-            self._fbo_a = self._ctx.framebuffer(color_attachments=[ta])
-            self._fbo_b = self._ctx.framebuffer(color_attachments=[tb])
+            fa = self._ctx.framebuffer(color_attachments=[ta])
+            fb = self._ctx.framebuffer(color_attachments=[tb])
+            self._work_fbos[key] = (fa, fb)
+            self._fbo_a, self._fbo_b = fa, fb
             self._fbo_key = key
             return self._fbo_a, self._fbo_b
         except Exception as e:                                 # noqa: BLE001
             self._fail("FBO 创建失败 %dx%d：%s" % (w, h, e))
             return None, None
 
-    def _out_targets(self, w, h):
+    def _out_targets(self, w, h, sid=""):
+        sid = str(sid or "")
         key = (int(w), int(h))
-        if self._fbo_out_key == key and self._fbo_out is not None:
-            return self._fbo_out
+        rec = self._out_fbos.get(sid)
+        if rec is not None and rec[0] == key and rec[1] is not None:
+            self._fbo_out = rec[1]
+            self._fbo_out_key = key
+            return rec[1]
         try:
-            if self._fbo_out is not None:
-                self._fbo_out.release()
+            if rec is not None and rec[1] is not None:
+                try:
+                    rec[1].color_attachments[0].release()
+                    rec[1].release()
+                except Exception:                              # noqa: BLE001
+                    pass
             t = self._ctx.texture((w, h), 4)
             t.filter = (moderngl.LINEAR, moderngl.LINEAR)
             t.repeat_x = False
             t.repeat_y = False
-            self._fbo_out = self._ctx.framebuffer(color_attachments=[t])
+            fbo = self._ctx.framebuffer(color_attachments=[t])
+            self._out_fbos[sid] = (key, fbo)
+            self._fbo_out = fbo
             self._fbo_out_key = key
-            return self._fbo_out
+            return fbo
         except Exception as e:                                 # noqa: BLE001
             self._fail("输出 FBO 创建失败 %dx%d：%s" % (w, h, e))
             return None
+
+    def get_output_fbo(self, sid):
+        rec = self._out_fbos.get(str(sid or ""))
+        return rec[1] if rec is not None else None
+
+    def retain_texture_slots(self, bc_slots=None, nv12_slots=None):
+        """Release BC/NV12 slots not used by any screen in a multi-screen job."""
+        for textures, active in ((self._bc_textures, bc_slots),
+                                 (self._nv12_textures, nv12_slots)):
+            if textures is None or active is None:
+                continue
+            for slot in list(textures.slots):
+                if slot not in active:
+                    textures.release_slot(slot)
 
     def _upload(self, slot, img, version=None, *, mapping_alpha=False):
         """QImage → GPU 纹理；同 slot 同 version/cacheKey 直接复用。"""
@@ -705,17 +781,78 @@ class SceneStage:
                     if k and v}
         except Exception:                                      # noqa: BLE001
             want = {}
-        for sid, s in list(self._spout_senders.items()):
-            if sid not in want:
-                try:
-                    s.releaseSender()
-                except Exception:                              # noqa: BLE001
-                    pass
-                self._spout_senders.pop(sid, None)
+        prev = getattr(self, "_spout_targets", {}) or {}
+        for sid in list(self._spout_senders.keys()):
+            if sid not in want or prev.get(sid) != want.get(sid):
+                self._release_spout_sender(sid)
+        for sid in list(self._spout_failed):
+            if sid not in want or prev.get(sid) != want.get(sid):
+                self._spout_failed.discard(sid)
+                self._spout_slow_streak.pop(sid, None)
+                self._spout_fail_streak.pop(sid, None)
+                self._spout_sent.pop(sid, None)
         self._spout_targets = want
 
     def spout_handles(self, sid):
-        return str(sid) in self._spout_targets
+        sid = str(sid)
+        return sid in self._spout_targets and sid not in self._spout_failed
+
+    def spout_direct_failed(self, sid):
+        return str(sid) in self._spout_failed
+
+    def spout_sent_count(self, sid):
+        return int(self._spout_sent.get(str(sid), 0))
+
+    def _release_spout_sender(self, sid):
+        s = self._spout_senders.pop(str(sid), None)
+        if s is not None:
+            try:
+                s.releaseSender()
+            except Exception:                                  # noqa: BLE001
+                pass
+            if self._window is not None and glfw is not None:
+                try:
+                    glfw.make_context_current(self._window)
+                except Exception:                              # noqa: BLE001
+                    pass
+
+    def _trip_spout_direct(self, sid, reason):
+        sid = str(sid)
+        self._spout_err = str(reason)
+        self._spout_failed.add(sid)
+        self._spout_slow_streak.pop(sid, None)
+        self._spout_fail_streak.pop(sid, None)
+        self._release_spout_sender(sid)
+        self._log("Spout FBO 直出已降级 sid=%s：%s" % (sid, reason))
+
+    def _spout_target(self, w, h):
+        key = (int(w), int(h))
+        if self._spout_prog is None:
+            self._spout_prog = self._ctx.program(
+                vertex_shader=_SPOUT_VERT, fragment_shader=_SPOUT_FRAG)
+            self._spout_vao = self._ctx.vertex_array(self._spout_prog, [])
+        cached = self._spout_fbos.get(key)
+        if cached is not None:
+            self._spout_fbo = cached
+            self._spout_fbo_key = key
+            return cached
+        if len(self._spout_fbos) >= 4:
+            old_key = next(iter(self._spout_fbos))
+            old_fb = self._spout_fbos.pop(old_key)
+            try:
+                old_fb.color_attachments[0].release()
+                old_fb.release()
+            except Exception:                                  # noqa: BLE001
+                pass
+        tex = self._ctx.texture(key, 4)
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        tex.repeat_x = False
+        tex.repeat_y = False
+        fb = self._ctx.framebuffer(color_attachments=[tex])
+        self._spout_fbos[key] = fb
+        self._spout_fbo = fb
+        self._spout_fbo_key = key
+        return fb
 
     def _ensure_spout(self):
         if not self._spout_targets:
@@ -723,19 +860,21 @@ class SceneStage:
         try:
             from SpoutGL import SpoutSender
         except Exception as e:                                 # noqa: BLE001
-            self._spout_err = "SpoutGL 不可导入：%s" % e
+            for sid in list(self._spout_targets):
+                if sid not in self._spout_failed:
+                    self._trip_spout_direct(sid, "SpoutGL 不可导入：%s" % e)
             return
         for sid, name in list(self._spout_targets.items()):
-            if sid in self._spout_senders:
+            if sid in self._spout_senders or sid in self._spout_failed:
                 continue
             try:
+                # 严禁在此调用 s.createOpenGL()：当前线程已绑定 GLFW/ModernGL 活跃上下文，
+                # createOpenGL() 会新建隐藏窗口并 wglMakeCurrent 劫持上下文导致黑屏/崩溃。
                 s = SpoutSender()
                 s.setSenderName(str(name))
-                if not s.createOpenGL():
-                    raise RuntimeError("createOpenGL() 失败")
                 self._spout_senders[sid] = s
             except Exception as e:                             # noqa: BLE001
-                self._spout_err = "%s: %s" % (name, e)
+                self._trip_spout_direct(sid, "%s: %s" % (name, e))
 
     def _present_frame(self, fbo, w, h, swap):
         if not self._native or self._window is None or self._present is None:
@@ -762,62 +901,152 @@ class SceneStage:
             self._spout_err = "present: %s" % e
 
     def _send_spout(self, sid, fbo, w, h):
-        if not self._spout_targets:
-            return
+        sid = str(sid)
+        if not self._spout_targets or sid in self._spout_failed:
+            return False
         self._ensure_spout()
-        s = self._spout_senders.get(str(sid))
+        s = self._spout_senders.get(sid)
         if s is None:
-            return
+            return False
         try:
-            s.sendFbo(int(fbo.glo), int(w), int(h), False)
+            ow, oh = int(w), int(h)
+            target = self._spout_target(ow, oh)
+            target.use()
+            self._ctx.viewport = (0, 0, ow, oh)
+            self._ctx.disable(moderngl.BLEND)
+            fbo.color_attachments[0].use(0)
+            self._spout_prog["u_tex"].value = 0
+            self._spout_vao.render(vertices=3)
+            if self._dummy is not None:
+                self._dummy.use(0)
+            self._ctx.enable(moderngl.BLEND)
+            t0 = time.perf_counter()
+            ok = s.sendFbo(int(target.glo), ow, oh, False)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if ok is False:
+                fails = self._spout_fail_streak.get(sid, 0) + 1
+                self._spout_fail_streak[sid] = fails
+                if fails >= _SPOUT_FAIL_LIMIT:
+                    self._trip_spout_direct(
+                        sid, "sendFbo 连续失败 %d 次" % fails)
+                    return False
+                return True
+            self._spout_fail_streak[sid] = 0
+            if elapsed_ms > _SPOUT_SLOW_MS:
+                slow = self._spout_slow_streak.get(sid, 0) + 1
+                self._spout_slow_streak[sid] = slow
+                if slow >= _SPOUT_SLOW_LIMIT:
+                    self._trip_spout_direct(
+                        sid, "sendFbo 连续 %d 帧超时（%.1fms > %.0fms）"
+                        % (slow, elapsed_ms, _SPOUT_SLOW_MS))
+                    return False
+            else:
+                self._spout_slow_streak[sid] = 0
+            self._spout_sent[sid] = self._spout_sent.get(sid, 0) + 1
+            return True
         except Exception as e:                                 # noqa: BLE001
-            self._spout_err = "sendFbo: %s" % e
+            self._trip_spout_direct(sid, "sendFbo: %s" % e)
+            return False
 
-    def _release_pack_buffers(self):
-        self._pack_key = None
-        for buf in self._pack_buffers:
-            try:
-                buf.release()
-            except Exception:
-                pass
-        self._pack_buffers.clear()
+    def _release_pack_buffers(self, sid=None):
+        states = getattr(self, "_pack_states", None)
+        if sid is None:
+            self._pack_key = None
+            for buf in list(getattr(self, "_pack_buffers", None) or ()):
+                try:
+                    buf.release()
+                except Exception:
+                    pass
+            if getattr(self, "_pack_buffers", None) is not None:
+                self._pack_buffers.clear()
+            if states is not None:
+                for st in list(states.values()):
+                    for buf in st.get("buffers") or ():
+                        try:
+                            buf.release()
+                        except Exception:
+                            pass
+                states.clear()
+            return
+        sid = str(sid)
+        if states is not None and sid in states:
+            st = states[sid]
+            st["key"] = None
+            for buf in st.get("buffers") or ():
+                try:
+                    buf.release()
+                except Exception:
+                    pass
+            st["buffers"] = []
+        if not sid and getattr(self, "_pack_buffers", None) is not None:
+            self._pack_key = None
+            self._pack_buffers.clear()
 
-    def _readback_image(self, width, height, fmt, pipeline):
-        """Rotate writable 1080p buffers for pipelined output, capped at 32 MiB.
+    def _readback_image(self, width, height, fmt, pipeline, *,
+                        max_bytes=8 * 1024 * 1024, allow_sync=False):
+        """Rotate writable readback QImages to avoid per-frame multi-MB allocations.
 
         The sender keeps at most two queued images and one being uploaded.
         Return a separate QImage handle *after* filling, so bits() detaches
         on reuse if a slower consumer still owns a snapshot.
         """
         key = (width, height, fmt)
-        if not pipeline or width * height * 4 > 8 * 1024 * 1024:
+        pools = getattr(self, "_readback_pools", None)
+        if pools is None:
+            pools = self._readback_pools = {}
+        if (not pipeline and not allow_sync) or width * height * 4 > max_bytes:
             self._readback_pool = []
+            pools.pop(key, None)
             return QImage(width, height, fmt)
-        if getattr(self, "_readback_shape", None) != key:
-            self._readback_shape = key
-            self._readback_pool = []
-        pool = self._readback_pool
+        pool = pools.get(key)
+        if pool is None:
+            if len(pools) >= 4:
+                pools.pop(next(iter(pools)), None)
+            pool = pools[key] = []
+        self._readback_shape = key
+        self._readback_pool = pool
         if len(pool) == 4:
             pool.append(pool.pop(0))
         else:
             pool.append(QImage(width, height, fmt))
         return pool[-1]
 
-    def _read_pixels(self, fbo, target, pipeline_key):
+    def _read_pixels(self, fbo, target, pipeline_key, sid=""):
         """Overlap one GL read with composition. Never publish the priming slot."""
         now = time.perf_counter()
-        if (pipeline_key is None or self._pack_disabled
-                or len(target) > 32 * 1024 * 1024):
-            self._pack_key = None
+        sid = str(sid or "")
+        states = getattr(self, "_pack_states", None)
+        if states is None:
+            states = self._pack_states = {}
+        st = states.get(sid)
+        if st is None:
+            if not sid:
+                st = states[sid] = {
+                    "buffers": getattr(self, "_pack_buffers", []),
+                    "key": getattr(self, "_pack_key", None),
+                    "time": float(getattr(self, "_pack_time", 0.0) or 0.0),
+                }
+            else:
+                st = states[sid] = {"buffers": [], "key": None, "time": 0.0}
+        if (pipeline_key is None or getattr(self, "_pack_disabled", False)
+                or len(target) > 36 * 1024 * 1024):
+            st["key"] = None
+            if not sid:
+                self._pack_key = None
             fbo.read_into(target, components=4, alignment=1)
             return True
         try:
-            if not self._pack_buffers or self._pack_buffers[0].size != len(target):
-                self._release_pack_buffers()
+            bufs = st["buffers"]
+            if not bufs or bufs[0].size != len(target):
+                if sid:
+                    self._release_pack_buffers(sid)
+                else:
+                    self._release_pack_buffers()
+                bufs = st["buffers"]
                 for _ in range(2):
-                    self._pack_buffers.append(self._ctx.buffer(reserve=len(target), dynamic=True))
-            write, previous = self._pack_buffers
-            ready = self._pack_key == pipeline_key and now - self._pack_time < .25
+                    bufs.append(self._ctx.buffer(reserve=len(target), dynamic=True))
+            write, previous = bufs
+            ready = st["key"] == pipeline_key and now - st["time"] < .25
             # Map the completed slot before enqueuing this frame's transfer.
             # Otherwise a blocking buffer read can also wait for the newer DMA.
             if ready:
@@ -827,9 +1056,13 @@ class SceneStage:
                     self._pack_reader = None
                     previous.read_into(target)
             fbo.read_into(write, components=4, alignment=1)
-            self._pack_buffers.reverse()
-            self._pack_key = pipeline_key
-            self._pack_time = now
+            bufs.reverse()
+            st["key"] = pipeline_key
+            st["time"] = now
+            if not sid:
+                self._pack_buffers = bufs
+                self._pack_key = pipeline_key
+                self._pack_time = now
             return ready
         except Exception:
             # A driver may not support pixel pack buffers. Keep the existing
@@ -839,7 +1072,8 @@ class SceneStage:
             fbo.read_into(target, components=4, alignment=1)
             return True
 
-    def compose(self, scene, readback=True, raw=False, read_target=None):
+    def compose(self, scene, readback=True, raw=False, read_target=None,
+                prune_textures=True):
         if self._failed:
             return None
         try:
@@ -885,14 +1119,15 @@ class SceneStage:
             normal = len(draws)
             for _op, quads in subtract.values():
                 draws.extend(quads)
-            for textures, kind in ((self._bc_textures, BcFrame), (self._nv12_textures, Nv12Frame)):
-                if textures is None:
-                    continue
-                active_slots = {str(lay.get('slot') or ('L:%d' % id(lay.get('img')))) for lay in layers
-                                if isinstance(lay.get('img'), kind)}
-                for slot in list(textures.slots):
-                    if slot not in active_slots:
-                        textures.release_slot(slot)
+            if prune_textures:
+                for textures, kind in ((self._bc_textures, BcFrame), (self._nv12_textures, Nv12Frame)):
+                    if textures is None:
+                        continue
+                    active_slots = {str(lay.get('slot') or ('L:%d' % id(lay.get('img')))) for lay in layers
+                                    if isinstance(lay.get('img'), kind)}
+                    for slot in list(textures.slots):
+                        if slot not in active_slots:
+                            textures.release_slot(slot)
             # BC/NV12 normalization uses its own FBO/viewport and disables blending.
             fbo_a.use()
             self._ctx.viewport = (0, 0, w, h)
@@ -943,16 +1178,18 @@ class SceneStage:
                 self._ctx.clear(0.0, 0.0, 0.0, 1.0)
             lut_img = scene.get("lut")
             lut_tex = self._lut_texture(lut_img) if lut_img is not None else None
+            sid = str(scene.get("sid") or "")
             # 最终 pass：场景（默认 720p）→ 输出 FBO（1080p）+ LUT + BGRA。
             ow = max(16, int(scene.get("out_w") or w))
             oh = max(16, int(scene.get("out_h") or h))
-            out_fbo = self._out_targets(ow, oh)
+            out_fbo = self._out_targets(ow, oh, sid=sid)
             if out_fbo is None:
                 return None
             fx_plan = scene.get("postfx")
             has_effects = bool(fx_plan and fx_plan.get("effects"))
-            if fx_plan and fx_plan.get("reset_trails") and self._postprocess is not None:
-                self._postprocess.trail_valid = False
+            _pp = self._postprocesses.get(sid)
+            if fx_plan and fx_plan.get("reset_trails") and _pp is not None:
+                _pp.trail_valid = False
             intermediate = has_effects or lut_tex is not None
             if intermediate:
                 # CPU effects operate at the internal canvas resolution, after
@@ -978,7 +1215,7 @@ class SceneStage:
                 self._final['u_use_lut'].value = 0.0
             self._vao_final.render(moderngl.TRIANGLE_STRIP)
             if intermediate:
-                passes = self._pixel_passes()
+                passes = self._pixel_passes(sid)
                 processed = (passes.apply(final_target, fx_plan, mapping_alpha=mapping_alpha)
                              if has_effects else final_target)
                 passes.draw(processed, out_fbo)
@@ -1016,7 +1253,7 @@ class SceneStage:
             _t_present = (time.perf_counter() - _tp) * 1000.0
             _ts = time.perf_counter()
             if bool(scene.get("spout")):
-                self._send_spout(sid, out_fbo, w, h)
+                self._send_spout(sid, out_fbo, ow, oh)
             _t_spout = (time.perf_counter() - _ts) * 1000.0
             if not readback:
                 self._pack_key = None
@@ -1033,13 +1270,15 @@ class SceneStage:
             # Read into the final owner. Never expose an image backed by a
             # rotating sink to the asynchronous Spout or GUI queues.
             fmt = QImage.Format_ARGB32_Premultiplied if alpha else QImage.Format_RGB32
-            img = None if raw else self._readback_image(ow, oh, fmt, scene.get("pipeline"))
+            img = None if raw else self._readback_image(
+                ow, oh, fmt, scene.get("pipeline"),
+                max_bytes=36 * 1024 * 1024, allow_sync=True)
             target = read_target if raw else img.bits()
             if target is not None and len(target) == ow * oh * 4 and hasattr(out_fbo, "read_into"):
                 key = None
                 if scene.get("pipeline") and not scene.get("blackout") and not scene.get("display"):
                     key = (sid, ow, oh, alpha, scene["pipeline"])
-                if not self._read_pixels(out_fbo, target, key):
+                if not self._read_pixels(out_fbo, target, key, sid=sid):
                     self._last_img = None
                     return None
                 data = target
@@ -1066,11 +1305,137 @@ class SceneStage:
             self._fail("%s: %s" % (type(e).__name__, e))
             return None
 
-    def _pixel_passes(self):
-        if self._postprocess is None:
+    def compose_mapping(self, mapping, readback=True, raw=False, read_target=None):
+        """在 GPU 渲染子进程内直接把已合成的各源屏输出 FBO 纹理按 Mapping 布局拼成整幅画布。
+
+        像素级对齐 mapping_render.draw()：支持 crop(%)、rotate(deg)、flip_x/flip_y、
+        opacity(%)、split UV 子区域与预乘 SourceOver 混合，零源屏 CPU 回读。
+        """
+        if self._failed:
+            return None
+        try:
+            if not self.ensure() or self._ctx is None:
+                return None
+            cw = max(16, int(mapping.get("w") or 1920))
+            ch = max(16, int(mapping.get("h") or 1080))
+            alpha = bool(mapping.get("alpha"))
+            sid = str(mapping.get("sid") or "__combined__")
+            out_fbo = self._out_targets(cw, ch, sid=sid)
+            if out_fbo is None:
+                return None
+            t0 = time.perf_counter()
+            out_fbo.use()
+            self._ctx.viewport = (0, 0, cw, ch)
+            self._ctx.disable(moderngl.DEPTH_TEST)
+            self._ctx.scissor = None
+            self._ctx.enable(moderngl.BLEND)
+            self._ctx.blend_equation = moderngl.FUNC_ADD
+            self._ctx.clear(0.0, 0.0, 0.0, 0.0 if alpha else 1.0)
+            self._set_blend("normal")
+
+            draws = []
+            for item in (mapping.get("items") or ()):
+                src_sid = str(item.get("source") or "")
+                src_fbo = self.get_output_fbo(src_sid)
+                if src_fbo is None or not src_fbo.color_attachments:
+                    continue
+                op = max(0.0, min(1.0, float(item.get("opacity", 100)) / 100.0))
+                if op <= 0.0:
+                    continue
+                x, y, w, h = item.get("rect") or (0, 0, cw, ch)
+                x, y, w, h = float(x), float(y), float(w), float(h)
+                if w <= 0.0 or h <= 0.0:
+                    continue
+                left, top, right, bottom = item.get("crop") or (0, 0, 0, 0)
+                u0 = float(left) / 100.0
+                u1 = (100.0 - float(right)) / 100.0
+                v0 = float(top) / 100.0
+                v1 = (100.0 - float(bottom)) / 100.0
+                suv = item.get("split_uv")
+                if suv is not None and len(suv) == 4:
+                    su0, sv0, su1, sv1 = (float(suv[0]), float(suv[1]),
+                                          float(suv[2]), float(suv[3]))
+                    du, dv = su1 - su0, sv1 - sv0
+                    u0, u1 = su0 + u0 * du, su0 + u1 * du
+                    v0, v1 = sv0 + v0 * dv, sv0 + v1 * dv
+                rot = int(item.get("rotate") or 0)
+                flip_x = bool(item.get("flip_x"))
+                flip_y = bool(item.get("flip_y"))
+                cx = x + w * 0.5
+                cy = y + h * 0.5
+                lw, lh = (h, w) if (rot % 180) else (w, h)
+                hw, hh = lw * 0.5, lh * 0.5
+                rad = float(rot) * 3.141592653589793 / 180.0
+                ca, sa = (1.0, 0.0) if abs(rad) < 1e-9 else (
+                    float(np.cos(rad)), float(np.sin(rad)))
+                verts = []
+                for lx, ly, u, v in ((-hw, -hh, u0, v0), (hw, -hh, u1, v0),
+                                     (-hw, hh, u0, v1), (hw, hh, u1, v1)):
+                    if flip_x:
+                        lx = -lx
+                    if flip_y:
+                        ly = -ly
+                    px = cx + lx * ca - ly * sa
+                    py = cy + lx * sa + ly * ca
+                    # out_fbo 与 src_fbo 均为 top-down（GL row 0 = 图像顶部）
+                    nx = px / float(cw) * 2.0 - 1.0
+                    ny = py / float(ch) * 2.0 - 1.0
+                    verts.extend((nx, ny, u, v))
+                draws.append((src_fbo.color_attachments[0], op, struct.pack("<16f", *verts)))
+
+            if draws:
+                blob = b"".join(d[2] for d in draws)
+                self._vbo.write(blob)
+                for i, (tex, op, _b) in enumerate(draws):
+                    self._prog["u_tex"].value = 0
+                    self._prog["u_opacity"].value = op
+                    self._prog["u_bgra"].value = 0
+                    self._prog["u_premul"].value = 0
+                    tex.use(0)
+                    self._vao.render(moderngl.TRIANGLE_STRIP, 4, i * 4)
+            if self._dummy is not None:
+                self._dummy.use(0)
+
+            if bool(mapping.get("display")):
+                self._present_frame(out_fbo, cw, ch, True)
+            if bool(mapping.get("spout")):
+                self._send_spout(sid, out_fbo, cw, ch)
+            if not readback:
+                self._last_ms = (time.perf_counter() - t0) * 1000.0
+                return None
+            fmt = QImage.Format_ARGB32_Premultiplied if alpha else QImage.Format_RGB32
+            img = None if raw else self._readback_image(
+                cw, ch, fmt, mapping.get("pipeline"),
+                max_bytes=36 * 1024 * 1024, allow_sync=True)
+            target = read_target if raw else img.bits()
+            if target is not None and len(target) == cw * ch * 4 and hasattr(out_fbo, "read_into"):
+                key = None
+                if mapping.get("pipeline") and not mapping.get("display"):
+                    key = (sid, cw, ch, alpha, mapping["pipeline"])
+                if not self._read_pixels(out_fbo, target, key, sid=sid):
+                    return None
+                data = target
+            else:
+                data = out_fbo.read(components=4, alignment=1)
+                if not raw:
+                    img = QImage(data, cw, ch, cw * 4, fmt).copy()
+            self._readback_bytes += cw * ch * 4
+            if raw:
+                return data, cw, ch
+            return QImage(img)
+        except Exception as e:                                 # noqa: BLE001
+            self._log("GPU Mapping 合成异常：%s" % e)
+            return None
+
+    def _pixel_passes(self, sid=""):
+        sid = str(sid or "")
+        pp = self._postprocesses.get(sid)
+        if pp is None:
             from gpu_postprocess import GpuPostprocess
-            self._postprocess = GpuPostprocess(self._ctx)
-        return self._postprocess
+            pp = GpuPostprocess(self._ctx)
+            self._postprocesses[sid] = pp
+        self._postprocess = pp
+        return pp
 
     def read_image(self, width, height):
         """Read only a GPU-scaled preview; the full output FBO stays intact."""
@@ -1110,6 +1475,7 @@ class SceneStage:
 
     def close(self):
         self._readback_pool = []
+        self._readback_pools.clear()
         self._last_img = None
         try:
             if self._window is not None:
@@ -1129,9 +1495,13 @@ class SceneStage:
             if self._build_pass is not None:
                 self._build_pass.close()
                 self._build_pass = None
-            if self._postprocess is not None:
-                self._postprocess.close()
-                self._postprocess = None
+            for pp in list(self._postprocesses.values()):
+                try:
+                    pp.close()
+                except Exception:                              # noqa: BLE001
+                    pass
+            self._postprocesses.clear()
+            self._postprocess = None
             self._release_pack_buffers()
             for target in self._preview_fbos.values():
                 target.color_attachments[0].release()
@@ -1143,19 +1513,45 @@ class SceneStage:
                 except Exception:                              # noqa: BLE001
                     pass
             self._spout_senders.clear()
+            for obj in (self._spout_vao, self._spout_prog):
+                if obj is not None:
+                    try:
+                        obj.release()
+                    except Exception:                          # noqa: BLE001
+                        pass
+            self._spout_vao = self._spout_prog = None
+            for fb in list(self._spout_fbos.values()):
+                try:
+                    fb.color_attachments[0].release()
+                    fb.release()
+                except Exception:                              # noqa: BLE001
+                    pass
+            self._spout_fbos.clear()
+            self._spout_fbo = None
+            self._spout_fbo_key = None
             for rec in list(self._tex_slots.values()):
                 try:
                     rec["tex"].release()
                 except Exception:                              # noqa: BLE001
                     pass
             self._tex_slots.clear()
-            for fbo in (self._fbo_a, self._fbo_b, self._fbo_out):
+            for fa, fb in list(self._work_fbos.values()):
+                for fbo in (fa, fb):
+                    try:
+                        fbo.color_attachments[0].release()
+                        fbo.release()
+                    except Exception:                          # noqa: BLE001
+                        pass
+            self._work_fbos.clear()
+            for _k, fbo in list(self._out_fbos.values()):
                 try:
                     if fbo is not None:
+                        fbo.color_attachments[0].release()
                         fbo.release()
                 except Exception:                              # noqa: BLE001
                     pass
-            self._fbo_a = self._fbo_b = None
+            self._out_fbos.clear()
+            self._fbo_a = self._fbo_b = self._fbo_out = None
             if self._lut_tex is not None:
                 try:
                     self._lut_tex.release()

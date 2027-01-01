@@ -6,6 +6,8 @@ QThread 引用挂在主窗口实例（`self.win`）上，并由 `MainWindow` 保
 以保证 `data_management.py` 与既有测试/脚本 100% 兼容。
 """
 import os
+import queue
+import threading
 import time
 from pathlib import Path
 
@@ -31,6 +33,55 @@ class MusicWorkflowController:
 
     def __init__(self, win):
         self.win = win
+        self._fp_drop_q = None
+        self._fp_drop_thr = None
+
+    def _schedule_drop_fingerprints(self, sids):
+        """后台单守护线程异步执行指纹删除，避免 SQLite DELETE/commit 阻塞 GUI 主线程。"""
+        win = self.win
+        ids = [int(x) for x in (sids or ()) if x]
+        if not ids:
+            return
+        # 先在主线程 O(1) 收紧内存白名单，被删曲目立刻不再命中识别。
+        try:
+            db = getattr(win, "_fp_db", None)
+            _prov = getattr(win, "_allowed_song_ids", None)
+            if db is not None and callable(_prov):
+                db.set_allowed(_prov())
+        except Exception:                                        # noqa: BLE001
+            pass
+        try:
+            q = self._fp_drop_q
+            thr = self._fp_drop_thr
+            if q is None or thr is None or not thr.is_alive():
+                q = queue.Queue()
+
+                def _worker(_qref=q):
+                    while True:
+                        try:
+                            batch = _qref.get()
+                        except Exception:                        # noqa: BLE001
+                            return
+                        if batch is None:
+                            return
+                        try:
+                            _drop = getattr(win, "_drop_fingerprints", None)
+                            if callable(_drop):
+                                _ns, _nr = _drop(batch)
+                                if _ns or _nr:
+                                    print("[曲库] 从曲库移除：后台删除失效指纹 %d 首 / %d 行"
+                                          % (_ns, _nr))
+                        except Exception as _e:                  # noqa: BLE001
+                            print("[曲库] 从曲库移除：后台删除指纹失败（不影响列表）：%s" % _e)
+
+                thr = threading.Thread(
+                    target=_worker, daemon=True, name="autovj-fp-drop")
+                self._fp_drop_q = q
+                self._fp_drop_thr = thr
+                thr.start()
+            q.put_nowait(ids)
+        except Exception as _e:                                  # noqa: BLE001
+            print("[曲库] 从曲库移除：投递后台指纹删除失败（不影响列表）：%s" % _e)
 
     def open_music_library(self):
         """打开音乐曲库 —— 它现在是**第 3 页**（曲库·曲风）里的整页面板，不再是弹窗。"""
@@ -287,12 +338,19 @@ class MusicWorkflowController:
             from companion_operations import reuse
             from data_tasks import run_task
             from copy import deepcopy
-            trial = {"music_library": portable, "music_meta": deepcopy(win.cfg.data.get("music_meta", {}))}
+            # 仅深拷贝本次伴随载入涉及的曲目子集，避免主线程整库 deepcopy 上千首 music_meta。
+            _all_meta = win.cfg.data.get("music_meta", {}) or {}
+            _sub_meta = {
+                p: deepcopy(_all_meta[p])
+                for p in portable
+                if p in _all_meta
+            }
+            trial = {"music_library": portable, "music_meta": _sub_meta}
             try:
                 report = run_task(win, T("正在载入音乐伴随分析…"),
                     lambda progress, cancelled: reuse(trial, Path(app_base_dir()), progress=progress, cancelled=cancelled))
                 win.cfg.data.setdefault("music_meta", {}).update(trial["music_meta"])
-                win.cfg.save(force=True)
+                win.cfg.save()
                 if report["failures"]:
                     QMessageBox.warning(win, T("伴随分析文件"), "\n".join(
                         f"{item['path']}: {item['error']}" for item in report["failures"][:20]))
@@ -766,15 +824,7 @@ class MusicWorkflowController:
         except Exception:                                        # noqa: BLE001
             pass
         if sids:
-            try:
-                _drop = getattr(win, "_drop_fingerprints", None)
-                if callable(_drop):
-                    _ns, _nr = _drop(sids)
-                    if _ns or _nr:
-                        print("[曲库] 从曲库移除：同时删除失效指纹 %d 首 / %d 行"
-                              % (_ns, _nr))
-            except Exception as _e:                              # noqa: BLE001
-                print("[曲库] 从曲库移除：删除指纹失败（不影响列表）：%s" % _e)
+            self._schedule_drop_fingerprints(sids)
         dlg = getattr(win, "music_dialog", None)
         if dlg:
             dlg.refresh()
@@ -816,23 +866,29 @@ class MusicWorkflowController:
                 _prov = getattr(win, "_allowed_song_ids", None)
                 keep = None
                 if len(sids) > 12 and callable(_prov):
-                    import fp as _fpmod
                     keep = set(_prov()) | protected
-                    ns, nr = _fpmod.purge_except(db.conn, keep)
+                    if hasattr(db, "purge_except"):
+                        ns, nr = db.purge_except(keep)
+                    else:
+                        import fp as _fpmod
+                        ns, nr = _fpmod.purge_except(db.conn, keep)
                 else:
-                    ns = nr = 0
-                    for sid in sids:
-                        try:
-                            cur = db.conn.execute(
-                                "DELETE FROM fingerprints WHERE song_id=?",
-                                (int(sid),))
-                            rc = int(cur.rowcount or 0)
-                        except Exception:                        # noqa: BLE001
-                            continue
-                        if rc:
-                            ns += 1
-                            nr += rc
-                    db.conn.commit()
+                    if hasattr(db, "delete_songs"):
+                        ns, nr = db.delete_songs(sids)
+                    else:
+                        ns = nr = 0
+                        for sid in sids:
+                            try:
+                                cur = db.conn.execute(
+                                    "DELETE FROM fingerprints WHERE song_id=?",
+                                    (int(sid),))
+                                rc = int(cur.rowcount or 0)
+                            except Exception:                    # noqa: BLE001
+                                continue
+                            if rc:
+                                ns += 1
+                                nr += rc
+                        db.conn.commit()
                     if callable(_prov):
                         keep = _prov()
                 if keep is not None:

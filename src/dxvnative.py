@@ -74,7 +74,7 @@ def available():
 def parse_header(buf):
     """解析 DXV 帧头 → (fmt, raw, off, plen)；不支持/非法返回 None。
 
-    fmt: 1=DXT1(BC1) / 5=DXT5(BC3)。YCG6/YG10 与旧式帧头都会返回 None（走软解）。
+    fmt: 1=DXT1(BC1) / 5=DXT5(BC3)。YCG6/YG10 与旧式帧头返回 None（YCG6/YG10 走 YCoCg GPU 着色器管线）。
     """
     d = _load()
     if d is None or not buf:

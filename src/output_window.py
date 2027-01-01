@@ -464,10 +464,15 @@ class OutputWindow(QWidget):
 
     def _reassert_fullscreen_later(self, screen):
         for delay in (0, 120, 400):
-            QTimer.singleShot(delay, lambda s=screen: self._reassert_fullscreen(s))
+            # 绑定 self 为 QObject receiver：窗口销毁时 Qt 自动取消挂起的定时器，
+            # 避免触发 libshiboken "Internal C++ object (OutputWindow) already deleted"。
+            QTimer.singleShot(delay, self, lambda s=screen: self._reassert_fullscreen(s))
 
     def _reassert_fullscreen(self, screen):
-        if not self.is_output_fullscreen():
+        try:
+            if not self.is_output_fullscreen():
+                return
+        except RuntimeError:
             return
         try:
             g = screen.geometry()
@@ -477,7 +482,10 @@ class OutputWindow(QWidget):
             pass
         # 窗口重建/换屏后 EXSTYLE 可能被重置，这里补一次任务栏按钮
         if getattr(self, "_want_taskbar_button", False):
-            self._force_taskbar_button()
+            try:
+                self._force_taskbar_button()
+            except RuntimeError:
+                pass
 
     def _force_taskbar_button(self):
         """给「不接收焦点」的顶层输出窗补 Windows 任务栏按钮。
