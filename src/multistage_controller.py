@@ -266,17 +266,19 @@ class MultiStageController:
         sid = str(s.get("id") or "")
         all_ids = [str(l.lid) for l in _mw.engine.layers]
         used = [str(x) for x in _om.effective_layers(cfg, s, all_ids)]
-        # 用满全部图层时不必过滤（None 更快、也不会因 lid 类型差异漏行）
-        filt = None if len(used) >= len(all_ids) else used
+        # 仅当顺序与全量完全一致时跳过过滤，否则保留每屏独立图层顺序
+        filt = None if used == all_ids else used
         main = _om.main_screen(cfg)
         if main is not None and sid == str(main.get("id")):
             p = _mw.layers_panel
+            p.screen_id = sid               # ★ 先绑定 screen_id 再建行，避免眼/Solo 读成单屏态
             p.set_layer_ids(filt)          # 内部会按需 rebuild
-            _mw._ensure_panel_rows(p)     # 兜底：引擎图层数变了但没人重建过
+            _mw._ensure_panel_rows(p)     # 兜底：引擎图层数/索引变了但没人重建过
             return p
         p = _mw._screen_panels.get(sid)
         if p is None:
             p = LayerStackPanel(_mw, layer_ids=filt)
+            p.screen_id = sid               # ★ 先绑定 screen_id 再建行，确保按屏显示眼/Solo
             _mw._screen_panels[sid] = p
             p.rebuild()                     # ★ 新栈必须建一次行（否则是空面板）
             try:
@@ -294,19 +296,24 @@ class MultiStageController:
             except Exception:                                     # noqa: BLE001
                 pass
         else:
+            p.screen_id = sid
             p.set_layer_ids(filt)
             _mw._ensure_panel_rows(p)
         return p
 
     @staticmethod
     def _ensure_panel_rows(p):
-        """兜底：面板的行数应与"该显示的图层数"一致，不一致就重建。
+        """兜底：面板的行必须与"该显示的图层"在索引、lid 和结构上完全一致，否则重建。
 
-        为什么需要：`set_layer_ids` 只在**过滤集合变化**时重建，而引擎图层增删由
-        `refresh_all_layer_blocks()` 广播 —— 万一有代码路径直接改 `engine.layers`
-        没走广播，这里能自愈，不至于出现"块里少一行/多一行"。
+        为什么需要：`set_layer_ids` 在过滤列表相同但 `engine.layers` 索引发生偏移时
+        可能不会触发；只比 `len(rows)` 无法发现同长度下的索引错位。
         """
         try:
+            chk = getattr(p, "rows_match_visible", None)
+            if callable(chk):
+                if not chk():
+                    p.rebuild()
+                return
             if len(p.rows) != len(p._visible_layers()):
                 p.rebuild()
         except Exception:                                         # noqa: BLE001
@@ -451,6 +458,8 @@ class MultiStageController:
             except Exception:                                  # noqa: BLE001
                 pass
             panel.screen_id = None
+            if getattr(panel, "btn_reuse", None) is not None:
+                panel.btn_reuse.setVisible(False)
         except Exception:                                      # noqa: BLE001
             pass
         finally:
@@ -526,14 +535,20 @@ class MultiStageController:
             #   所以下面 `else:` 里那句占位提示**永远走不到** ⇒ 新建独立屏是一块纯空框，
             #   只有标题、一个字都不解释。这里在图层栈**上方**加一条灰字提示，
             #   由 `_refresh_block_styles()` 按 rows 数决定显隐。
-            _hint = QLabel(T("该屏还没有图层 —— 点「+ 新建图层」建一个"))
+            _hint = QLabel(T("该屏还没有图层 —— 点「+ 图层」新建，或点「复用」引用已有图层"))
             _hint.setWordWrap(True)
             _hint.setStyleSheet("color:#8a8a8a;font-size:11px;padding:2px 4px;")
             _hint.setVisible(len(getattr(panel, "rows", []) or []) == 0)
             blk._empty_hint = _hint
-            # 这块栈属于哪块屏（「+ 图层」据此把新层只挂到这一屏）
+            # 这块栈属于哪块屏（「+ 图层」与「复用」据此操作这一屏）
             try:
                 panel.screen_id = sid
+                if getattr(panel, "btn_reuse", None) is not None:
+                    _editable_n = sum(
+                        1 for _sc in ((cfg or {}).get("screens") or [])
+                        if str(_sc.get("type") or "") in ("main", "independent"))
+                    panel.btn_reuse.setVisible(
+                        str(s.get("type") or "") in ("main", "independent") and _editable_n >= 2)
             except Exception:                                     # noqa: BLE001
                 pass
             body.addWidget(_hint)
@@ -950,7 +965,7 @@ class MultiStageController:
         #   把复制屏的源从主屏改成独立屏，块里的行数不会变）。
         filt_sig = tuple(
             (str(s.get("id")), str(s.get("type")), str(s.get("source_id") or ""),
-             tuple(sorted(str(x) for x in (s.get("layers") or [])))
+             tuple(str(x) for x in (s.get("layers") or []))
              if s.get("layers") is not None else None)
             for s in screens)
         sig_all = (sig, filt_sig)
@@ -1057,7 +1072,8 @@ class MultiStageController:
         except Exception as e:                                    # noqa: BLE001
             _mw._log_ui_error("_rebuild_multi_blocks.cols_equal", e)
         _mw._refresh_block_styles(cfg)
-        # 新建的栈马上把行/高亮画出来（否则要等下一次广播）
+        # 新建/复用后的栈马上刷新行头（名称/独立眼/Solo/🔗N屏徽章）与播放高亮
+        _mw._layers_call("refresh_header")
         _mw._layers_call("refresh_playing")
         # ★ 块区高度按块数重新分配（数量变了强制；手拖过则按比例还原）
         if _mw._blocks_split_user_set and not count_changed:
@@ -1127,7 +1143,11 @@ class MultiStageController:
         _mw._blocks_split_user_set = False     # 退出多屏：手拖标记复位
         _mw._blocks_cols_user_set = False      # 左右分栏比例也复位（下次进多屏回到 1:1）
         # ★ 2026-11-11（用户：独立屏幕的图层会加到单屏这边，不应该）：
-        #   退出多屏后按主屏 `layers` 收紧过滤，别让独立屏专属图层冒到单屏演出台。
+        #   先清 screen_id 再按主屏 `layers` 收紧过滤，避免复用徽章/按屏眼状态残留到单屏。
+        try:
+            _mw.layers_panel.screen_id = None
+        except Exception:                                      # noqa: BLE001
+            pass
         _mw._apply_single_stage_layer_filter()
         try:
             # 图层栈可能正躺在某块图层配置块的布局里 ⇒ 先从所有块里摘掉再搬走
@@ -1148,6 +1168,7 @@ class MultiStageController:
         try:
             _mw._restore_layer_panel_style(_mw.layers_panel)
             _mw.layers_panel.screen_id = None
+            _mw.layers_panel.refresh_header()
         except Exception:                                      # noqa: BLE001
             pass
         try:

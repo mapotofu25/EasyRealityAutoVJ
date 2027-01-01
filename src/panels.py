@@ -3742,8 +3742,10 @@ class LayerStackPanel(QWidget):
         #   `screen["layers"]`，就能"N 份图层配置同时显示、各自可编辑"。
         #   ⚠ 过滤只影响**显示哪些行**：`self.rows` 的位置 ≠ 引擎图层索引，
         #     所以下面所有"行位置 ↔ 引擎索引"的换算都走 `_pos_of` / `_idx_of`。
+        self._layer_id_order = (None if layer_ids is None
+                                else [str(x) for x in layer_ids])
         self.layer_ids = (None if layer_ids is None
-                          else set(str(x) for x in layer_ids))
+                          else set(self._layer_id_order))
         #: 这块栈属于哪个屏幕（多屏块里由 `_make_screen_block()` 设；
         #  单屏演出台那份保持 None ⇒ 「+ 图层」按"归主屏"处理）。
         self.screen_id = None
@@ -3799,6 +3801,13 @@ class LayerStackPanel(QWidget):
         self.btn_h.setStyleSheet(self._btn_row_h_style())
         self.btn_h.clicked.connect(self._open_row_h_popup)
         bar.addWidget(self.btn_h)
+        self.btn_reuse = QPushButton("复用")
+        self.btn_reuse.setObjectName("btnReuseLayer")
+        self.btn_reuse.setToolTip("从其他屏幕复用已有图层（共享画面与素材进度，零额外解码）")
+        self.btn_reuse.setVisible(False)
+        self.btn_reuse.clicked.connect(
+            lambda _c=False: main.reuse_layers_to_screen(getattr(self, "screen_id", None)))
+        bar.addWidget(self.btn_reuse)
         self.btn_add = QPushButton("+ 图层")
         # ★ 2026-11-09（用户：「每一个图层、每一个屏幕的图层自己建」）：
         #   在这里点「+ 图层」⇒ 新层只属于**这一块屏**（`screen_id` 由建块时设好）。
@@ -3981,11 +3990,21 @@ class LayerStackPanel(QWidget):
 
     # ---- 图层过滤（多屏 H1：每块屏一个栈）----
     def _visible_layers(self):
-        """要显示的 `(引擎索引, 图层)` 列表（按 `layer_ids` 过滤；None = 全部）。"""
+        """要显示的 `(引擎索引, 图层)` 列表（按 `layer_ids` 过滤并保留该屏独立顺序；None = 全部）。"""
         out = []
         try:
             layers = list(self.main.engine.layers or [])
         except Exception:                                          # noqa: BLE001
+            return out
+        order = getattr(self, "_layer_id_order", None)
+        if order is not None:
+            by_id = {str(getattr(lay, "lid", "")): (i, lay) for i, lay in enumerate(layers)}
+            seen = set()
+            for x in order:
+                k = str(x)
+                if k in by_id and k not in seen:
+                    seen.add(k)
+                    out.append(by_id[k])
             return out
         for i, lay in enumerate(layers):
             if self.layer_ids is not None and str(getattr(lay, "lid", "")) not in self.layer_ids:
@@ -3993,12 +4012,56 @@ class LayerStackPanel(QWidget):
             out.append((i, lay))
         return out
 
+    @staticmethod
+    def _row_struct_sig(lay):
+        """图层头结构签名：自动/KV/码表类型变化时不能直接复用旧行头。"""
+        return (
+            bool(getattr(lay, "auto_mode", False)),
+            bool(getattr(lay, "is_kv", False)),
+            bool(getattr(lay, "is_cuesheet", False)),
+        )
+
+    def _live_idx(self, obj):
+        """按行头的 `_lid` 实时反查当前 `engine.layers` 索引，杜绝陈旧索引错位。"""
+        lid = str(getattr(obj, "_lid", "") or "")
+        if lid:
+            try:
+                for i, lay in enumerate(self.main.engine.layers or ()):
+                    if str(getattr(lay, "lid", "") or "") == lid:
+                        return i
+            except Exception:                                  # noqa: BLE001
+                pass
+        return int(getattr(obj, "_layer_idx", -1))
+
+    def rows_match_visible(self):
+        """检查当前已建行是否与 `_visible_layers()` 在索引、lid、对象身份和结构上完全一致。"""
+        try:
+            vis = self._visible_layers()
+            if len(self.rows) != len(vis):
+                return False
+            for (hdr, _grid), (i, lay) in zip(self.rows, vis):
+                if int(getattr(hdr, "_layer_idx", -1)) != int(i):
+                    return False
+                if str(getattr(hdr, "_lid", "") or "") != str(getattr(lay, "lid", "") or ""):
+                    return False
+                if getattr(hdr, "_lay", None) is not lay:
+                    return False
+                if getattr(hdr, "_struct_sig", None) != self._row_struct_sig(lay):
+                    return False
+            return True
+        except Exception:                                      # noqa: BLE001
+            return False
+
     def set_layer_ids(self, layer_ids):
-        """改过滤集合（屏幕的"使用的图层"变了）⇒ 重建这棵栈。"""
-        new = None if layer_ids is None else set(str(x) for x in layer_ids)
-        if new == self.layer_ids:
+        """改过滤集合或顺序（屏幕的"使用的图层"变了）⇒ 重建这棵栈。"""
+        new_order = None if layer_ids is None else [str(x) for x in layer_ids]
+        new_set = None if new_order is None else set(new_order)
+        if (new_order == getattr(self, "_layer_id_order", None)
+                and new_set == self.layer_ids
+                and self.rows_match_visible()):
             return
-        self.layer_ids = new
+        self._layer_id_order = new_order
+        self.layer_ids = new_set
         self.rebuild()
 
     def _pos_of(self, idx):
@@ -4479,14 +4542,14 @@ class LayerStackPanel(QWidget):
                     gp = obj.mapToGlobal(gp)
                 idx = self._row_index_at(gp.y())
                 if idx is None and self.rows:
-                    idx = len(self.rows) - 1
+                    idx = self._idx_of(len(self.rows) - 1)
                 if idx is not None and self._container_drop(idx, ev.source(), ev.mimeData()):
                     ev.acceptProposedAction()
                     return True
                 return False
         # 图层名双击 → 重命名
         if t == QEvent.MouseButtonDblClick and getattr(obj, "_is_name", False):
-            self.main._cur_layer = obj._layer_idx
+            self.main._cur_layer = self._live_idx(obj)
             self.main.layer_rename()
             return True
         # 拖放到行容器/图层头上 → 加入到该图层
@@ -4515,10 +4578,12 @@ class LayerStackPanel(QWidget):
         rl.setSpacing(0)
         hdr = self._build_header(i, lay)
         hdr._layer_idx = i
+        hdr._lid = str(getattr(lay, "lid", "") or "")
+        hdr._struct_sig = self._row_struct_sig(lay)
         hdr.setAcceptDrops(True)
         hdr.installEventFilter(self)
         row._layer_idx = i
-        row._lid = str(getattr(lay, "lid", "") or "")
+        row._lid = hdr._lid
         row.setAcceptDrops(True)
         row.installEventFilter(self)
         rl.addWidget(hdr)
@@ -4587,71 +4652,95 @@ class LayerStackPanel(QWidget):
             self._cue_row_sig = {}
         except Exception:                                  # noqa: BLE001
             pass
-        for i, lay in self._visible_layers():      # ★ 只建**该显示**的行（过滤见 `layer_ids`）
-            lid = str(getattr(lay, "lid", "") or "")
-            row = old.pop(lid, None) if lid else None
-            if row is not None:
-                # 2) 复用：行头/素材格都保留；序号闭包改成运行时读 `f._layer_idx`
-                try:
-                    rl = row.layout()
-                    hdr = rl.itemAt(0).widget() if rl.count() > 0 else None
-                    if hdr is None:
-                        raise RuntimeError("no header")
-                    hdr._layer_idx = i
+        self._in_rebuild = True
+        reused_idxs = []
+        try:
+            for i, lay in self._visible_layers():      # ★ 只建**该显示**的行（过滤见 `layer_ids`）
+                lid = str(getattr(lay, "lid", "") or "")
+                want_struct = self._row_struct_sig(lay)
+                row = old.pop(lid, None) if lid else None
+                if row is not None:
+                    # 2) 复用：行头/素材格都保留；但类型结构变了必须重建，且复用后重刷行头文本/开关/徽章
                     try:
-                        _g = getattr(hdr, "_grip", None)
-                        if _g is not None:
-                            _g._idx = i
-                    except Exception:                      # noqa: BLE001
-                        pass
-                    for _w in hdr.findChildren(QWidget):
-                        if hasattr(_w, "_layer_idx"):
-                            try:
-                                _w._layer_idx = i
-                            except Exception:              # noqa: BLE001
-                                pass
-                    row._layer_idx = i
-                    grid = rl.itemAt(2).widget() if rl.count() > 2 else None
-                except Exception:                          # noqa: BLE001
-                    row, hdr, grid = None, None, None
-                if grid is None:
-                    row, hdr, grid = self._create_row_widget(i, lay)
+                        rl = row.layout()
+                        hdr = rl.itemAt(0).widget() if rl.count() > 0 else None
+                        if hdr is None or getattr(hdr, "_struct_sig", None) != want_struct:
+                            raise RuntimeError("header incompatible")
+                        hdr._layer_idx = i
+                        hdr._lid = lid
+                        hdr._lay = lay
+                        hdr._struct_sig = want_struct
+                        try:
+                            _g = getattr(hdr, "_grip", None)
+                            if _g is not None:
+                                _g._idx = i
+                                _g._lid = lid
+                        except Exception:                      # noqa: BLE001
+                            pass
+                        for _w in hdr.findChildren(QWidget):
+                            if hasattr(_w, "_layer_idx"):
+                                try:
+                                    _w._layer_idx = i
+                                except Exception:              # noqa: BLE001
+                                    pass
+                            if hasattr(_w, "_lid"):
+                                try:
+                                    _w._lid = lid
+                                except Exception:              # noqa: BLE001
+                                    pass
+                        row._layer_idx = i
+                        row._lid = lid
+                        grid = rl.itemAt(2).widget() if rl.count() > 2 else None
+                    except Exception:                          # noqa: BLE001
+                        try:
+                            row.setParent(None)
+                            row.deleteLater()
+                        except Exception:                      # noqa: BLE001
+                            pass
+                        row, hdr, grid = None, None, None
+                    if grid is None:
+                        row, hdr, grid = self._create_row_widget(i, lay)
+                        self.rows.append((hdr, grid))
+                        self.vbox.insertWidget(self.vbox.count() - 1, row)
+                        self._fill_row(i, lay)
+                        row._clip_sig = self._clip_sig_of(lay)
+                        continue
+                    grid.layer_idx = i
+                    _cue = bool(getattr(lay, "is_cuesheet", False))
+                    if bool(getattr(grid, "cue_mode", False)) != _cue:
+                        grid.set_cue_mode(_cue)
+                        _sig = None
+                    else:
+                        _sig = self._clip_sig_of(lay)
                     self.rows.append((hdr, grid))
                     self.vbox.insertWidget(self.vbox.count() - 1, row)
-                    self._fill_row(i, lay)
-                    row._clip_sig = self._clip_sig_of(lay)
+                    reused_idxs.append(i)
+                    missing = (getattr(lay, "auto_mode", False) and not getattr(self.main.engine, "running", False)
+                               and any(grid.item(k).icon().isNull() for k in range(grid.count())))
+                    if _cue or missing or _sig != getattr(row, "_clip_sig", object()):
+                        self._fill_row(i, lay)
+                        row._clip_sig = _sig
+                    else:
+                        self._row_sig[i] = _sig
                     continue
-                grid.layer_idx = i
-                _cue = bool(getattr(lay, "is_cuesheet", False))
-                if bool(getattr(grid, "cue_mode", False)) != _cue:
-                    grid.set_cue_mode(_cue)
-                    _sig = None
-                else:
-                    _sig = self._clip_sig_of(lay)
+                # 3) 新行
+                row, hdr, grid = self._create_row_widget(i, lay)
                 self.rows.append((hdr, grid))
                 self.vbox.insertWidget(self.vbox.count() - 1, row)
-                missing = (getattr(lay, "auto_mode", False) and not getattr(self.main.engine, "running", False)
-                           and any(grid.item(k).icon().isNull() for k in range(grid.count())))
-                if _cue or missing or _sig != getattr(row, "_clip_sig", object()):
-                    self._fill_row(i, lay)
-                    row._clip_sig = _sig
-                else:
-                    self._row_sig[i] = _sig
-                continue
-            # 3) 新行
-            row, hdr, grid = self._create_row_widget(i, lay)
-            self.rows.append((hdr, grid))
-            self.vbox.insertWidget(self.vbox.count() - 1, row)
-            self._fill_row(i, lay)
-            row._clip_sig = self._clip_sig_of(lay)
-        # 4) 真正删掉的行
-        for w in old.values():
-            try:
-                w.setParent(None)
-                w.deleteLater()
-            except Exception:                              # noqa: BLE001
-                pass
-        self.refresh_playing()
+                self._fill_row(i, lay)
+                row._clip_sig = self._clip_sig_of(lay)
+            # 4) 真正删掉的行
+            for w in old.values():
+                try:
+                    w.setParent(None)
+                    w.deleteLater()
+                except Exception:                              # noqa: BLE001
+                    pass
+            for _ri in reused_idxs:
+                self.refresh_header(_ri)
+            self.refresh_playing()
+        finally:
+            self._in_rebuild = False
 
     @staticmethod
     def _role_style(role, compact=False):
@@ -4738,12 +4827,16 @@ class LayerStackPanel(QWidget):
         f.setObjectName("layerHeader")
         f._lay = lay   # apply_theme 重设样式时取回图层属性
         f._layer_idx = idx
+        f._lid = str(getattr(lay, "lid", "") or "")
+        f._struct_sig = self._row_struct_sig(lay)
         # 注意：必须用 #id 作用域，否则会串到下拉弹出列表导致文字看不清；
         # 也不能用 #layerHeader QPushButton 这类带 ID 的兜底规则，否则会盖掉按钮自身 :checked 状态色
         f.setStyleSheet(self._header_style(lay))
         f.setContextMenuPolicy(Qt.CustomContextMenu)
         f.customContextMenuRequested.connect(
-            lambda pos: self.main.layer_menu(int(f._layer_idx), f.mapToGlobal(pos)))
+            lambda pos: self.main.layer_menu(
+                self._live_idx(f), f.mapToGlobal(pos),
+                screen_id=getattr(self, "screen_id", None)))
         h = QHBoxLayout(f)
         # ★★ 2026-11-06（用户：「图标下面显示不全了」+「行高缩小了素材间距也该缩」）：
         #   整行的高度 = max(图层头最小高, 格子高)。原来图层头被**里面的控件**撑到 73px
@@ -4791,23 +4884,29 @@ class LayerStackPanel(QWidget):
         f._hdr_lay, f._tog, f._right = h, _tog, _right
         f._compact_hdr = None          # 未定档 ⇒ 建完 `_apply_row_metrics` 会按当前行高应用
 
-        btn_vis = QPushButton("👁️" if lay.visible else "◌")
+        _sid = getattr(self, "screen_id", None)
+        _vis_getter = getattr(self.main, "_layer_vis_state", None)
+        _solo_getter = getattr(self.main, "_layer_solo_state", None)
+        _vis_on = bool(_vis_getter(lay, _sid)) if callable(_vis_getter) else bool(lay.visible)
+        _solo_on = bool(_solo_getter(lay, _sid)) if callable(_solo_getter) else bool(getattr(lay, "solo", False))
+
+        btn_vis = QPushButton("👁️" if _vis_on else "◌")
         btn_vis.setCheckable(True)
         btn_vis.setProperty("_i18nDynamic", True)
         btn_vis.toggled.connect(lambda on: btn_vis.setText("👁️" if on else "◌"))
         btn_vis.setAccessibleName(T("显示/隐藏（点亮=显示中）"))
-        btn_vis.setChecked(lay.visible)
+        btn_vis.setChecked(_vis_on)
         btn_vis.setFixedSize(26, 20)
-        btn_vis.setToolTip("显示/隐藏（点亮=显示中）")
+        btn_vis.setToolTip("显示/隐藏（点亮=显示中；多屏复用图层按屏幕独立控制）")
         btn_vis.setObjectName("btnVis")
         btn_vis.setStyleSheet(self._btn_vis_style())
         _grid.addWidget(btn_vis, 0, 0)
 
         btn_solo = QPushButton("S")
         btn_solo.setCheckable(True)
-        btn_solo.setChecked(bool(getattr(lay, "solo", False)))
+        btn_solo.setChecked(_solo_on)
         btn_solo.setFixedSize(24, 20)
-        btn_solo.setToolTip("Solo：只显示本图层")
+        btn_solo.setToolTip("Solo：只显示本图层（多屏模式下按当前屏幕独立控制）")
         btn_solo.setObjectName("btnSolo")
         btn_solo.setStyleSheet(self._btn_solo_style())
         _grid.addWidget(btn_solo, 0, 1)
@@ -4820,9 +4919,10 @@ class LayerStackPanel(QWidget):
         name.setProperty("_i18nDynamic", True)
         name.setToolTip(lay.name + T("\n双击重命名"))
         name.setStyleSheet(self._name_style())
-        name.clicked.connect(lambda _c=False: self.main.on_layer_pick(int(f._layer_idx)))
+        name.clicked.connect(lambda _c=False: self.main.on_layer_pick(self._live_idx(f)))
         name.installEventFilter(self)  # 双击重命名由 MainWindow 处理
         name._layer_idx = idx
+        name._lid = f._lid
         name._is_name = True
         _row1.addWidget(name)
 
@@ -4837,7 +4937,7 @@ class LayerStackPanel(QWidget):
         cmb_cue.setProperty("_i18nDynamic", True)   # 文本是表名（用户数据）
         cmb_cue.setVisible(bool(getattr(lay, "is_cuesheet", False)))
         self._fill_cue_combo(cmb_cue, lay)
-        cmb_cue.activated.connect(lambda _k: self._on_cue_combo(int(f._layer_idx)))
+        cmb_cue.activated.connect(lambda _k: self._on_cue_combo(self._live_idx(f)))
         _row1.addWidget(cmb_cue)
 
         op = QSlider(Qt.Horizontal)
@@ -4859,7 +4959,7 @@ class LayerStackPanel(QWidget):
         btn_alpha.setToolTip("保留素材自带透明通道（点亮=透明区域透出下层；关闭=透明区域填黑）")
         btn_alpha.setStyleSheet(self._btn_alpha_style())
         _grid.addWidget(btn_alpha, 1, 0)
-        btn_alpha.toggled.connect(lambda st: self._set(int(f._layer_idx), "use_alpha", bool(st)))
+        btn_alpha.toggled.connect(lambda st: self._set(self._live_idx(f), "use_alpha", bool(st)))
 
         # ★★ 2026-11-06（用户：「这个锁的图标有点意义不明，别人一看以为是锁定当前素材」）：
         #   语义是「**画面**别跟着音乐动」（`lock_motion`：不随能量脉冲缩放、不随氛围漂移），
@@ -4873,7 +4973,7 @@ class LayerStackPanel(QWidget):
         btn_lock.setToolTip("开启「锁定画面」后，本层不随能量脉冲缩放、不随氛围漂移，也不参与 Build Up 效果。素材选择不受影响。")
         btn_lock.setStyleSheet(self._btn_lock_style())
         _grid.addWidget(btn_lock, 1, 1)
-        btn_lock.toggled.connect(lambda st: self._set(int(f._layer_idx), "lock_motion", bool(st)))
+        btn_lock.toggled.connect(lambda st: self._set(self._live_idx(f), "lock_motion", bool(st)))
 
         blend = QComboBox()
         blend.setFixedWidth(74)
@@ -4895,28 +4995,42 @@ class LayerStackPanel(QWidget):
             btn_role.setObjectName("btnRole")
             btn_role.setToolTip('点击切换前景 / 背景，影响自动选片。')
             btn_role.setStyleSheet(self._role_style(lay.role))
-            btn_role.clicked.connect(lambda _c=False: self.main.toggle_layer_role(int(f._layer_idx)))
+            btn_role.clicked.connect(lambda _c=False: self.main.toggle_layer_role(self._live_idx(f)))
             _row1.addWidget(btn_role)
+
+        # 共享复用徽章（多屏模式且被 ≥2 块屏共用时显示，单屏或独享时隐藏不占位）
+        lbl_shared = QLabel("")
+        lbl_shared.setObjectName("lblShared")
+        lbl_shared.setFixedHeight(16)
+        lbl_shared.setProperty("_i18nDynamic", True)
+        lbl_shared.setStyleSheet(
+            "QLabel#lblShared{padding:0 4px;border-radius:3px;font-size:10px;font-weight:bold;"
+            "background:" + theme.V("accent_soft") + ";color:" + theme.V("accent_text") +
+            ";border:1px solid " + theme.V("accent_border") + ";}")
+        lbl_shared.setVisible(False)
+        _row1.addWidget(lbl_shared)
 
         # 两行都靠左排（stretch 放在末尾），否则控件会被拉到整行宽
         _row1.addStretch(1)
         _row2.addStretch(1)
 
         # 事件
-        btn_vis.toggled.connect(lambda s: self._set(int(f._layer_idx), "visible", bool(s)))
-        btn_solo.toggled.connect(lambda s: self._set(int(f._layer_idx), "solo", bool(s)))
-        op.valueChanged.connect(lambda v, b=btn_vis: self._set_opacity(int(f._layer_idx), v))
+        btn_vis.toggled.connect(lambda s: self._set(self._live_idx(f), "visible", bool(s)))
+        btn_solo.toggled.connect(lambda s: self._set(self._live_idx(f), "solo", bool(s)))
+        op.valueChanged.connect(lambda v, b=btn_vis: self._set_opacity(self._live_idx(f), v))
         blend.currentIndexChanged.connect(
-            lambda j: self._set_blend(int(f._layer_idx), BLEND_MODES[j]))
+            lambda j: self._set_blend(self._live_idx(f), BLEND_MODES[j]))
         # 记住控件，便于刷新
         f._btn_vis, f._btn_solo, f._name, f._op, f._blend, f._btn_alpha, f._btn_lock = (
             btn_vis, btn_solo, name, op, blend, btn_alpha, btn_lock)
         f._btn_role = btn_role
         f._cmb_cue = cmb_cue
+        f._lbl_shared = lbl_shared
         f._row1, f._row2 = _row1, _row2
         f._cue_mode = None            # 未定 ⇒ `_apply_cue_header_mode` 第一次会重排
         # 码表图层 / 普通图层的头部**排布不同** ⇒ 建好就应用一次
         self._apply_cue_header_mode(f, lay)
+        self._update_shared_badge(f, lay)
         # ★ 按**当前**行高选尺寸档（默认 58 ⇒ 标准档，与改动前逐像素一致）
         self._apply_row_metrics(f, self.cell_h)
         return f
@@ -5372,9 +5486,15 @@ class LayerStackPanel(QWidget):
     def _set(self, idx, attr, val):
         if not (0 <= idx < len(self.main.engine.layers)):
             return
+        _sid = getattr(self, "screen_id", None)
         if attr == "solo":
-            self.main.set_solo(idx, bool(val))     # 独奏互斥：只能有一个图层 Solo
+            self.main.set_solo(idx, bool(val), screen_id=_sid)     # 独奏互斥：多屏按屏独立
             return
+        if attr == "visible":
+            _fn = getattr(self.main, "set_layer_visible", None)
+            if callable(_fn):
+                _fn(idx, bool(val), screen_id=_sid)
+                return
         setattr(self.main.engine.layers[idx], attr, val)
         # 可见性/alpha/lock 不改变“当前素材”高亮，只刷这一行头。
         self.main.save_layers(idx, refresh_playing=False)
@@ -5513,6 +5633,9 @@ class LayerStackPanel(QWidget):
           直接跳过（播放高亮由 `refresh_playing` 单独更新）；只有自动池真的换了
           素材（路径变化）才重建。
         """
+        if not getattr(self, "_in_rebuild", False) and not self.rows_match_visible():
+            self.rebuild()
+            return
         if (0 <= idx < len(self.main.engine.layers)
                 and self._pos_of(idx) is not None):
             lay = self.main.engine.layers[idx]
@@ -5534,8 +5657,32 @@ class LayerStackPanel(QWidget):
                 cache[idx] = sig
             self._fill_row(idx, lay)
 
+    def _update_shared_badge(self, f, lay):
+        """刷新图层的跨屏复用标记（多屏模式下被 ≥2 块屏共用时显示 🔗 N屏）。"""
+        lbl = getattr(f, "_lbl_shared", None)
+        if lbl is None:
+            return
+        try:
+            multi = bool(getattr(self.main, "_multi_ui_active", lambda: False)())
+            getter = getattr(self.main, "_layer_screens", None)
+            used = getter(getattr(lay, "lid", None)) if (multi and getter is not None) else []
+        except Exception:                                          # noqa: BLE001
+            used = []
+        if len(used) >= 2:
+            names = "、".join(str(s.get("name") or sid) for sid, s in used)
+            lbl.setText("🔗%d屏" % len(used))
+            lbl.setToolTip(
+                Tf("已复用到 {} 个屏幕：{}\n共享同一图层实例与显存纹理，修改素材/透明度/混合模式将同步生效。",
+                   len(used), names))
+            lbl.setVisible(True)
+        else:
+            lbl.setVisible(False)
+
     def refresh_header(self, idx=None):
         """刷新图层头控件显示（可见/Solo/不透明度/混合模式/名称）"""
+        if not getattr(self, "_in_rebuild", False) and not self.rows_match_visible():
+            self.rebuild()
+            return
         if idx is None:
             rng = [self._idx_of(p) for p in range(len(self.rows))]
         else:
@@ -5546,11 +5693,20 @@ class LayerStackPanel(QWidget):
                 continue
             f, _ = self.rows[pos]
             lay = self.main.engine.layers[i]
+            _f_lid = str(getattr(f, "_lid", "") or "")
+            _l_lid = str(getattr(lay, "lid", "") or "")
+            if _f_lid and _l_lid and _f_lid != _l_lid:
+                continue
             for w in (f._btn_vis, f._btn_solo, f._op, f._blend, f._btn_alpha, f._btn_lock):
                 w.blockSignals(True)
-            f._btn_vis.setChecked(lay.visible)
-            f._btn_vis.setText("👁️" if lay.visible else "◌")
-            f._btn_solo.setChecked(bool(getattr(lay, "solo", False)))
+            _sid = getattr(self, "screen_id", None)
+            _vis_getter = getattr(self.main, "_layer_vis_state", None)
+            _solo_getter = getattr(self.main, "_layer_solo_state", None)
+            _vis_on = bool(_vis_getter(lay, _sid)) if callable(_vis_getter) else bool(lay.visible)
+            _solo_on = bool(_solo_getter(lay, _sid)) if callable(_solo_getter) else bool(getattr(lay, "solo", False))
+            f._btn_vis.setChecked(_vis_on)
+            f._btn_vis.setText("👁️" if _vis_on else "◌")
+            f._btn_solo.setChecked(_solo_on)
             f._op.setValue(int(lay.opacity * 100))
             f._op.setToolTip(Tf("不透明度 {}%", int(lay.opacity * 100)))
             try:
@@ -5568,6 +5724,7 @@ class LayerStackPanel(QWidget):
                     # 表名 / 绑定的包可能变了（换表、导入、被移出列表）⇒ 重建选项并选中当前项
                     self._fill_cue_combo(cmb_cue, lay)
             self._apply_cue_header_mode(f, lay)
+            self._update_shared_badge(f, lay)
             for w in (f._btn_vis, f._btn_solo, f._op, f._blend, f._btn_alpha, f._btn_lock):
                 w.blockSignals(False)
             # 角色按钮（自动图层专属）
@@ -5596,6 +5753,9 @@ class LayerStackPanel(QWidget):
         #   测试里的 panel 是 SimpleNamespace（没有 isVisible），用 getattr 兜底。
         _vis = getattr(self, "isVisible", None)
         if callable(_vis) and not _vis():
+            return
+        if not getattr(self, "_in_rebuild", False) and not self.rows_match_visible():
+            self.rebuild()
             return
 
         def _key(p):

@@ -1291,9 +1291,18 @@ class ScreenDialog(QDialog):
         self.color.clicked.connect(self._pick_color)
         self._sync_color_btn()
         form.addRow("边框颜色", self.color)
-        # ★ 2026-11-09（用户否掉"使用的图层"勾选那套）：「每一个图层、每一个屏幕的图层
-        #   自己建」⇒ 建层时按块归属（见 ui_main.layer_add(target_sid=…)），这里不再需要
-        #   勾选组。相关控件/回填逻辑整体删除，别留个能改归属的后门。
+        # ★ 新建独立屏幕时可选一键复用主屏图层（默认「空图层」保持既有行为不变）
+        self.lbl_reuse = None
+        self.reuse_mode = None
+        if edit_screen is None:
+            self.lbl_reuse = QLabel("初始图层")
+            self.reuse_mode = QComboBox()
+            self.reuse_mode.addItem("空图层（不显示任何图层）", "none")
+            self.reuse_mode.addItem("复用主屏图层（不含码表）", "main_no_cue")
+            self.reuse_mode.addItem("复用主屏全部图层", "main_all")
+            self.reuse_mode.setToolTip(
+                "复用表示与主屏幕共享同一批图层（同帧同步、零额外解码），创建后仍可单独增删差异层。")
+            form.addRow(self.lbl_reuse, self.reuse_mode)
         self.uv = None
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
@@ -1408,13 +1417,17 @@ class ScreenDialog(QDialog):
             pass
         self.source.setVisible(_need_src)
         self.source.setEnabled(_need_src and src is not None)
+        if self.reuse_mode is not None:
+            self.reuse_mode.setVisible(is_ind)
+            if self.lbl_reuse is not None:
+                self.lbl_reuse.setVisible(is_ind)
         if is_copy:
             self.hint.setText("复制屏幕只跟随主屏幕：没有独立图层，内容/分辨率/颜色/性能全部跟主屏，名称可改。")
         elif is_split:
             self.hint.setText("切分屏幕取源屏幕的一块：创建后在右侧「屏幕设置」里填 UV（左/上/右/下），"
                               "或直接拖动裁切框；图层与分辨率跟随源屏。")
         else:
-            self.hint.setText("独立屏幕初始图层为空、不显示任何图层，创建后可单独修改分辨率/颜色/图层。")
+            self.hint.setText("独立屏幕可从空图层开始，或一键复用主屏图层后再单独增删（如去掉码表、叠加副屏专属文字）。")
         if is_ind:
             main = OM.main_screen(self.cfg)
             # 初始值已在 __init__ 里设成主屏尺寸；这里不再覆盖用户输入
@@ -1443,6 +1456,8 @@ class ScreenDialog(QDialog):
             "width": self.w.value(),
             "height": self.h.value(),
             "color": self._color.name(),
+            "reuse_mode": (self.reuse_mode.currentData() or "none")
+            if self.reuse_mode is not None else "none",
         }
 
 
@@ -2802,10 +2817,19 @@ class OutputStudio(QWidget):
             s["layers"] = None
             s["follow_main"] = True
         else:
-            # ★ S4 #7（用户第 7 条）：独立屏**初始图层为空**（该屏不显示任何图层），
-            #   由用户在块头「⋯ → 屏幕设置」里自己勾。以前复制主屏全部图层，
-            #   结果是"新建一块屏，画面上立刻出现主屏所有图层"，与预期不符。
-            s["layers"] = []
+            # 独立屏默认空图层；若新建时选择了「复用主屏图层」，则直接引用主屏图层 ID（共享实例）
+            _rm = str(v.get("reuse_mode") or "none")
+            if _rm in ("main_all", "main_no_cue") and main is not None:
+                _all_layers = list(getattr(self.main.engine, "layers", []) or [])
+                _all_ids = [str(l.lid) for l in _all_layers]
+                _cue_ids = {str(l.lid) for l in _all_layers if getattr(l, "is_cuesheet", False)}
+                _m_ids = list(OM.effective_layers(cfg, main, _all_ids))
+                if _rm == "main_no_cue":
+                    _m_ids = [x for x in _m_ids if x not in _cue_ids]
+                s["layers"] = _m_ids
+                s["layers_bound"] = True
+            else:
+                s["layers"] = []
             s["width"], s["height"] = v["width"], v["height"]
             # 默认勾选“跟随主屏”；但用户在新建对话框里选了不同分辨率时自动取消，
             # 否则刚建出来就被主屏分辨率覆盖，等于白填。
