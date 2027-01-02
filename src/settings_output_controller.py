@@ -684,13 +684,41 @@ class SettingsOutputController:
             _mw.set_postfx(key, "decay", [0.5, 1.0, 1.5, 2.0, 3.0, 4.0][dc.currentIndex()])
             _mw.set_postfx(key, "drive", ["off", "bass", "mid", "high", "energy"][dr.currentIndex()])
 
-    def set_solo(self, idx, on):
-        """Solo 互斥：开启某图层的独奏时，自动关闭其它图层的 Solo"""
+    def set_solo(self, idx, on, screen_id=None):
+        """Solo 互斥：多屏模式下按屏幕独立 Solo（不干扰其他屏幕），单屏下保持全局互斥。"""
         _mw = self._mw
         if not (0 <= idx < len(_mw.engine.layers)):
             return
-        for i, lay in enumerate(_mw.engine.layers):
-            lay.solo = bool(on) if i == idx else False
+        lay = _mw.engine.layers[idx]
+        if screen_id and _mw._multi_ui_active():
+            try:
+                import output_model as _om
+                cfg = _om.active_config(_mw.cfg.data)
+                scr = _om.screen_by_id(cfg, str(screen_id)) if cfg else None
+                if scr is not None and str(scr.get("type") or "") in ("main", "independent"):
+                    lid = str(getattr(lay, "lid", "") or "")
+                    scr["solo_layer"] = lid if bool(on) else ""
+                    if not on and bool(getattr(lay, "solo", False)):
+                        lay.solo = False
+                    _mw.cfg.save()
+                    try:
+                        _mw.engine.set_output_config(cfg)
+                    except Exception:                              # noqa: BLE001
+                        pass
+                    _mw._layers_call("refresh_header")
+                    return
+            except Exception as e:                                 # noqa: BLE001
+                _mw._log_ui_error("set_solo.screen", e)
+        for i, item in enumerate(_mw.engine.layers):
+            item.solo = bool(on) if i == idx else False
+        try:
+            import output_model as _om
+            cfg = _om.active_config(_mw.cfg.data)
+            main = _om.main_screen(cfg) if cfg else None
+            if main is not None and "solo_layer" in main:
+                main.pop("solo_layer", None)
+        except Exception:                                          # noqa: BLE001
+            pass
         _mw.save_layers()
 
     def save_layers(self, idx=None, refresh_playing=True):

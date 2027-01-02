@@ -68,6 +68,49 @@ def routed_layer_ids(plan, screen, all_ids):
     return output_model.effective_layers(plan, screen, all_ids)
 
 
+def layer_visible_on_screen(screen, layer):
+    """返回某图层在指定屏幕上的最终可见性（支持多屏复用时各屏独立控制小眼睛）。"""
+    lid = str(getattr(layer, "lid", "") or "")
+    if isinstance(screen, dict) and lid:
+        vis_map = screen.get("layer_vis")
+        if isinstance(vis_map, dict) and lid in vis_map:
+            return bool(vis_map[lid])
+    return bool(getattr(layer, "visible", True))
+
+
+def layer_solo_on_screen(screen, layer):
+    """返回某图层在指定屏幕上是否处于 Solo（支持多屏复用时各屏独立 Solo）。"""
+    lid = str(getattr(layer, "lid", "") or "")
+    if isinstance(screen, dict) and "solo_layer" in screen:
+        solo_id = str(screen.get("solo_layer") or "")
+        return bool(solo_id and lid and solo_id == lid)
+    return bool(getattr(layer, "solo", False))
+
+
+def screen_has_solo(screen, layers):
+    """当前屏幕图层栈内是否存在激活的 Solo 图层。"""
+    return any(layer_solo_on_screen(screen, lay) for lay in (layers or ()))
+
+
+def screen_layer_state_same(plan, main, screen, all_layers):
+    """主屏与目标独立屏是否具有完全一致的图层顺序、逐层可见性与 Solo 状态。"""
+    all_ids = [str(getattr(l, "lid", "")) for l in (all_layers or ())]
+    m_ids = list(routed_layer_ids(plan, None, all_ids))
+    s_ids = list(routed_layer_ids(plan, screen, all_ids))
+    if m_ids != s_ids:
+        return False
+    by_id = {str(getattr(l, "lid", "")): l for l in (all_layers or ())}
+    for lid in m_ids:
+        lay = by_id.get(lid)
+        if lay is None:
+            continue
+        if layer_visible_on_screen(main, lay) != layer_visible_on_screen(screen, lay):
+            return False
+        if layer_solo_on_screen(main, lay) != layer_solo_on_screen(screen, lay):
+            return False
+    return True
+
+
 def canvas_effect_layers(layers, plan, screen):
     '''Only layers visible on this canvas may suspend its whole-frame effects.
 
@@ -76,11 +119,12 @@ def canvas_effect_layers(layers, plan, screen):
     narrower list for the Build Up checklist or for decoder warmup.
     '''
     ids = [str(getattr(layer, "lid", "")) for layer in layers]
+    eff_screen = layer_source(plan, screen) if screen is not None else output_model.main_screen(plan)
     selected = set(routed_layer_ids(plan, screen, ids))
     stack = [layer for lid, layer in zip(ids, layers) if lid in selected]
-    solo = any(getattr(layer, "solo", False) for layer in stack)
-    return [layer for layer in stack if getattr(layer, "visible", True)
-            and (not solo or getattr(layer, "solo", False))
+    solo = screen_has_solo(eff_screen, stack)
+    return [layer for layer in stack if layer_visible_on_screen(eff_screen, layer)
+            and (not solo or layer_solo_on_screen(eff_screen, layer))
             and float(getattr(layer, "opacity", 1.0)) > 0.]
 
 

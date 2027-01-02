@@ -197,6 +197,8 @@ def _ensure_screen(s, cfg, index, all_layer_ids, used_colors):
         s["include"] = True       # ★ C：老配置补默认值（参与输出）
     if stype in ("copy", "split"):
         s["layers"] = None
+        s.pop("layer_vis", None)
+        s.pop("solo_layer", None)
     elif stype == "main":
         # ★ 主屏保留显式 layers/layers_bound；只有老配置没这个键时才留 None（=全量）
         if "layers" in s and not isinstance(s.get("layers"), list):
@@ -207,6 +209,13 @@ def _ensure_screen(s, cfg, index, all_layer_ids, used_colors):
             # 兼容：老数据没有 layers 字段的独立屏，默认包含全部现有图层
             layers = list(all_layer_ids)
         s["layers"] = [str(x) for x in layers]
+    if stype in ("main", "independent"):
+        if "layer_vis" in s:
+            lv = s.get("layer_vis")
+            s["layer_vis"] = ({str(k): bool(v) for k, v in lv.items()}
+                              if isinstance(lv, dict) else {})
+        if "solo_layer" in s:
+            s["solo_layer"] = str(s.get("solo_layer") or "")
 
     s["layout"] = _normalize_layout(s.get("layout"))
     s["uv"] = _normalize_uv(s.get("uv"))
@@ -795,6 +804,13 @@ def unbind_layer(lid, cfg=None, data=None):
                 if len(keep) != len(lst):
                     s["layers"] = keep
                     out += 1
+            lv = s.get("layer_vis")
+            if isinstance(lv, dict) and lid in lv:
+                lv.pop(lid, None)
+                out += 1
+            if str(s.get("solo_layer") or "") == lid:
+                s["solo_layer"] = ""
+                out += 1
     return out
 
 

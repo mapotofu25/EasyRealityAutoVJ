@@ -16,7 +16,8 @@ import math
 import time
 from dataclasses import replace
 from gpu_frames import BcFrame, Nv12Frame, current_for_gpu
-from layer_policy import crop_src_rect, dip_opacity, effect_target, kv_transition
+from layer_policy import (crop_src_rect, dip_opacity, effect_target, kv_transition,
+                          layer_solo_on_screen, layer_visible_on_screen, screen_has_solo)
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
@@ -34,10 +35,11 @@ def _covered_scene(out, remaining):
     return out[:1 + math.ceil((len(out) - 1) * fraction)]
 
 
-def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
+def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None, screen=None):
     """返回场景描述（从上到下）；不支持时返回 None。
 
     `cue_view`：码表画布在输出画布里的 contain 区域 `(w, h, ox, oy)`。
+    `screen`：可选屏幕配置字典，用于读取按屏独立的 `layer_vis` 与 `solo_layer`。
     """
     try:
         try:
@@ -47,7 +49,7 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
         inten = 0.0 if iv < 0 else [0.6, 1.0, 1.4, 2.0][max(0, min(3, iv))]
         pulse = 1.0 + float(snap.get("bass", 0.0) or 0.0) * 0.08 * inten
         silent = bool(getattr(engine, "_silent_now_debounced", False))
-        solo_on = any(getattr(l, "solo", False) for l in layers)
+        solo_on = screen_has_solo(screen, layers)
         now = time.perf_counter()
 
         cue_w, cue_h, cue_ox, cue_oy = cue_view or (W, H, 0, 0)
@@ -159,9 +161,9 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
         out = []
         reveal_in = 0.0
         for lay in layers:
-            if not getattr(lay, "visible", True):
+            if not layer_visible_on_screen(screen, lay):
                 continue
-            if solo_on and not getattr(lay, "solo", False):
+            if solo_on and not layer_solo_on_screen(screen, lay):
                 continue
             if effect_target(lay) and getattr(lay, "hide_silent", False) and silent:
                 continue

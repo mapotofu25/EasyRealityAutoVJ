@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QComboBox, QPushButton, QSlider, QCheckBox, QSpinBox, QListWidget,
     QListWidgetItem, QFileDialog, QMessageBox, QSplitter, QStackedWidget,
     QAbstractButton,
-    QGroupBox, QStatusBar, QDialog, QTableWidget, QTableWidgetItem,
+    QGroupBox, QStatusBar, QDialog, QDialogButtonBox, QTableWidget, QTableWidgetItem,
     QHeaderView, QApplication, QProgressBar, QAbstractItemView, QInputDialog,
     QToolBox, QScrollArea, QMenu, QFrame, QSizePolicy, QLineEdit, QButtonGroup,
     QRadioButton, QTabWidget, QAbstractSpinBox, QToolButton, QDoubleSpinBox,
@@ -458,6 +458,7 @@ class MainWindow(QMainWindow):
         # 这一段初始化会连着触发几十次配置落盘（每次 dump+fsync+备份 170KB），
         # 实测占主窗口构造时间的四成以上。用批量模式合并成一次写。
         with self.cfg.batch():
+            self._enforce_kv_top()      # ★ 读档顺序可能把 KV 挤下去 ⇒ 建 UI 前先纠正，避免行索引错位
             self._build_ui()
             # 多屏输出开关：上次关闭前进过多屏模式，启动时直接恢复
             try:
@@ -465,7 +466,8 @@ class MainWindow(QMainWindow):
                     self.toggle_multi_output(True, startup=True)
             except Exception:
                 pass
-            self._enforce_kv_top()      # ★ 读档顺序可能把 KV 挤下去 ⇒ 启动先纠正一次
+            if self._enforce_kv_top():
+                self.refresh_all_layer_blocks()
             self._build_hotkeys()
             self._load_settings_to_ui()
             # ★ 2026-11-26（用户：每次打开都把显示器输出改成关闭）：UI/多屏卡片
@@ -716,7 +718,7 @@ class MainWindow(QMainWindow):
             if cfg is not None:
                 used = [str(x) for x in _om.main_output_layers(cfg, all_ids)]
                 self.layers_panel.set_layer_ids(
-                    None if len(used) >= len(all_ids) else used)
+                    None if used == all_ids else used)
             else:
                 self.layers_panel.set_layer_ids(None)
         except Exception as e:                                    # noqa: BLE001
@@ -2969,8 +2971,8 @@ class MainWindow(QMainWindow):
     def open_postfx_detail(self, key):
         return self._settings_ctrl.open_postfx_detail(key)
 
-    def set_solo(self, idx, on):
-        return self._settings_ctrl.set_solo(idx, on)
+    def set_solo(self, idx, on, screen_id=None):
+        return self._settings_ctrl.set_solo(idx, on, screen_id=screen_id)
 
     def save_layers(self, idx=None, refresh_playing=True):
         return self._settings_ctrl.save_layers(idx, refresh_playing)
@@ -4098,7 +4100,301 @@ class MainWindow(QMainWindow):
             self.save_layers()
         action.triggered.connect(change)
 
-    def _cue_layer_menu(self, idx, lay, gpos):
+    def _screen_dict_by_id(self, screen_id):
+        if not screen_id:
+            return None
+        try:
+            import output_model as _om
+            cfg = _om.active_config(self.cfg.data)
+            return _om.screen_by_id(cfg, str(screen_id)) if cfg else None
+        except Exception:                                          # noqa: BLE001
+            return None
+
+    def _layer_vis_state(self, lay, screen_id=None):
+        """返回图层在指定屏幕上的小眼睛状态（多屏下读该屏独立覆盖）。"""
+        from layer_policy import layer_visible_on_screen
+        scr = self._screen_dict_by_id(screen_id) if (screen_id and self._multi_ui_active()) else None
+        return layer_visible_on_screen(scr, lay)
+
+    def _layer_solo_state(self, lay, screen_id=None):
+        """返回图层在指定屏幕上的 Solo 状态（多屏下读该屏独立 Solo）。"""
+        from layer_policy import layer_solo_on_screen
+        scr = self._screen_dict_by_id(screen_id) if (screen_id and self._multi_ui_active()) else None
+        return layer_solo_on_screen(scr, lay)
+
+    def set_layer_visible(self, idx, visible, screen_id=None):
+        """切换图层显隐：多屏复用图层按屏幕独立控制，不互相影响；独享或单屏直接改图层本体。"""
+        if not (0 <= idx < len(self.engine.layers)):
+            return
+        lay = self.engine.layers[idx]
+        lid = str(getattr(lay, "lid", "") or "")
+        vis = bool(visible)
+        if screen_id and self._multi_ui_active() and len(self._layer_screens(lid)) >= 2:
+            try:
+                import output_model as _om
+                cfg = _om.active_config(self.cfg.data)
+                scr = _om.screen_by_id(cfg, str(screen_id)) if cfg else None
+                if scr is not None and str(scr.get("type") or "") in ("main", "independent"):
+                    lv = scr.get("layer_vis")
+                    if not isinstance(lv, dict):
+                        lv = {}
+                        scr["layer_vis"] = lv
+                    lv[lid] = vis
+                    self.cfg.save()
+                    try:
+                        self.engine.set_output_config(cfg)
+                    except Exception:                              # noqa: BLE001
+                        pass
+                    self._layers_call("refresh_header", idx)
+                    return
+            except Exception as e:                                 # noqa: BLE001
+                self._log_ui_error("set_layer_visible.screen", e)
+        lay.visible = vis
+        try:
+            scr = self._screen_dict_by_id(screen_id)
+            if scr is None and not self._multi_ui_active():
+                import output_model as _om
+                _cfg0 = _om.active_config(self.cfg.data)
+                scr = _om.main_screen(_cfg0) if _cfg0 else None
+            if isinstance(scr, dict) and isinstance(scr.get("layer_vis"), dict):
+                scr["layer_vis"].pop(lid, None)
+        except Exception:                                          # noqa: BLE001
+            pass
+        self.save_layers(idx, refresh_playing=False)
+
+    def _layer_screens(self, lid):
+        """返回当前多屏活动配置中使用了 `lid` 的可编辑屏幕 `[(sid, screen_dict), ...]`。"""
+        if not lid:
+            return []
+        try:
+            import output_model as _om
+            cfg = _om.active_config(self.cfg.data)
+            if not cfg:
+                return []
+            all_ids = [str(l.lid) for l in (self.engine.layers or [])]
+            target = str(lid)
+            used = []
+            for s in (cfg.get("screens") or []):
+                if str(s.get("type") or "") not in ("main", "independent"):
+                    continue
+                if target in set(_om.effective_layers(cfg, s, all_ids)):
+                    used.append((str(s.get("id") or ""), s))
+            return used
+        except Exception:                                          # noqa: BLE001
+            return []
+
+    def set_layer_on_screen(self, lid, sid, enabled):
+        """将图层 `lid` 复用挂载到屏幕 `sid`（enabled=True）或仅从该屏移除（enabled=False）。"""
+        if not lid or not sid:
+            return False
+        try:
+            import output_model as _om
+            cfg = _om.active_config(self.cfg.data)
+            if not cfg:
+                return False
+            scr = _om.screen_by_id(cfg, str(sid))
+            if scr is None or str(scr.get("type") or "") not in ("main", "independent"):
+                return False
+            all_ids = [str(l.lid) for l in (self.engine.layers or [])]
+            lid_s = str(lid)
+            if lid_s not in set(all_ids):
+                return False
+            cur = [str(x) for x in _om.effective_layers(cfg, scr, all_ids)]
+            if enabled:
+                if lid_s in cur:
+                    return False
+                # 插入到合适位置（尊重 KV 置顶与全局相对顺序）
+                ord_map = {x: i for i, x in enumerate(all_ids)}
+                tgt_ord = ord_map.get(lid_s, len(all_ids))
+                ins = len(cur)
+                for pos, x in enumerate(cur):
+                    if ord_map.get(x, len(all_ids)) > tgt_ord:
+                        ins = pos
+                        break
+                cur.insert(ins, lid_s)
+            else:
+                if lid_s not in cur:
+                    return False
+                cur = [x for x in cur if x != lid_s]
+                if isinstance(scr.get("layer_vis"), dict):
+                    scr["layer_vis"].pop(lid_s, None)
+                if str(scr.get("solo_layer") or "") == lid_s:
+                    scr["solo_layer"] = ""
+            scr["layers"] = cur
+            scr["layers_bound"] = True
+            try:
+                self.engine.push_layers_to_cfg_now()
+            except Exception:                                      # noqa: BLE001
+                pass
+            self.cfg.save()
+            try:
+                self.engine.set_output_config(cfg)
+            except Exception:                                      # noqa: BLE001
+                pass
+            self._refresh_blocks_after_binding()
+            self._layers_call("refresh_header")
+            try:
+                if hasattr(self, "output_studio") and self.output_studio is not None:
+                    self.output_studio.refresh_all()
+            except Exception:                                      # noqa: BLE001
+                pass
+            return True
+        except Exception as e:                                     # noqa: BLE001
+            self._log_ui_error("set_layer_on_screen", e)
+            return False
+
+    def reuse_layers_to_screen(self, target_sid):
+        """弹出「复用已有图层」对话框：勾选任意已有图层挂载到 `target_sid`（共享实例）。"""
+        try:
+            import output_model as _om
+            cfg = _om.active_config(self.cfg.data)
+            if not cfg:
+                return
+            scr = _om.screen_by_id(cfg, str(target_sid or "")) or _om.main_screen(cfg)
+            if scr is None or str(scr.get("type") or "") not in ("main", "independent"):
+                return
+            layers = list(self.engine.layers or [])
+            if not layers:
+                return
+            all_ids = [str(l.lid) for l in layers]
+            cur_order = [str(x) for x in _om.effective_layers(cfg, scr, all_ids)]
+            cur_set = set(cur_order)
+            main = _om.main_screen(cfg)
+            main_ids = set(_om.effective_layers(cfg, main, all_ids)) if main is not None else set()
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle(Tf("复用图层到「{}」", str(scr.get("name") or "屏幕")))
+            dlg.setMinimumWidth(360)
+            v = QVBoxLayout(dlg)
+            tip = QLabel(T("勾选要在本屏显示的图层（与原屏共享同一图层，切换素材与进度严格同步、零额外解码）："))
+            tip.setWordWrap(True)
+            tip.setStyleSheet("color:#888;font-size:11px;")
+            v.addWidget(tip)
+
+            # 快捷一键按钮：主屏全选 / 主屏不含码表 / 清空
+            qbar = QHBoxLayout()
+            btn_m_nocue = QPushButton(T("同步主屏（不含码表）"))
+            btn_m_all = QPushButton(T("同步主屏全部"))
+            btn_clear = QPushButton(T("清空"))
+            is_main = (main is not None and str(scr.get("id")) == str(main.get("id")))
+            btn_m_nocue.setVisible(not is_main and bool(main_ids))
+            btn_m_all.setVisible(not is_main and bool(main_ids))
+            qbar.addWidget(btn_m_nocue)
+            qbar.addWidget(btn_m_all)
+            qbar.addWidget(btn_clear)
+            qbar.addStretch(1)
+            v.addLayout(qbar)
+
+            lst = QListWidget()
+            lst.setMinimumHeight(200)
+            items = []
+            for lay in layers:
+                lid = str(lay.lid)
+                tags = []
+                if getattr(lay, "is_cuesheet", False):
+                    tags.append(T("码表"))
+                elif getattr(lay, "is_kv", False):
+                    tags.append("Kv")
+                elif getattr(lay, "auto_mode", False):
+                    tags.append(T("自动"))
+                else:
+                    tags.append(T("手动"))
+                used = self._layer_screens(lid)
+                used_txt = "、".join(str(s.get("name") or sid) for sid, s in used) if used else T("未挂载")
+                it = QListWidgetItem("%s  [%s]  (%s)" % (lay.name, "/".join(tags), used_txt))
+                it.setData(Qt.UserRole, lid)
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Checked if lid in cur_set else Qt.Unchecked)
+                lst.addItem(it)
+                items.append((it, lid, bool(getattr(lay, "is_cuesheet", False))))
+            v.addWidget(lst, 1)
+
+            def _apply_preset(want_ids):
+                ws = set(want_ids)
+                for it, lid, _is_cue in items:
+                    it.setCheckState(Qt.Checked if lid in ws else Qt.Unchecked)
+
+            btn_m_nocue.clicked.connect(
+                lambda _c=False: _apply_preset(
+                    [lid for _it, lid, is_cue in items if lid in main_ids and not is_cue]))
+            btn_m_all.clicked.connect(lambda _c=False: _apply_preset(main_ids))
+            btn_clear.clicked.connect(lambda _c=False: _apply_preset(()))
+
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(dlg.accept)
+            bb.rejected.connect(dlg.reject)
+            v.addWidget(bb)
+            if dlg.exec() != QDialog.Accepted:
+                return
+            chosen = {lid for it, lid, _c in items if it.checkState() == Qt.Checked}
+            # 保留原本已在本屏的图层顺序，新勾入的按全局顺序追加/插入
+            new_order = [x for x in cur_order if x in chosen]
+            ord_map = {x: i for i, x in enumerate(all_ids)}
+            for x in sorted((chosen - set(new_order)), key=lambda k: ord_map.get(k, len(all_ids))):
+                tgt_ord = ord_map.get(x, len(all_ids))
+                ins = len(new_order)
+                for pos, cur_x in enumerate(new_order):
+                    if ord_map.get(cur_x, len(all_ids)) > tgt_ord:
+                        ins = pos
+                        break
+                new_order.insert(ins, x)
+            scr["layers"] = new_order
+            scr["layers_bound"] = True
+            try:
+                self.engine.push_layers_to_cfg_now()
+            except Exception:                                      # noqa: BLE001
+                pass
+            self.cfg.save()
+            try:
+                self.engine.set_output_config(cfg)
+            except Exception:                                      # noqa: BLE001
+                pass
+            self._refresh_blocks_after_binding()
+            self._layers_call("refresh_header")
+            try:
+                if hasattr(self, "output_studio") and self.output_studio is not None:
+                    self.output_studio.refresh_all()
+            except Exception:                                      # noqa: BLE001
+                pass
+        except Exception as e:                                     # noqa: BLE001
+            self._log_ui_error("reuse_layers_to_screen", e)
+
+    def _add_screen_reuse_menu(self, menu, lay, screen_id=None):
+        """在图层右键菜单注入「显示到屏幕 ▸」与「仅从本屏移除」项，返回 (screen_acts, detach_act, shared_n)。"""
+        screen_acts = []
+        a_detach = None
+        lid = str(getattr(lay, "lid", "") or "")
+        used = self._layer_screens(lid)
+        shared_n = len(used)
+        if not self._multi_ui_active():
+            return screen_acts, a_detach, shared_n
+        try:
+            import output_model as _om
+            cfg = _om.active_config(self.cfg.data)
+            editable = [s for s in ((cfg or {}).get("screens") or [])
+                        if str(s.get("type") or "") in ("main", "independent")]
+        except Exception:                                          # noqa: BLE001
+            editable = []
+        if len(editable) < 2:
+            return screen_acts, a_detach, shared_n
+        used_sids = {sid for sid, _s in used}
+        menu.addSeparator()
+        sub = menu.addMenu(T("显示到屏幕（图层复用）"))
+        sub.setToolTipsVisible(True)
+        for s in editable:
+            sid = str(s.get("id") or "")
+            nm = str(s.get("name") or sid)
+            a = sub.addAction(nm)
+            a.setCheckable(True)
+            a.setChecked(sid in used_sids)
+            a.setToolTip(T("勾选后本图层将同步显示在该屏幕（共享同一实例、零额外解码）"))
+            screen_acts.append((a, sid, sid in used_sids))
+        if screen_id and str(screen_id) in used_sids and shared_n >= 2:
+            a_detach = menu.addAction(T("仅从本屏移除"))
+            a_detach.setToolTip(T("只把本图层从当前屏幕隐藏移除，其他复用此图层的屏幕不受影响"))
+        return screen_acts, a_detach, shared_n
+
+    def _cue_layer_menu(self, idx, lay, gpos, _no_exec=False, screen_id=None):
         """码表图层的右键菜单 —— 只列**对它真正生效**的项。
 
         为什么单独一套（用户 2026-10-17：「码表图层的右键菜单应该和其他图层不一样」）：
@@ -4128,21 +4424,34 @@ class MainWindow(QMainWindow):
         a_sil.setCheckable(True)
         a_sil.setChecked(bool(lay.hide_silent))
         a_solo = m.addAction("Solo")
-        a_solo.setToolTip(T("只显示本层（码表以外的图层全部隐藏）"))
+        a_solo.setToolTip(T("只显示本层（多屏模式下仅对当前屏幕生效）"))
         a_solo.setCheckable(True)
-        a_solo.setChecked(bool(getattr(lay, "solo", False)))
+        _is_solo = self._layer_solo_state(lay, screen_id=screen_id)
+        a_solo.setChecked(_is_solo)
         m.addSeparator()
         self._add_build_up_action(m, lay)
         a_unmount = m.addAction("卸下码表（变回普通图层）")
         a_unmount.setToolTip(T("清掉本次装载的码表，并把这个图层变回普通图层（会保存）；"
                               "下次启动不会再自动装回来"))
+        _scr_acts, a_detach, _shared_n = self._add_screen_reuse_menu(m, lay, screen_id=screen_id)
         m.addSeparator()
-        a_del = m.addAction(theme.danger_icon(), "删除图层")   # ★ 红点标记危险项
+        _del_txt = (Tf("彻底删除图层（影响 {} 屏）", _shared_n)
+                    if _shared_n >= 2 else "删除图层")
+        a_del = m.addAction(theme.danger_icon(), _del_txt)   # ★ 红点标记危险项
         a_del.setEnabled(len(self.engine.layers) > 1)
 
         i18n.retranslate(m)     # 临时菜单：弹出前刷语言
+        if _no_exec:
+            return m
         act = m.exec(gpos)
         if act is None:
+            return
+        for _sa, _tsid, _was_on in _scr_acts:
+            if act is _sa:
+                self.set_layer_on_screen(getattr(lay, "lid", None), _tsid, not _was_on)
+                return
+        if a_detach is not None and act is a_detach:
+            self.set_layer_on_screen(getattr(lay, "lid", None), screen_id, False)
             return
         if act == a_ren:
             self._cur_layer = idx
@@ -4152,7 +4461,7 @@ class MainWindow(QMainWindow):
             self._layers_call("refresh_header", idx)
             self.save_layers()
         elif act == a_solo:
-            self.set_solo(idx, not bool(lay.solo))
+            self.set_solo(idx, not _is_solo, screen_id=screen_id)
         elif act == a_unmount:
             # ★ 走**同一条**卸下路径（`cue_ui.unbind_layer`）：它负责清运行时 +
             #   `is_cuesheet=False` + 落盘。这里若自己去碰引擎的卸载方法，就成了"第二条
@@ -4167,20 +4476,14 @@ class MainWindow(QMainWindow):
             self._cur_layer = idx
             self.layer_del()
 
-    def layer_menu(self, idx, gpos, _no_exec=False):
+    def layer_menu(self, idx, gpos, _no_exec=False, screen_id=None):
         """图层右键菜单。`_no_exec=True` 只构建不弹出（离线取证用）。"""
         """图层右键菜单（**码表图层走另一套**，见 `_cue_layer_menu`）。"""
         if not (0 <= idx < len(self.engine.layers)):
             return
         lay = self.engine.layers[idx]
-        # ★★★ 2026-10-17（用户："码表图层的右键菜单应该和其他图层不一样"）：
-        #   码表图层是**容器**，画面完全由码表决定（片段/转场/混合/不透明度都在 `.ercue` 里）。
-        #   普通图层那套「固定素材 / 自动匹配 / 角色 / 播放速度 / 保留 alpha / 复制素材池」
-        #   对它**要么无效、要么有害**（例如「自动匹配模式」会重建素材池 ⇒ 直接把码表顶掉）。
-        #   ⇒ 走独立菜单，只留真正对码表生效的项。
         if getattr(lay, "is_cuesheet", False):
-            self._cue_layer_menu(idx, lay, gpos)
-            return
+            return self._cue_layer_menu(idx, lay, gpos, _no_exec=_no_exec, screen_id=screen_id)
         m = QMenu(self)
         m.setToolTipsVisible(True)      # ★ 长条目拆短后，括号里的说明挪进悬停提示
         a_ren = m.addAction("重命名…")
@@ -4204,9 +4507,10 @@ class MainWindow(QMainWindow):
         # ★ 2026-11-16（用户要求）：删掉「静音时暂停播放」——只保留「无声音时隐藏本层」。
         #   旧配置里 pause_silent=True 的层在加载时会被强制关掉（见 engine.rebuild_from_cfg）。
         a_solo = m.addAction("Solo")
-        a_solo.setToolTip(T("只显示本层"))
+        a_solo.setToolTip(T("只显示本层（多屏模式下仅对当前屏幕生效）"))
         a_solo.setCheckable(True)
-        a_solo.setChecked(bool(getattr(lay, "solo", False)))
+        _is_solo = self._layer_solo_state(lay, screen_id=screen_id)
+        a_solo.setChecked(_is_solo)
         m.addSeparator()
         sp = m.addMenu("播放速度")
         sp_acts = []
@@ -4229,8 +4533,11 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         a_copy = m.addAction("复制素材池到新图层")
         a_rst = m.addAction("重置本层设置")
+        _scr_acts, a_detach, _shared_n = self._add_screen_reuse_menu(m, lay, screen_id=screen_id)
         m.addSeparator()
-        a_del = m.addAction(theme.danger_icon(), "删除图层")   # ★ 红点标记危险项
+        _del_txt = (Tf("彻底删除图层（影响 {} 屏）", _shared_n)
+                    if _shared_n >= 2 else "删除图层")
+        a_del = m.addAction(theme.danger_icon(), _del_txt)   # ★ 红点标记危险项
         a_del.setEnabled(len(self.engine.layers) > 1)
         # Kv 主视觉图层：不参与自动匹配/角色，也不允许复制（全局唯一）
         if getattr(lay, "is_kv", False):
@@ -4241,6 +4548,13 @@ class MainWindow(QMainWindow):
             return m
         act = m.exec(gpos)
         if act is None:
+            return
+        for _sa, _tsid, _was_on in _scr_acts:
+            if act is _sa:
+                self.set_layer_on_screen(getattr(lay, "lid", None), _tsid, not _was_on)
+                return
+        if a_detach is not None and act is a_detach:
+            self.set_layer_on_screen(getattr(lay, "lid", None), screen_id, False)
             return
         if act == a_lock:
             lay.lock_motion = not bool(getattr(lay, "lock_motion", False))
@@ -4260,7 +4574,7 @@ class MainWindow(QMainWindow):
             lay.hide_silent = not lay.hide_silent
             self.save_layers()
         elif act == a_solo:
-            self.set_solo(idx, not bool(lay.solo))
+            self.set_solo(idx, not _is_solo, screen_id=screen_id)
         elif act in [a for a, _v in sp_acts]:
             for a, v in sp_acts:
                 if a is act:
@@ -4349,47 +4663,96 @@ class MainWindow(QMainWindow):
             lay = ls[idx]
             if anchor_lid and str(anchor_lid) == str(lid):
                 return False
-            # 1) 全局顺序：先摘出来，再按锚点插入
-            ls.pop(idx)
-            if anchor_lid:
-                ai = len(ls)
-                for i, l in enumerate(ls):
-                    if str(getattr(l, "lid", "")) == str(anchor_lid):
-                        ai = i
-                        break
-                if str(side) == "after":
-                    ai += 1
-            else:
-                ai = len(ls)
-            ls.insert(max(0, min(len(ls), ai)), lay)
-            self.engine.layers[:] = ls
-            # KV 永远置顶（与右键"上移/下移"同一兜底）
-            self._enforce_kv_top()
-            try:
-                self._cur_layer = self.engine.layers.index(lay)
-            except ValueError:
-                pass
-            # 2) 跨屏：改成员关系（只动这一张屏的清单）
+            # 1) 多屏模式下同屏内拖拽：只调整本屏自己的 screen["layers"] 顺序，
+            #    不动全局 engine.layers 与其他屏幕的自定义叠放顺序，彻底避免跨屏行索引错位。
+            _lid_s = str(lid)
+            _same_screen = bool(src_sid and dst_sid and str(src_sid) == str(dst_sid))
+            _per_screen_only = (_same_screen and self._multi_ui_active())
             changed = False
-            if src_sid and dst_sid and str(src_sid) != str(dst_sid):
+            if _per_screen_only:
                 try:
                     import output_model as _om
                     cfg = _om.active_config(self.cfg.data)
-                    src = _om.screen_by_id(cfg, src_sid) if cfg else None
-                    dst = _om.screen_by_id(cfg, dst_sid) if cfg else None
-                    if dst is not None and str(dst.get("type")) in ("main", "independent"):
+                    scr = _om.screen_by_id(cfg, dst_sid) if cfg else None
+                    if scr is not None and str(scr.get("type")) in ("main", "independent"):
                         all_ids = [str(l.lid) for l in self.engine.layers]
-                        if src is not None and str(src.get("id")) != str(dst.get("id")):
-                            cur = set(_om.effective_layers(cfg, src, all_ids))
-                            cur.discard(str(lid))
-                            src["layers"] = [x for x in all_ids if x in cur]
-                        cur2 = set(_om.effective_layers(cfg, dst, all_ids))
-                        cur2.add(str(lid))
-                        dst["layers"] = [x for x in all_ids if x in cur2]
+                        order = [str(x) for x in _om.effective_layers(cfg, scr, all_ids)]
+                        if _lid_s in order:
+                            order.remove(_lid_s)
+                        if anchor_lid and str(anchor_lid) in order:
+                            ai = order.index(str(anchor_lid))
+                            if str(side) == "after":
+                                ai += 1
+                        else:
+                            ai = len(order)
+                        order.insert(max(0, min(len(order), ai)), _lid_s)
+                        # KV 永远置顶
+                        kv_ids = [str(l.lid) for l in self.engine.layers if getattr(l, "is_kv", False)]
+                        for _k in reversed(kv_ids):
+                            if _k in order:
+                                order.remove(_k)
+                                order.insert(0, _k)
+                        scr["layers"] = order
+                        scr["layers_bound"] = True
                         self.engine.set_output_config(cfg)
                         changed = True
                 except Exception as e:                             # noqa: BLE001
-                    self._log_ui_error("move_layer_drag.membership", e)
+                    self._log_ui_error("move_layer_drag.per_screen", e)
+            else:
+                # 全局顺序：先摘出来，再按锚点插入
+                ls.pop(idx)
+                if anchor_lid:
+                    ai = len(ls)
+                    for i, l in enumerate(ls):
+                        if str(getattr(l, "lid", "")) == str(anchor_lid):
+                            ai = i
+                            break
+                    if str(side) == "after":
+                        ai += 1
+                else:
+                    ai = len(ls)
+                ls.insert(max(0, min(len(ls), ai)), lay)
+                self.engine.layers[:] = ls
+                # KV 永远置顶（与右键"上移/下移"同一兜底）
+                self._enforce_kv_top()
+                try:
+                    self._cur_layer = self.engine.layers.index(lay)
+                except ValueError:
+                    pass
+                # 2) 同步目标屏（同屏/跨屏）的 screen["layers"] 顺序与成员关系
+                if src_sid and dst_sid:
+                    try:
+                        import output_model as _om
+                        cfg = _om.active_config(self.cfg.data)
+                        src = _om.screen_by_id(cfg, src_sid) if cfg else None
+                        dst = _om.screen_by_id(cfg, dst_sid) if cfg else None
+                        all_ids = [str(l.lid) for l in self.engine.layers]
+                        if str(src_sid) != str(dst_sid):
+                            if dst is not None and str(dst.get("type")) in ("main", "independent"):
+                                if src is not None and str(src.get("id")) != str(dst.get("id")):
+                                    cur = [str(x) for x in _om.effective_layers(cfg, src, all_ids)
+                                           if str(x) != _lid_s]
+                                    src["layers"] = cur
+                                    src["layers_bound"] = True
+                                cur2 = [str(x) for x in _om.effective_layers(cfg, dst, all_ids)
+                                        if str(x) != _lid_s]
+                                if anchor_lid and str(anchor_lid) in cur2:
+                                    ai2 = cur2.index(str(anchor_lid)) + (1 if str(side) == "after" else 0)
+                                else:
+                                    ai2 = len(cur2)
+                                cur2.insert(max(0, min(len(cur2), ai2)), _lid_s)
+                                dst["layers"] = cur2
+                                dst["layers_bound"] = True
+                                self.engine.set_output_config(cfg)
+                                changed = True
+                        elif dst is not None and str(dst.get("type")) in ("main", "independent"):
+                            # 同屏非共享层：同步把本屏 layers 按新全局顺序重排
+                            cur2 = set(_om.effective_layers(cfg, dst, all_ids))
+                            dst["layers"] = [x for x in all_ids if x in cur2]
+                            self.engine.set_output_config(cfg)
+                            changed = True
+                    except Exception as e:                             # noqa: BLE001
+                        self._log_ui_error("move_layer_drag.membership", e)
             # 3) 落盘 + 刷新所有图层栈（多屏时连块一起重建，过滤器才跟着变）
             try:
                 self.engine.push_layers_to_cfg_now()
@@ -4443,19 +4806,20 @@ class MainWindow(QMainWindow):
                     kv = i
                     break
             if kv <= 0:              # 没有 KV（-1）或已在顶层（0）⇒ 什么都不做
-                return
+                return False
             cur = int(getattr(self, "_cur_layer", 0) or 0)
             cur_obj = ls[cur] if 0 <= cur < len(ls) else None
             ls.insert(0, ls.pop(kv))
             if cur_obj is not None:
                 try:
                     self._cur_layer = ls.index(cur_obj)
-                    return
+                    return True
                 except ValueError:
                     pass
             self._cur_layer = 0
+            return True
         except Exception:                                        # noqa: BLE001
-            pass
+            return False
 
     def _copy_layer_pool(self, idx):
         lay = self.engine.layers[idx]
@@ -4649,12 +5013,26 @@ class MainWindow(QMainWindow):
             if _tgt is not None:
                 _lst = _tgt.get("layers")
                 if _lst is None:                 # 老配置还没绑定 ⇒ 以"当前全部"为底再追加
-                    _lst = [l.lid for l in self.engine.layers]
-                _lst = [lay.lid] + [x for x in _lst if x != lay.lid]
-                _ord = {str(getattr(l, "lid", "")): _i for _i, l in enumerate(self.engine.layers)}
-                _lst.sort(key=lambda x: _ord.get(str(x), 10 ** 9))
+                    _lst = [str(l.lid) for l in self.engine.layers if str(l.lid) != str(lay.lid)]
+                else:
+                    _lst = [str(x) for x in _lst if str(x) != str(lay.lid)]
+                if is_kv:
+                    _lst.insert(0, str(lay.lid))
+                elif is_cue:
+                    _kv_set = {str(getattr(l, "lid", "")) for l in self.engine.layers
+                               if getattr(l, "is_kv", False)}
+                    _ins = 0
+                    while _ins < len(_lst) and _lst[_ins] in _kv_set:
+                        _ins += 1
+                    _lst.insert(_ins, str(lay.lid))
+                else:
+                    _lst.append(str(lay.lid))
                 _tgt["layers"] = _lst
                 _tgt["layers_bound"] = True
+                try:
+                    self.engine.push_layers_to_cfg_now()
+                except Exception:                                  # noqa: BLE001
+                    pass
                 self.cfg.save()
                 self._refresh_blocks_after_binding()   # 块要按新归属重算过滤集
                 # 新增图层立即进入演出计划（单屏/多屏同一套）
@@ -4738,14 +5116,16 @@ class MainWindow(QMainWindow):
                 if s is None:
                     continue
                 used = [str(x) for x in _om.effective_layers(cfg, s, all_ids)]
-                filt = None if len(used) >= len(all_ids) else used
+                filt = None if used == all_ids else used
                 if str(s.get("type") or "") == "main":
                     panel = getattr(self, "layers_panel", None)
                 else:
                     panel = (getattr(self, "_screen_panels", None) or {}).get(str(sid))
                 if panel is None:
                     return False
+                panel.screen_id = str(sid)
                 panel.set_layer_ids(filt)
+                self._ensure_panel_rows(panel)
                 try:
                     self._fit_block_height(blk, panel)
                 except Exception:                          # noqa: BLE001
@@ -4754,7 +5134,7 @@ class MainWindow(QMainWindow):
             sig = tuple(str(s.get("id")) for s in screens)
             filt_sig = tuple(
                 (str(s.get("id")), str(s.get("type")), str(s.get("source_id") or ""),
-                 tuple(sorted(str(x) for x in (s.get("layers") or [])))
+                 tuple(str(x) for x in (s.get("layers") or []))
                  if s.get("layers") is not None else None)
                 for s in screens)
             self._multi_block_sig = (sig, filt_sig)
@@ -4762,6 +5142,8 @@ class MainWindow(QMainWindow):
                 self._refresh_block_styles(cfg)
             except Exception:                              # noqa: BLE001
                 pass
+            self._layers_call("refresh_header")
+            self._layers_call("refresh_playing")
             return True
         except Exception as e:                             # noqa: BLE001
             self._log_ui_error("_refresh_multi_block_filters", e)
@@ -4792,9 +5174,22 @@ class MainWindow(QMainWindow):
         except Exception as e:                                    # noqa: BLE001
             self._log_ui_error("_unbind_layer_everywhere", e)
 
-    def layer_del(self):
+    def layer_del(self, _confirm_shared=True):
         if len(self.engine.layers) <= 1 or not (0 <= self._cur_layer < len(self.engine.layers)):
             return
+        lay_cur = self.engine.layers[self._cur_layer]
+        if _confirm_shared and self._multi_ui_active():
+            used = self._layer_screens(getattr(lay_cur, "lid", None))
+            if len(used) >= 2:
+                names = "、".join(str(s.get("name") or sid) for sid, s in used)
+                ans = QMessageBox.question(
+                    self, T("确认彻底删除共享图层"),
+                    Tf("图层「{}」当前被 {} 个屏幕共用（{}）。\n"
+                       "彻底删除后所有屏幕都会失去该图层；如果只想从某一块屏隐藏，请用右键「仅从本屏移除」。\n\n"
+                       "确定要彻底删除吗？", lay_cur.name, len(used), names),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ans != QMessageBox.Yes:
+                    return
         lay = self.engine.layers.pop(self._cur_layer)
         lay.close_all()
         self._unbind_layer_everywhere(getattr(lay, "lid", None))

@@ -38,7 +38,8 @@ import build_up_timing
 import show_output
 import show_tick
 from layer_policy import (canvas_effect_layers, crop_src_rect as _crop_src_rect, dip_opacity, effect_target, glitch_rows,
-                          kv_transition, routed_layer_ids)
+                          kv_transition, layer_solo_on_screen, layer_visible_on_screen, routed_layer_ids,
+                          screen_has_solo, screen_layer_state_same)
 from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
@@ -11329,8 +11330,10 @@ class AutoVJEngine(QObject):
                 cue_view = None
             reasons = []
             _lp_t2 = time.perf_counter() if _lp_on else 0.0
+            _main_scr = output_model.main_screen(
+                getattr(self, "_out_cfg", None) or output_model.active_config(getattr(self, "cfg", {})))
             desc = _collect(self, self._main_screen_layers(), snap, W, H,
-                            cue_view=cue_view, diagnostics=reasons)
+                            cue_view=cue_view, diagnostics=reasons, screen=_main_scr)
             _lp_t3 = time.perf_counter() if _lp_on else 0.0
             if desc is None:
                 self._legacy_gpu_miss = int(getattr(self, "_legacy_gpu_miss", 0) or 0) + 1
@@ -11679,7 +11682,7 @@ class AutoVJEngine(QObject):
                     cue_view = None
                 reasons = []
                 desc = _collect(self, job["layers"], snap, W, H,
-                                cue_view=cue_view, diagnostics=reasons)
+                                cue_view=cue_view, diagnostics=reasons, screen=s)
                 if desc is None:
                     self._cp_cfg = None
                     return self._defer_render_scene("screen=%s %s" % (
@@ -12479,7 +12482,7 @@ class AutoVJEngine(QObject):
                         W, H, self._cue_layer_for_screen(job.get("sid") or ""))
                 except Exception:                             # noqa: BLE001
                     cue_view = None
-                desc = _collect(self, job["layers"], snap, W, H, cue_view=cue_view)
+                desc = _collect(self, job["layers"], snap, W, H, cue_view=cue_view, screen=s)
                 if desc is None:
                     self._cp_cfg = None
                     return False
@@ -13057,8 +13060,16 @@ class AutoVJEngine(QObject):
     def _out_layers_by_ids(self, ids):
         if ids is None:
             return list(self.layers)
-        want = set(str(x) for x in ids)
-        return [l for l in self.layers if str(getattr(l, "lid", "")) in want]
+        # 按屏幕自身的 screen["layers"] 顺序取层，支持多屏复用同一图层但各自独立排序（Z-order）。
+        by_id = {str(getattr(l, "lid", "")): l for l in self.layers}
+        seen = set()
+        out = []
+        for x in ids:
+            k = str(x)
+            if k in by_id and k not in seen:
+                seen.add(k)
+                out.append(by_id[k])
+        return out
 
     def _rebuild_output_plan(self):
         """在引擎线程里按 `_out_cfg` 重建画布/发送端。调用者已持 `_tick_lock`。"""
@@ -13445,7 +13456,7 @@ class AutoVJEngine(QObject):
                 w, h = output_model.effective_size(plan, s)
                 layers = self._out_layers_by_ids(
                     routed_layer_ids(plan, s, all_ids))
-                desc = self._gpu_simple_layers(layers, snap, int(w), int(h))
+                desc = self._gpu_simple_layers(layers, snap, int(w), int(h), screen=s)
                 if not desc:
                     return None
                 scenes[sid] = {"w": int(w), "h": int(h),
@@ -13524,7 +13535,7 @@ class AutoVJEngine(QObject):
             except Exception as _e:                            # noqa: BLE001
                 self._cp_cfg = None
                 self._section_log("屏参数读取失败（退回全局，合成继续）：%s" % _e)
-            self._compose_to(cv, layers, snap, allow_gpu=True)
+            self._compose_to(cv, layers, snap, allow_gpu=True, screen=s)
             # ★ B2 + 2026-11-10（QA 实测「同一配置下两块屏颜色不一致」）：
             #   以前**只有带 params 的屏**才套色 ⇒ 带参数的屏被调了色、不带的屏原样输出
             #   （实测主屏 255,24,28 vs 独立屏 20,200,20）。
@@ -13589,9 +13600,11 @@ class AutoVJEngine(QObject):
             except Exception:                                  # noqa: BLE001
                 return False
             # A full independent stack can differ from a main screen with
-            # a restricted layer binding. Reusing that frame would lose alpha.
+            # a restricted layer binding, custom order, or per-screen visible/solo overrides.
+            _main = output_model.main_screen(plan)
             return (set(routed_layer_ids(plan, s, all_ids)) == set(all_ids)
-                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids))
+                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids)
+                    and screen_layer_state_same(plan, _main, s, self.layers))
         except Exception:                                      # noqa: BLE001
             return False
 
@@ -13640,9 +13653,11 @@ class AutoVJEngine(QObject):
             if (int(sw), int(sh)) != (int(mw), int(mh)):
                 return False
             # A full independent stack can differ from a main screen with
-            # a restricted layer binding. Reusing that frame would lose alpha.
+            # a restricted layer binding, custom order, or per-screen visible/solo overrides.
+            _main = output_model.main_screen(plan)
             return (set(routed_layer_ids(plan, s, all_ids)) == set(all_ids)
-                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids))
+                    and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids)
+                    and screen_layer_state_same(plan, _main, s, self.layers))
         except Exception:
             return False
 
@@ -14409,11 +14424,9 @@ class AutoVJEngine(QObject):
                 max(1, int(self.canvas.height() * scale)))
 
     def _pin_kv_order(self, layers):
-        """KV ????????? UI ????????logo ?? KV ????"""
+        """KV 永远置顶，其余图层保留传入顺序（兼容每屏独立 Z-order）。"""
         kv = [x for x in layers if getattr(x, "is_kv", False)]
         rest = [x for x in layers if not getattr(x, "is_kv", False)]
-        pos = {id(x): i for i, x in enumerate(self.layers)}
-        rest.sort(key=lambda x: pos.get(id(x), 10 ** 9))
         return kv + rest
 
     def _main_screen_layers(self):
@@ -14429,9 +14442,11 @@ class AutoVJEngine(QObject):
 
     def _compose(self, snap):
         """主屏合成（保留旧入口）：主画布 + **主屏自己的**图层，允许 GPU 合成。"""
-        self._compose_to(self.canvas, self._main_screen_layers(), snap, allow_gpu=True)
+        _plan = getattr(self, "_out_cfg", None)
+        _main_scr = output_model.main_screen(_plan) if _plan else None
+        self._compose_to(self.canvas, self._main_screen_layers(), snap, allow_gpu=True, screen=_main_scr)
 
-    def _gpu_simple_layers(self, layers, snap, W, H):
+    def _gpu_simple_layers(self, layers, snap, W, H, screen=None):
         """收集可交给 GPU 纹理合成的简单图层；有转场/码表/特殊混合就返回 None。"""
         try:
             try:
@@ -14441,10 +14456,10 @@ class AutoVJEngine(QObject):
             inten = 0.0 if _iv < 0 else [0.6, 1.0, 1.4, 2.0][max(0, min(3, _iv))]
             pulse = 1.0 + float(snap.get("bass", 0.0) or 0.0) * 0.08 * inten
             silent = bool(getattr(self, "_silent_now_debounced", False))
-            solo_on = any(getattr(l, "solo", False) for l in layers)
+            solo_on = screen_has_solo(screen, layers)
             out = []
             for lay in layers:
-                if not getattr(lay, "visible", True):
+                if not layer_visible_on_screen(screen, lay):
                     continue
                 if getattr(lay, "is_cuesheet", False):
                     if getattr(lay, "cs_active", False):
@@ -14455,7 +14470,7 @@ class AutoVJEngine(QObject):
                 if str(getattr(lay, "blend", "normal") or "normal") not in (
                         "normal", "sourceover", "screen"):
                     return None
-                if solo_on and not getattr(lay, "solo", False):
+                if solo_on and not layer_solo_on_screen(screen, lay):
                     continue
                 if effect_target(lay) and getattr(lay, "hide_silent", False) and silent:
                     continue
@@ -14582,7 +14597,7 @@ class AutoVJEngine(QObject):
         except Exception:                                      # noqa: BLE001
             return False
 
-    def _compose_to(self, canvas, layers, snap, allow_gpu=False):
+    def _compose_to(self, canvas, layers, snap, allow_gpu=False, screen=None):
         """把指定图层集合合成到指定画布。
 
         ★ 2026-11-08 多屏输出：独立屏幕用这个入口各自合成；主屏仍走 `_compose()`。
@@ -14642,7 +14657,7 @@ class AutoVJEngine(QObject):
         # ★ 静音判据统一读防抖结果（见 `_tick_locked` 开头的 `_silent_hide_tick`）：
         #   与 `pause_silent` 活跃标记同帧同值，保证 hide 与 pause 的时机一致。
         silent = self._silent_now_debounced
-        solo_on = any(getattr(l, "solo", False) for l in layers)
+        solo_on = screen_has_solo(screen, layers)
         subtract_jobs = []  # 需要逐像素"减少"混合的图层
 
         # 图层列表 index 0 = 最上层 → 从下往上绘制
@@ -14657,14 +14672,14 @@ class AutoVJEngine(QObject):
                     time.sleep(0)
                 except Exception:                              # noqa: BLE001
                     pass
-            if not lay.visible:
+            if not layer_visible_on_screen(screen, lay):
                 continue
             # ★★ 码表图层是**容器**：它没有单一 player，画面由内部子层按码表渲染。
             #   必须拦在下面的 `if not lay.player: continue` **之前**，并且**必须 continue** ——
             #   否则会落到 `lay.player.current()`（None ⇒ 抛异常/整帧丢）。
             #   solo / hide_silent 与普通图层同口径（旧实现曾让码表层"盖在最上不受 solo 管"）。
             if getattr(lay, "is_cuesheet", False):
-                if solo_on and not getattr(lay, "solo", False):
+                if solo_on and not layer_solo_on_screen(screen, lay):
                     continue
                 if getattr(lay, "hide_silent", False) and silent:
                     continue
@@ -14712,7 +14727,7 @@ class AutoVJEngine(QObject):
                 continue
             if not lay.player:
                 continue
-            if solo_on and not getattr(lay, "solo", False):
+            if solo_on and not layer_solo_on_screen(screen, lay):
                 continue
             # Kv 待机层：显示强度由 kv_on 控制（无声音=1 完全覆盖，有声音=0 完全切出）
             is_kv = getattr(lay, "is_kv", False)
