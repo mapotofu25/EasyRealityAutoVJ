@@ -1,8 +1,8 @@
-# Easy Reality AutoVJ 1.6 正式版
+# Easy Reality AutoVJ 1.7 正式版
 
 AutoVJ 是一款 Windows 现场 VJ 软件。它能通过音频指纹或 DJ 软件识别当前曲目，跟着节拍和歌曲段落切换画面，也能按预先编好的码表逐拍演出。
 
-**[下载 1.6 正式版与查看完整更新内容](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/tag/v1.6)** · [快速上手](#快速上手) · [快捷键](#快捷键) · [问题反馈](https://github.com/mapotofu25/EasyRealityAutoVJ/issues)
+**[下载 1.7 正式版与查看完整更新内容](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/tag/v1.7)** · [快速上手](#快速上手) · [快捷键](#快捷键) · [问题反馈](https://github.com/mapotofu25/EasyRealityAutoVJ/issues)
 
 Easy Reality AutoVJ for Windows syncs live visuals to music using audio fingerprints, DJ data and cue sheets. It supports multi-screen mapping and NDI / Spout output to OBS and Resolume.
 
@@ -12,7 +12,7 @@ Easy Reality AutoVJ for Windows syncs live visuals to music using audio fingerpr
 
 | 程序 | 平台 | 用途 |
 |---|---|---|
-| [AutoVJ 1.6 · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityAutoVJ_1.6.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
+| [AutoVJ 1.7 · 演出主程序](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.7/EasyRealityAutoVJ_1.7.zip) | Windows x64 | 扫描曲库、识别歌曲、自动演出和输出画面 |
 | [Cue 1.6 · 码表编辑器](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityCue_1.6.zip) | Windows x64 | 逐拍安排素材和转场，导出 `.ercue` |
 | [Send 1.6 · 发送端](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealitySend_1.6.exe) | Windows x64 | 从放歌机向演出机发送音频和 DJ 数据 |
 | [Library 1.6 · 曲库分析](https://github.com/mapotofu25/EasyRealityAutoVJ/releases/download/v1.6/EasyRealityLibrary_1.6.exe) | Windows x64 | 在另一台电脑上扫描歌曲，导出 `.eravjlib` |
@@ -35,7 +35,7 @@ Windows 的 ZIP 请完整解压后运行，Send 和 Library 的 EXE 可直接启
 
 详细步骤见 AutoVJ 压缩包中的 **`使用说明.html`**，支持中英文切换、搜索和截图放大，内含 VirtualDJ 与 djay Pro 连接教程。
 
-## 1.6 演出功能
+## 1.7 演出功能
 
 ### DJ 联动
 
@@ -61,6 +61,14 @@ Windows 的 ZIP 请完整解压后运行，Send 和 Library 的 EXE 可直接启
 - 多屏单路输出可用 Mapping 画布摆放、裁切、旋转、镜像和复用各屏，调整层级和透明度。
 - 支持 DXV 解码、Alpha 透明输出，以及径向模糊、镜头扭曲、黑白渐变等后期效果。
 - 部分后期效果和 Mapping 合成支持 GPU 加速，必要时自动回退到 CPU。
+
+### 多屏叠加与图层复用
+
+- 多屏多路模式提供「输出画布（多路 Mapping）」，集中预览所有输出屏并在画布上直接拖动叠加屏。主屏、独立屏、切分屏可以互相叠加，支持链式叠加，被叠加的屏保留自己的独立输出。
+- 叠加可设置目标屏、参与输出、锁定位置、位置 X/Y、尺寸 W/H、不透明度、前后顺序、裁切、旋转、水平/垂直镜像、恢复源尺寸和重置叠加。
+- 同一图层可复用到多块屏幕共享播放与解码，每块屏独立保存图层顺序、按屏显隐和 Solo；新建独立屏可一键复用主屏图层。
+- 「视频速度跟随音乐」和「径向频谱」支持逐屏独立开关（含多屏下的主屏），全局设置作为默认值。
+- 新建屏幕继承主屏的 Spout / NDI 输出开关，切分屏也可单独开关 Spout / NDI。
 
 ## 快捷键
 
