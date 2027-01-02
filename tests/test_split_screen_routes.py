@@ -419,8 +419,19 @@ def test_render_tick_never_creates_a_render_job_for_split_screen(monkeypatch):
     assert "logo" not in [s["sid"] for s in submitted]
     assert "logo" not in host._render_clients
     assert "logo" not in host._render_clients_cfg
-    assert set(host._render_clients) == {"main", "dj"}
-    assert len(started) == 2
+    assert host._render_job_sids == {"main", "dj"}
+    # 默认 P3/M2 单进程多屏：main + dj 合并进 `__shared__` 单进程；
+    # 切 AUTOVJ_RENDER_MULTI_PROC=1 仍回退一屏一进程。
+    assert set(host._render_clients) == {"__shared__"}
+    assert len(started) == 1
+
+    monkeypatch.setenv("AUTOVJ_RENDER_MULTI_PROC", "1")
+    submitted2, started2 = [], []
+    host2 = _render_tick_host(monkeypatch, plan(), submitted2, started2)
+    assert AutoVJEngine._render_proc_tick(host2, {}) is True
+    assert [s["sid"] for s in submitted2] == ["main", "dj"], submitted2
+    assert set(host2._render_clients) == {"main", "dj"}
+    assert len(started2) == 2
 
 
 # ------------------------------------------- 原生显示接管后的成品帧回传（2026-12-01）

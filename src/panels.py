@@ -16,7 +16,7 @@ import cue_layer_sync
 from tags_def import (DYNAMIC_LOW, DYNAMIC_MID, DYNAMIC_HIGH, DYNAMIC_FLICKER,
                       COVERAGE_FULL, COVERAGE_PART)
 from PySide6.QtCore import (Qt, QSize, Signal, QMimeData, QTimer, QPoint, QRectF,
-                            QThread, QPointF, QEvent, QPersistentModelIndex)
+                            QThread, QPointF, QEvent, QPersistentModelIndex, QObject)
 from PySide6.QtGui import (QColor, QPixmap, QImage, QDrag, QAction, QPainter, QPen,
                            QIcon, QFont, QPolygonF)
 from PySide6.QtWidgets import (
@@ -626,6 +626,16 @@ class WaveBackfillWorker(QThread):
 MIN_COL_W = 60
 
 
+class _WaveLoadBridge(QObject):
+    """曲库异步波形读取完成信号桥（顶层定义，避免 Qt 元对象表重复注册泄漏）。"""
+    batch_ready = Signal(int, object)
+
+
+class _AsioProbeBridge(QObject):
+    """AudioSourceDialog 异步 ASIO 驱动枚举信号桥（顶层定义）。"""
+    done = Signal(object)
+
+
 class MusicLibraryPanel(QWidget):
     """音乐曲库**整页**面板：左栏「排序 / 筛选」+ 右侧曲目列表。
 
@@ -887,6 +897,16 @@ class MusicLibraryPanel(QWidget):
         self._wave_cache = {}      # path -> (amp, dur) / False(=没有)
         self._wave_sec_map = {}    # path -> [(t0, t1, tier), ...]
         self._wave_job = None
+        self._wave_backfill_pending = set()
+        self._wave_loading = set()
+        self._wave_gen = 0
+        self._wave_load_q = None
+        self._wave_load_thr = None
+        self._wave_load_bridge = None
+        self._wave_repaint_timer = QTimer(self)
+        self._wave_repaint_timer.setSingleShot(True)
+        self._wave_repaint_timer.setInterval(50)
+        self._wave_repaint_timer.timeout.connect(self._flush_wave_repaint)
         # ★★ 2026-10-31（用户「eravj 的导入怎么没有波形」）：导入歌的波形/段落
         #   **本机没有 `.wj` 文件**（行标识是伪路径 `@imported:<sid>`）⇒ 之前的
         #   `_wave_for()` 一律读空 ⇒ 曲库「波形」列 21 行全空白。
@@ -1291,8 +1311,13 @@ class MusicLibraryPanel(QWidget):
                     # ⚠ 导入行/码表行的"没有波形"是**正常状态**（本机根本没文件）：
                     #   塞进补算队列只会让后台 worker 去解码 `@imported:123` 这种
                     #   伪路径、白白占掉本机歌的补算名额（2026-10-31）。
-                    if not self._wave_for(p) and not imp and not cue:
-                        need_wave.append(p)
+                    #   仅查内存缓存并在未命中时投递后台异步读 `.wj`，绝不在主线程同步读盘。
+                    if not imp and not cue:
+                        _wh = self._wave_cache.get(p)
+                        if _wh is False:
+                            need_wave.append(p)
+                        elif _wh is None:
+                            self._wave_for(p)
                     self.list.setRowHeight(_row, int(self.cover_size) + 6)
             finally:
                 self._building = False
@@ -2301,17 +2326,111 @@ class MusicLibraryPanel(QWidget):
         blank waveforms until the app restarts; the scan-completion handler
         therefore calls this before its refresh.
         """
+        self._wave_gen = int(getattr(self, "_wave_gen", 0)) + 1
         try:
             self._wave_cache.clear()
         except Exception:                                        # noqa: BLE001
             self._wave_cache = {}
+        try:
+            self._wave_loading.clear()
+        except Exception:                                        # noqa: BLE001
+            self._wave_loading = set()
+        try:
+            self._wave_backfill_pending.clear()
+        except Exception:                                        # noqa: BLE001
+            self._wave_backfill_pending = set()
+
+    def _flush_wave_repaint(self):
+        try:
+            self.list.viewport().update()
+        except Exception:                                        # noqa: BLE001
+            pass
+
+    def _ensure_wave_loader(self):
+        if self._wave_load_thr is not None and self._wave_load_thr.is_alive():
+            return
+        import queue as _q
+        import threading as _th
+        import time as _time
+
+        bridge = _WaveLoadBridge(self)
+        bridge.batch_ready.connect(
+            self._on_wave_batch_loaded, Qt.ConnectionType.QueuedConnection)
+        q = _q.Queue()
+        self._wave_load_bridge = bridge
+        self._wave_load_q = q
+
+        def _worker():
+            while True:
+                try:
+                    gen, first_path = q.get()
+                except Exception:                                # noqa: BLE001
+                    return
+                if first_path is None:
+                    return
+                pending = [(gen, first_path)]
+                deadline = _time.perf_counter() + 0.03
+                while len(pending) < 16:
+                    rem = deadline - _time.perf_counter()
+                    if rem <= 0.0:
+                        break
+                    try:
+                        nxt = q.get(timeout=rem)
+                    except _q.Empty:
+                        break
+                    if nxt[1] is None:
+                        return
+                    pending.append(nxt)
+                out_by_gen = {}
+                try:
+                    import waveform as _wf
+                except Exception:                                # noqa: BLE001
+                    _wf = None
+                for item_gen, path in pending:
+                    got = None
+                    if _wf is not None:
+                        try:
+                            w = _wf.waveform_load(path)
+                            if w and (w.get("amp") or []):
+                                got = self._wave_preview(w["amp"], w.get("dur") or 0.0)
+                        except Exception:                        # noqa: BLE001
+                            got = None
+                    out_by_gen.setdefault(item_gen, []).append((path, got))
+                for item_gen, rows in out_by_gen.items():
+                    try:
+                        bridge.batch_ready.emit(item_gen, rows)
+                    except RuntimeError:
+                        return
+
+        thr = _th.Thread(target=_worker, daemon=True, name="autovj-wave-load")
+        self._wave_load_thr = thr
+        thr.start()
+
+    def _on_wave_batch_loaded(self, gen, rows):
+        if int(gen) != int(getattr(self, "_wave_gen", 0)):
+            return
+        missing = []
+        any_hit = False
+        for path, got in (rows or ()):
+            self._wave_loading.discard(path)
+            self._wave_cache[path] = got if got else False
+            if got:
+                any_hit = True
+            elif path and not str(path).startswith("@"):
+                missing.append(path)
+        while len(self._wave_cache) > 1000:                      # FIFO 淘汰
+            self._wave_cache.pop(next(iter(self._wave_cache)))
+        if any_hit and not self._wave_repaint_timer.isActive():
+            self._wave_repaint_timer.start()
+        if missing:
+            self._start_wave_backfill(missing)
 
     def _wave_for(self, path):
-        """取波形包络：`(amp[160], dur)`；没有缓存返回 None。
+        """取波形包络：`(amp[160], dur)`；主线程只查内存缓存，未命中时异步加载 `.wj`。
 
-        ⚠ **只读 `.wj` 缓存**（`waveform.waveform_load`），绝不在这里解码音频。
-          缺的由 `_start_wave_backfill` 后台补。结果进 `_wave_cache`（含"确实没有"
-          的否定缓存 `False`，免得每帧重试一次读盘）。
+        ⚠ 严禁在 GUI 主线程同步读盘（`waveform.waveform_load`），未命中时登记并由单
+          后台线程批量读盘，完成后合并重绘视口；真正缺 `.wj` 的曲目再交给
+          `_start_wave_backfill` 后台补算。
         ★★ 2026-10-31（用户「eravj 的导入怎么没有波形」）：导入歌是伪路径
           `@imported:<sid>`（本机没有文件、更没有 `.wj`）⇒ 走 `self._imp_wave`
           （从 `imported_meta.db` 的 `waveforms` 表读出来的）。
@@ -2321,18 +2440,17 @@ class MusicLibraryPanel(QWidget):
         hit = self._wave_cache.get(path)
         if hit is not None:
             return hit or None
-        got = None
-        try:
-            import waveform as _wf
-            w = _wf.waveform_load(path)
-            if w and (w.get("amp") or []):
-                got = self._wave_preview(w["amp"], w.get("dur") or 0.0)
-        except Exception:                                          # noqa: BLE001
-            got = None
-        self._wave_cache[path] = got if got else False
-        while len(self._wave_cache) > 200:                          # FIFO 淘汰
-            self._wave_cache.pop(next(iter(self._wave_cache)))
-        return got
+        if not path or str(path).startswith("@"):
+            return None
+        if path not in self._wave_loading:
+            self._wave_loading.add(path)
+            try:
+                self._ensure_wave_loader()
+                if self._wave_load_q is not None:
+                    self._wave_load_q.put_nowait((int(self._wave_gen), path))
+            except Exception:                                    # noqa: BLE001
+                self._wave_loading.discard(path)
+        return None
 
     def _wave_bands(self, path):
         """该曲目的能量段落色带 `[(t0, t1, tier), ...]`（refresh 时已备好）。"""
@@ -2382,9 +2500,15 @@ class MusicLibraryPanel(QWidget):
         self._imp_wave, self._imp_secs = wf_map, sec_map
 
     def _start_wave_backfill(self, paths):
-        """后台补波形缓存（串行、可中断）。⚠ 已经在跑就不重复起。"""
+        """后台补波形缓存（串行、可中断）。运行中到达的新批次先入 pending 队列，结束后续跑。"""
         try:
-            if not paths:
+            pending = getattr(self, "_wave_backfill_pending", None)
+            if pending is None:
+                pending = self._wave_backfill_pending = set()
+            for p in (paths or ()):
+                if p and not str(p).startswith("@"):
+                    pending.add(p)
+            if not pending:
                 return
             job = getattr(self, "_wave_job", None)
             if job is not None and job.isRunning():
@@ -2394,7 +2518,9 @@ class MusicLibraryPanel(QWidget):
                     return          # 演出中不补（解码要读整曲，抢 IO）
             except Exception:                                      # noqa: BLE001
                 pass
-            w = WaveBackfillWorker(paths, self.main, self)
+            batch = list(pending)
+            pending.clear()
+            w = WaveBackfillWorker(batch, self.main, self)
             w.one.connect(self._on_wave_one)
             w.done.connect(self._on_wave_done)
             self._wave_job = w
@@ -2406,6 +2532,9 @@ class MusicLibraryPanel(QWidget):
         """补好一首 ⇒ 丢掉否定缓存，只重绘视口（不重建整张表）。"""
         try:
             self._wave_cache.pop(path, None)
+            pending = getattr(self, "_wave_backfill_pending", None)
+            if pending is not None:
+                pending.discard(path)
             self.list.viewport().update()
         except Exception:                                          # noqa: BLE001
             pass
@@ -2413,6 +2542,12 @@ class MusicLibraryPanel(QWidget):
     def _on_wave_done(self, _n):
         try:
             self.list.viewport().update()
+        except Exception:                                          # noqa: BLE001
+            pass
+        try:
+            pending = getattr(self, "_wave_backfill_pending", None)
+            if pending:
+                self._start_wave_backfill(())
         except Exception:                                          # noqa: BLE001
             pass
 
@@ -3378,7 +3513,10 @@ class ClipRow(QListWidget):
             self._drag_paths = []
 
     def startDrag(self, actions):
-        self._drag_paths = [it.data(Qt.UserRole).path for it in self.selectedItems()]
+        self._drag_paths = [
+            m.path for it in self.selectedItems()
+            if (m := it.data(Qt.UserRole)) is not None and getattr(m, "path", None)
+        ]
         if not self._drag_paths:
             return
         super().startDrag(actions)
@@ -3387,9 +3525,13 @@ class ClipRow(QListWidget):
     def mimeData(self, items):
         """必须同时保留 Qt 默认格式：行内排序/移动依赖它，只放自己的格式会导致拖动失败丢素材"""
         md = super().mimeData(items)
-        paths = [it.data(Qt.UserRole).path for it in items]
-        md.setData(CLIP_MIME, ";".join(paths).encode("utf-8"))
-        md.setText("\n".join(paths))
+        paths = [
+            m.path for it in items
+            if (m := it.data(Qt.UserRole)) is not None and getattr(m, "path", None)
+        ]
+        if paths:
+            md.setData(CLIP_MIME, ";".join(paths).encode("utf-8"))
+            md.setText("\n".join(paths))
         return md
 
     def _accept_external(self, e):
@@ -6356,28 +6498,19 @@ class AudioSourceDialog(I18nDialog):
         #   所以条的**位置不能变**。
         self.source.addItem("ASIO（低延迟 · 声卡）")
         self._asio_idx = 3
-        _asio_drv = []
-        try:
-            import asio_engine as _ae
-            if _ae.available()[0]:
-                _asio_drv = _ae.list_drivers() or []
-        except Exception:                                  # noqa: BLE001
-            _asio_drv = []
-        if _asio_drv:
-            self.source.setItemData(self._asio_idx, T(
-                "低延迟声卡输入：选本项后，在「设备」里选 ASIO 驱动（如 %s），"
-                "再用右侧「输入通道」选第几路输入。ASIO 抓不到别的程序播放的声音，"
-                "只录声卡输入。") % _asio_drv[0], Qt.ToolTipRole)
-        else:
+        self._asio_closed = False
+        # 不在 GUI 主线程同步加载 _asiohost.dll / 枚举 ASIO 驱动：先展示占位提示，
+        # 后台线程探测完成后通过 Qt 队列信号回填启用状态与提示文案。
+        _cur_src = str((self.main.cfg["audio"] or {}).get("source_type") or "")
+        if _cur_src != "asio":
             try:
                 _asio_item = self.source.model().item(self._asio_idx)
                 if _asio_item is not None:
                     _asio_item.setEnabled(False)
-            except Exception:                              # noqa: BLE001
+            except Exception:                                  # noqa: BLE001
                 pass
-            self.source.setItemData(self._asio_idx, T(
-                "未检测到 ASIO 驱动：请先安装声卡自带的 ASIO 驱动"
-                "（或 ASIO4ALL），再回到本页点「刷新」。"), Qt.ToolTipRole)
+        self.source.setItemData(self._asio_idx, T("正在检测 ASIO 驱动…"), Qt.ToolTipRole)
+        self._start_asio_probe()
 
         # ★ 2026-11-30（1.5 Beta1）：网络 WAV 拉流（EngineX Live Stream / 任意 HTTP WAV 流）。
         #   碟机「设置 → 服务 → 直播推流」开启后，这台机器直接 HTTP 拉 live.wav。
@@ -6675,11 +6808,61 @@ class AudioSourceDialog(I18nDialog):
                        self.cb_ch0.activated, self.cb_ch1.activated):
             signal.connect(self._edited_audio)
         self.device.editTextChanged.connect(self._edited_device)
-        self.finished.connect(lambda _: self.dj_page.timer.stop())
+        self.finished.connect(self._on_dialog_closed)
         self._track_page(self.audio_card, 0)
         self._track_page(self.dj_card, 1)
         self._apply_theme()
         theme.register(self, self._apply_theme)
+
+    def _on_dialog_closed(self, _res=0):
+        self._asio_closed = True
+        try:
+            self.dj_page.timer.stop()
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _start_asio_probe(self):
+        import threading as _th
+
+        bridge = _AsioProbeBridge(self)
+        bridge.done.connect(self._on_asio_probe_done, Qt.ConnectionType.QueuedConnection)
+        self._asio_probe_bridge = bridge
+
+        def _probe():
+            drivers = []
+            try:
+                import asio_engine as _ae
+                if _ae.available()[0]:
+                    drivers = list(_ae.list_drivers() or [])
+            except Exception:                                  # noqa: BLE001
+                drivers = []
+            try:
+                bridge.done.emit(drivers)
+            except RuntimeError:
+                pass
+
+        _th.Thread(target=_probe, daemon=True, name="autovj-asio-probe").start()
+
+    def _on_asio_probe_done(self, drivers):
+        if getattr(self, "_asio_closed", False):
+            return
+        try:
+            _asio_item = self.source.model().item(self._asio_idx)
+            if drivers:
+                if _asio_item is not None:
+                    _asio_item.setEnabled(True)
+                self.source.setItemData(self._asio_idx, T(
+                    "低延迟声卡输入：选本项后，在「设备」里选 ASIO 驱动（如 %s），"
+                    "再用右侧「输入通道」选第几路输入。ASIO 抓不到别的程序播放的声音，"
+                    "只录声卡输入。") % drivers[0], Qt.ToolTipRole)
+            else:
+                if _asio_item is not None:
+                    _asio_item.setEnabled(False)
+                self.source.setItemData(self._asio_idx, T(
+                    "未检测到 ASIO 驱动：请先安装声卡自带的 ASIO 驱动"
+                    "（或 ASIO4ALL），再回到本页点「刷新」。"), Qt.ToolTipRole)
+        except RuntimeError:
+            pass
 
     # ---- 外观与布局（只影响视觉，不改变控件状态/配置逻辑） ----
     def _apply_theme(self):

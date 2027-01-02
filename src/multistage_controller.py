@@ -32,6 +32,7 @@ import theme
 from arrow_combo import ArrowComboBox
 from i18n import T, Tf
 from panels import LayerStackPanel
+from ui_widgets import _BorderFrame
 
 
 def _msgbox():
@@ -40,16 +41,27 @@ def _msgbox():
     return getattr(mod, "QMessageBox", QMessageBox) if mod is not None else QMessageBox
 
 
-def _set_right_frame_style(rf, css):
-    """只在边框样式串真的变化时 setStyleSheet。
+def _set_right_frame_style(rf, color_or_css):
+    """更新右侧外框边框色：优先走 `_BorderFrame.set_border_style()` 零 re-polish 自绘。
 
-    `QFrame#stageRightFrame` 的 stylesheet 会重 polish 整个右侧设置列；
-    `_sync_multi_right` 在选屏、按屏改参数、刷新时都会被调用，但多数时候
-    边框色没变。缓存后重复调用不再烧一次 polish。
+    `QFrame#stageRightFrame` 调 `setStyleSheet()` 会同步 re-polish 整个右侧设置列；
+    使用 `_BorderFrame` 后只在边框色/宽度变化时调用 `update()` 重绘外框。
     """
     if rf is None:
         return
     try:
+        raw = str(color_or_css or "").strip()
+        if hasattr(rf, "set_border_style"):
+            if not raw:
+                rf.set_border_style(None, width=0, radius=5, bg=None)
+                return
+            col = raw
+            if "{" in raw and "solid " in raw:
+                col = raw.split("solid ", 1)[1].split(";", 1)[0].strip()
+            rf.set_border_style(col, width=2, radius=5, bg=theme.V("card"))
+            return
+        css = (raw if (not raw or "{" in raw)
+               else ("QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}" % raw))
         if getattr(rf, "_border_css_cache", None) == css:
             return
         rf._border_css_cache = css
@@ -473,8 +485,10 @@ class MultiStageController:
         is_copy = str(s.get("type")) == "copy"
         if panel is not None:
             _mw._snapshot_layer_panel_style(panel)
-        blk = QFrame()
+        blk = _BorderFrame(bg_token="panel")
         blk.setObjectName("multiScreenBlock")
+        blk.setFrameShape(QFrame.NoFrame)
+        blk._panel_ref = panel
         # ★ 纵向必须是 Expanding：`Fixed` 会让 sizeHint 焊死块高，父 splitter 拉不大
         #   （实测块永远停在 min 150、且在 splitter 里被居中）。
         blk.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -1075,27 +1089,35 @@ class MultiStageController:
             s = _om.screen_by_id(cfg, bid) or {}
             col = _om.effective_color(cfg, s)
             sel = (bid == sid)
-            # ★ 2026-11-10 性能：`setStyleSheet()` 会让 Qt 重新 polish 整棵子树
-            #   （7 块 × 11 行 ≈ 200ms/次点选）。样式串没变就不再设一次。
-            _css = ("QFrame#multiScreenBlock{border:%dpx solid %s;border-radius:5px;"
-                    "background:%s;}" % (3 if sel else 1, col, theme.V("panel")))
+            # 自绘圆角底色与 1px/3px 边框：彻底避免切屏时两棵图层块子树触发 Qt 全量 re-polish。
             try:
-                if getattr(blk, "_css_cache", None) != _css:
-                    blk._css_cache = _css
-                    blk.setStyleSheet(_css)
+                if hasattr(blk, "set_border_style"):
+                    blk.set_border_style(col, width=(3 if sel else 1), radius=5,
+                                         bg=theme.V("panel"))
+                else:
+                    _css = ("QFrame#multiScreenBlock{border:%dpx solid %s;border-radius:5px;"
+                            "background:%s;}" % (3 if sel else 1, col, theme.V("panel")))
+                    if getattr(blk, "_css_cache", None) != _css:
+                        blk._css_cache = _css
+                        blk.setStyleSheet(_css)
             except Exception:                                     # noqa: BLE001
                 pass
             try:
                 info = _mw._screen_block_info(cfg, s)
-                ps = blk.findChildren(LayerStackPanel)
-                if ps:
+                _panel = getattr(blk, "_panel_ref", None)
+                if _panel is None:
+                    ps = blk.findChildren(LayerStackPanel)
+                    _panel = ps[0] if ps else None
+                if _panel is not None:
                     _t = ("✔ " if sel else "") + info
-                    if ps[0].title.text() != _t:      # ★ 文本没变就别 setText（触发重排）
-                        ps[0].title.setText(_t)
+                    if _panel.title.text() != _t:      # ★ 文本没变就别 setText（触发重排）
+                        _panel.title.setText(_t)
                 # ★ BUG-B：0 行时显示"还没有图层"的灰字提示，有行就藏起来
                 _h = getattr(blk, "_empty_hint", None)
                 if _h is not None:
-                    _h.setVisible(not ps or len(getattr(ps[0], "rows", []) or []) == 0)
+                    _want_hint = (_panel is None or len(getattr(_panel, "rows", []) or []) == 0)
+                    if _h.isVisible() != _want_hint:
+                        _h.setVisible(_want_hint)
             except Exception:                                     # noqa: BLE001
                 pass
 
@@ -2093,11 +2115,10 @@ class MultiStageController:
                 _cur = _om.screen_by_id(cfg, str(getattr(st, "selected_id", "") or "")) \
                     or _om.main_screen(cfg)
                 try:
-                    _css = ("QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}"
-                            % _om.effective_color(cfg, _cur))
+                    _col = _om.effective_color(cfg, _cur)
                 except Exception:                              # noqa: BLE001
-                    _css = ""
-                _set_right_frame_style(rf, _css)
+                    _col = ""
+                _set_right_frame_style(rf, _col)
                 # ★ BUG-D 波2：**切分屏没有自己的素材流** ⇒「演出行为」置灰
                 #   （节奏/节拍网格），并给一行说明；「画面效果」保持可用。
                 #   ⚠ 选回 main/independent 必须恢复可用 —— 这里用 else 无条件恢复。
@@ -2150,12 +2171,7 @@ class MultiStageController:
                     _base += Tf("　·　当前 {} 块屏使用独立画面参数", _n_ov)
                 from stage_toolbar import screen_title
                 screen_title(lbl, _cur, _base)
-                # ★ U7 第二步：单路下参数按屏 ⇒ 面板必须**回填当前屏的生效值**
-                try:
-                    from PySide6.QtCore import QTimer as _QT3
-                    _QT3.singleShot(0, _mw._reload_screen_params_ui)
-                except Exception:                                  # noqa: BLE001
-                    _mw._reload_screen_params_ui()
+                # 上方 L2079 已同步完成 `_reload_screen_params_ui()`，不再重复延后二次回填。
                 lbl.show()
                 # ★ 单路下切屏也要回填「屏幕设置」（否则分辨率显示 16×16、UV 全 0）
                 try:
@@ -2180,7 +2196,7 @@ class MultiStageController:
         if s is None:
             s = _om.main_screen(cfg)
         if s is None:
-            rf.setStyleSheet("")
+            _set_right_frame_style(rf, "")
             rc.setEnabled(False)
             lbl.setText("未选中屏幕：设置不可修改（先在预览里点一块屏）")
             lbl.show()
@@ -2188,32 +2204,16 @@ class MultiStageController:
             if box0 is not None:
                 box0.setVisible(False)
             return
-        # ★ U2：选中屏变了 ⇒ 「输出设置」跟着换绑到这块屏（读它自己的分辨率/Spout/NDI/Alpha）
-        #   ⚠ 立即绑一次 + 推到事件循环下一轮再绑一次：切屏这条链上还有别的刷新
-        #   （refresh_all / set_mode / 路由重建）会把勾选态写回旧值，延后一次才稳。
+        # ★ U2：选中屏变了 ⇒ 「输出设置」跟着换绑到这块屏（读它自己的分辨率/Spout/NDI/Alpha）；
+        #   _sync_main_output_route 不再回写旧主屏态，且 set_screen 内部已做增量去重，无需再排 3 次。
         try:
-            _mw.output_panel.set_screen(s)
+            _mw.output_panel.set_screen(s, mode="multi")
         except Exception as e:                                     # noqa: BLE001
             _mw._log_ui_error("_sync_multi_right.bind_output_panel", e)
-        try:
-            from PySide6.QtCore import QTimer as _QT2
-            def _apply_late_screen(_sc=s):
-                try:
-                    st2 = getattr(_mw, "output_studio", None)
-                    if st2 is not None and str(getattr(st2, "selected_id", "")) != str(
-                            (_sc or {}).get("id") or ""):
-                        return
-                    _mw.output_panel.set_screen(_sc)
-                except Exception:                              # noqa: BLE001
-                    pass
-            _QT2.singleShot(0, _apply_late_screen)
-        except Exception:                                          # noqa: BLE001
-            pass
         _mw._place_perf_section(False)     # 多路：性能留在设置面板里
         t = s.get("type")
         col = _om.effective_color(cfg, s)
-        _set_right_frame_style(
-            rf, "QFrame#stageRightFrame{border:2px solid %s;border-radius:5px;}" % col)
+        _set_right_frame_style(rf, col)
         lbl.show()
         box = getattr(_mw, "screen_setup_box", None)
         if t == "copy":

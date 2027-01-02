@@ -8,6 +8,7 @@ SHA1(量化 freq1|freq2|dt) 前 20 hex → SQLite 倒排索引 → 对齐投票�
 """
 import hashlib
 import sqlite3
+import threading
 
 import numpy as np
 
@@ -395,12 +396,31 @@ WARP_MIN_QSPAN = 25.0      # 参与拟合的点在 q 上的最小跨度（帧）
 
 
 class FingerprintDB:
-    """指纹库：add_song 建库，match 现场匹配（返回对齐票数，供音乐电池引擎消费）"""
+    """指纹库：add_song 建库，match 现场匹配（返回对齐票数，供音乐电池引擎消费）。
+
+    并发模型（P2 修复）：
+      - 写连接 `self.conn` 受 `self._wlock`（`threading.RLock()`）串行保护，供扫描、删歌与迁移使用；
+      - 读路径（`match` / `fit_rates` 等）按线程惰性打开独立只读连接（`query_only=ON`，
+        WAL + 64MB cache + 512MB mmap），与后台写事务并发无阻塞且不会交错事务；
+      - `:memory:` 或当前线程存在未提交批写（`self._pending > 0`）时回退至受 `self._wlock`
+        保护的 `self.conn`，保证单测与同线程批写后立即可见。
+    """
     def __init__(self, path):
-        # check_same_thread=False：指纹库在主线程创建、识别线程读取（扫描建库在后台线程写）
-        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
+        self._path = str(path)
+        self._is_memory = (
+            self._path == ":memory:" or self._path.startswith("file::memory:")
+        )
+        self._wlock = threading.RLock()
+        self._rlock = threading.Lock()
+        self._rlocal = threading.local()
+        self._rconns = []
+        self._closed = False
+        self._write_tid = None
+        # check_same_thread=False：写连接受 self._wlock 保护，可跨线程安全串行写入。
+        self.conn = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
         try:
-            self._prepare_schema()
+            with self._wlock:
+                self._prepare_schema()
         except Exception:
             self.conn.close()
             raise
@@ -408,15 +428,10 @@ class FingerprintDB:
         #   SQLite 默认只有 2MB 页缓存（PRAGMA cache_size=-2000）且 mmap=0，
         #   现场 5~10 路视频同时读盘时，一次 4.5s 窗的随机 hash 查询会被拖到几秒。
         #   ⇒ 放大页缓存 + 映射整个库 + 临时表放内存（只读热路径，不改变数据）。
-        try:
-            self.conn.execute("PRAGMA cache_size=-65536")      # 64 MB
-            self.conn.execute("PRAGMA mmap_size=536870912")    # 512 MB（库 ~300MB）
-            self.conn.execute("PRAGMA temp_store=MEMORY")
-            self.conn.execute("PRAGMA busy_timeout=5000")
-        except Exception:                                      # noqa: BLE001
-            pass
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA journal_mode=WAL")   # WAL：扫描写/识别读可并发
+        with self._wlock:
+            self._apply_pragmas(self.conn, read_only=False)
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+            self.conn.execute("PRAGMA journal_mode=WAL")   # WAL：扫描写/识别读可并发
         self._pending = 0          # 批量模式下"已写未 commit"的歌曲数（见 commit_batch）
         self.last_song_votes = {}  # ★ 上一次 match 的「每曲总票」：{song_id: votes}
         # ★ 上一次 match 的「命中哈希率」：查询哈希里有多大比例在库里出现过（0~1）。
@@ -433,6 +448,43 @@ class FingerprintDB:
         #   None = 不限制（兼容旧行为 / 单元测试）。
         self.allowed = None
         self._scan_orig_sync = None
+
+    @staticmethod
+    def _apply_pragmas(conn, *, read_only=False):
+        try:
+            conn.execute("PRAGMA cache_size=-65536")       # 64 MB
+            conn.execute("PRAGMA mmap_size=536870912")     # 512 MB（库 ~300MB）
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA busy_timeout=5000")
+            if read_only:
+                conn.execute("PRAGMA query_only=ON")
+        except Exception:                                      # noqa: BLE001
+            pass
+
+    def _read_conn(self):
+        """获取当前线程的只读连接；`:memory:` 或同线程存在未提交批写时回退写连接。"""
+        if self._closed or self._is_memory:
+            return self.conn
+        if self._pending > 0 and self._write_tid == threading.get_ident():
+            return self.conn
+        rc = getattr(self._rlocal, "conn", None)
+        if rc is not None:
+            return rc
+        try:
+            rc = sqlite3.connect(self._path, check_same_thread=False, timeout=5.0)
+            self._apply_pragmas(rc, read_only=True)
+            with self._rlock:
+                if self._closed:
+                    try:
+                        rc.close()
+                    except Exception:                          # noqa: BLE001
+                        pass
+                    return self.conn
+                self._rconns.append(rc)
+            self._rlocal.conn = rc
+            return rc
+        except Exception:                                      # noqa: BLE001
+            return self.conn
 
     def _prepare_schema(self):
         # Keep normal opens cheap. Migrate incompatible fingerprints transactionally,
@@ -480,26 +532,31 @@ class FingerprintDB:
                          ⚠ 返回值类型随它变化是**刻意**的：所有旧调用方不传 `want_sig`
                          就拿 `int`，行为与改动前**逐值一致**。
         """
-        # 重扫时先删该曲旧指纹，防止库膨胀、匹配变慢（DELETE+INSERT 同一隐式事务）
-        # ★ `idx_song` 索引让这条 DELETE 从"全表扫描"变成按索引定位（2026-09-26 实测 0.000s）。
-        self.conn.execute("DELETE FROM fingerprints WHERE song_id=?", (song_id,))
+        # 先在锁外完成指纹计算，仅在写 SQLite 事务期间持 self._wlock。
         hs = hashes if hashes is not None else fingerprint_audio(sig, sr)
         rows = [(h, song_id, off) for h, off in hs]
-        if rows:
-            self.conn.executemany(
-                "INSERT INTO fingerprints VALUES (?,?,?)", rows)
-        if commit:
-            self.conn.commit()
-            self._pending = 0
-        else:
-            self._pending += 1          # 攒着，由调用方 commit_batch() 统一落盘
+        with self._wlock:
+            # 重扫时先删该曲旧指纹，防止库膨胀、匹配变慢（DELETE+INSERT 同一隐式事务）
+            # ★ `idx_song` 索引让这条 DELETE 从"全表扫描"变成按索引定位（2026-09-26 实测 0.000s）。
+            self.conn.execute("DELETE FROM fingerprints WHERE song_id=?", (song_id,))
+            if rows:
+                self.conn.executemany(
+                    "INSERT INTO fingerprints VALUES (?,?,?)", rows)
+            if commit:
+                self.conn.commit()
+                self._pending = 0
+                self._write_tid = None
+            else:
+                self._pending += 1          # 攒着，由调用方 commit_batch() 统一落盘
+                self._write_tid = threading.get_ident()
         if want_sig:
             return len(rows), signature_from_hashes(hs)
         return len(rows)                # ← 旧调用方拿到的仍是 int（行为不变）
 
     def pending(self):
         """批量模式下"已写未 commit"的歌曲数"""
-        return self._pending
+        with self._wlock:
+            return self._pending
 
     def commit_batch(self):
         """把批量模式下挂起的事务落盘（配合 `add_song(commit=False)` 用）。
@@ -507,9 +564,11 @@ class FingerprintDB:
         ★ 为什么值得：`INSERT` 3~4.5 万行本身贵，但**每首一次 commit 还要多付一次 fsync**；
         在 HDD 上单次 fsync 要等盘片（10~50ms）。攒 5~10 首再落盘能把这部分摊薄。
         """
-        if self._pending:
-            self.conn.commit()
-            self._pending = 0
+        with self._wlock:
+            if self._pending:
+                self.conn.commit()
+                self._pending = 0
+                self._write_tid = None
 
     def begin_scan(self):
         """扫描开始的批量写入模式（**用完必须调 end_scan() 恢复**）。
@@ -517,25 +576,60 @@ class FingerprintDB:
         `synchronous=OFF`：扫描期间不做"每次提交都落盘"的强同步 —— 扫描是**可重建**的操作
         （出问题重扫即可），换来明显更快的写入。同时把 cache 调大、临时表放内存。
         """
-        try:
-            self.conn.commit()                       # 先把之前的事务收干净
-            self._scan_orig_sync = self.conn.execute("PRAGMA synchronous").fetchone()[0]
-            self.conn.execute("PRAGMA synchronous=OFF")
-            self.conn.execute("PRAGMA cache_size=-40000")     # ~40MB page cache
-            self.conn.execute("PRAGMA temp_store=MEMORY")
-        except Exception:                                                # noqa: BLE001
-            pass
+        with self._wlock:
+            try:
+                self.conn.commit()                       # 先把之前的事务收干净
+                self._pending = 0
+                self._write_tid = None
+                self._scan_orig_sync = self.conn.execute("PRAGMA synchronous").fetchone()[0]
+                self.conn.execute("PRAGMA synchronous=OFF")
+                self.conn.execute("PRAGMA cache_size=-40000")     # ~40MB page cache
+                self.conn.execute("PRAGMA temp_store=MEMORY")
+            except Exception:                                                # noqa: BLE001
+                pass
 
     def end_scan(self):
         """结束批量写入模式：落盘 + 把同步级别恢复回原值。"""
-        try:
+        with self._wlock:
+            try:
+                self.conn.commit()
+                self._pending = 0
+                self._write_tid = None
+                if self._scan_orig_sync is not None:
+                    self.conn.execute("PRAGMA synchronous=%d" % int(self._scan_orig_sync))
+                    self._scan_orig_sync = None
+            except Exception:                                                # noqa: BLE001
+                pass
+
+    def delete_songs(self, sids):
+        """线程安全地按 song_id 列表删除指纹行，返回 `(删除歌曲数, 删除行数)`。"""
+        ns = nr = 0
+        ids = [int(x) for x in (sids or ()) if x]
+        if not ids:
+            return 0, 0
+        with self._wlock:
+            for sid in ids:
+                try:
+                    cur = self.conn.execute(
+                        "DELETE FROM fingerprints WHERE song_id=?", (sid,))
+                    rc = int(cur.rowcount or 0)
+                except Exception:                                    # noqa: BLE001
+                    continue
+                if rc:
+                    ns += 1
+                    nr += rc
             self.conn.commit()
             self._pending = 0
-            if self._scan_orig_sync is not None:
-                self.conn.execute("PRAGMA synchronous=%d" % int(self._scan_orig_sync))
-                self._scan_orig_sync = None
-        except Exception:                                                # noqa: BLE001
-            pass
+            self._write_tid = None
+        return ns, nr
+
+    def purge_except(self, keep_ids, chunk=200):
+        """线程安全地按白名单重建指纹表，返回 `(删除歌曲数, 删除行数)`。"""
+        with self._wlock:
+            ns, nr = purge_except(self.conn, keep_ids, chunk=chunk)
+            self._pending = 0
+            self._write_tid = None
+            return ns, nr
 
     @staticmethod
     def _pick(votes, hint_delta=None, hint_w=None, hint_sid=None):
@@ -667,23 +761,33 @@ class FingerprintDB:
         #   过不了「单点 ≥80」的门槛。命中率高（实测 85~91%）说明"库里就是这段录音"，
         #   这比单点票更可靠地区分「同一首歌被变速」与「另一首相似的歌」。
         seen = set()
-        # 批量 IN 查询（分块避开 SQLite 999 变量上限）
-        for i in range(0, len(hashes), 500):
-            chunk = hashes[i:i + 500]
-            ph = ",".join("?" * len(chunk))
-            for (h, song_id, dboff) in self.conn.execute(
-                    f"SELECT hash, song_id, offset FROM fingerprints "
-                    f"WHERE hash IN ({ph})", chunk):
-                seen.add(h)
-                # 只认当前曲库里的歌（过期指纹会被历史扫描留在库里）
-                if self.allowed is not None and song_id not in self.allowed:
-                    continue
-                for qoff in qoff_map.get(h, ()):
-                    # 变速假设：把查询帧换算到参考帧再算对齐差（rate=1 时不变）
-                    _q = qoff if rate == 1.0 else int(round(qoff * rate))
-                    key = (song_id, dboff - _q)
-                    votes[key] = votes.get(key, 0) + 1
-                    song_tot[song_id] = song_tot.get(song_id, 0) + 1
+        # 批量 IN 查询（分块避开 SQLite 999 变量上限）；通过线程独立只读连接并发查询
+        rc = self._read_conn()
+        _allowed = self.allowed
+
+        def _query_chunks(conn_):
+            for i in range(0, len(hashes), 500):
+                chunk = hashes[i:i + 500]
+                ph = ",".join("?" * len(chunk))
+                for (h, song_id, dboff) in conn_.execute(
+                        f"SELECT hash, song_id, offset FROM fingerprints "
+                        f"WHERE hash IN ({ph})", chunk):
+                    seen.add(h)
+                    # 只认当前曲库里的歌（过期指纹会被历史扫描留在库里）
+                    if _allowed is not None and song_id not in _allowed:
+                        continue
+                    for qoff in qoff_map.get(h, ()):
+                        # 变速假设：把查询帧换算到参考帧再算对齐差（rate=1 时不变）
+                        _q = qoff if rate == 1.0 else int(round(qoff * rate))
+                        key = (song_id, dboff - _q)
+                        votes[key] = votes.get(key, 0) + 1
+                        song_tot[song_id] = song_tot.get(song_id, 0) + 1
+
+        if rc is self.conn:
+            with self._wlock:
+                _query_chunks(rc)
+        else:
+            _query_chunks(rc)
         self.last_song_votes = song_tot
         self.last_hit_rate = (len(seen) / float(len(qoff_map))) if qoff_map else 0.0
         # 每曲最佳单对齐票（用于"这首歌在某个位置明显领先"的判定）
@@ -853,22 +957,32 @@ class FingerprintDB:
             return {}
         hashes = list(qoff_map.keys())
         acc = {}
-        for i in range(0, len(hashes), 500):
-            chunk = hashes[i:i + 500]
-            ph = ",".join("?" * len(chunk))
-            for (h, song_id, dboff) in self.conn.execute(
-                    f"SELECT hash, song_id, offset FROM fingerprints "
-                    f"WHERE hash IN ({ph})", chunk):
-                if song_id not in want:
-                    continue
-                if self.allowed is not None and song_id not in self.allowed:
-                    continue
-                for qoff in qoff_map.get(h, ()):
-                    e = acc.get(song_id)
-                    if e is None:
-                        e = acc[song_id] = ([], [])
-                    e[0].append(int(qoff))
-                    e[1].append(int(dboff))
+        rc = self._read_conn()
+        _allowed = self.allowed
+
+        def _query_fit(conn_):
+            for i in range(0, len(hashes), 500):
+                chunk = hashes[i:i + 500]
+                ph = ",".join("?" * len(chunk))
+                for (h, song_id, dboff) in conn_.execute(
+                        f"SELECT hash, song_id, offset FROM fingerprints "
+                        f"WHERE hash IN ({ph})", chunk):
+                    if song_id not in want:
+                        continue
+                    if _allowed is not None and song_id not in _allowed:
+                        continue
+                    for qoff in qoff_map.get(h, ()):
+                        e = acc.get(song_id)
+                        if e is None:
+                            e = acc[song_id] = ([], [])
+                        e[0].append(int(qoff))
+                        e[1].append(int(dboff))
+
+        if rc is self.conn:
+            with self._wlock:
+                _query_fit(rc)
+        else:
+            _query_fit(rc)
         out = {}
         for song_id, (qs, ds) in acc.items():
             try:
@@ -880,7 +994,21 @@ class FingerprintDB:
         return out
 
     def close(self):
-        self.conn.close()
+        self._closed = True
+        with self._rlock:
+            rconns = list(self._rconns)
+            self._rconns.clear()
+        for rc in rconns:
+            try:
+                rc.close()
+            except Exception:                                    # noqa: BLE001
+                pass
+        try:
+            self._rlocal.conn = None
+        except Exception:                                        # noqa: BLE001
+            pass
+        with self._wlock:
+            self.conn.close()
 
 
 def count_query_hits(conn, hashes, chunk=500):

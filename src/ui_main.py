@@ -87,7 +87,7 @@ from ui_widgets import (
     ScanOverlayWidget, _ModalDialogTopFilter, _SmoothWindowDragFilter,
     _TaskbarCloseFilter, _probe_spout_once, _hud_grid_seg,
     _BPM_RATE_DEADBAND, _BPM_RATE_MIN, _BPM_RATE_MAX, _BPM_LIB_HOLD_SEC,
-    _FloatingLibraryWindow,
+    _FloatingLibraryWindow, _BorderFrame,
 )
 from media_workflows import MediaWorkflowController
 from music_workflows import MusicWorkflowController
@@ -131,12 +131,13 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        # ★ 2026-11-11：GUI 线程比默认高半档，配合引擎/解码线程的 BELOW_NORMAL，
+        # ★ 2026-11-11：GUI 线程比默认高半档，配合引擎线程的 NORMAL，
         #   满载时优先处理点击/重绘（GIL 之外的 OS 调度层面）。
+        #   经 output_thread_priority.set_current_priority 正确声明 64 位句柄签名，
+        #   避免 GetCurrentThread() 伪句柄被按 32 位截断而静默失效。
         try:
-            import ctypes as _ctp
-            _ctp.windll.kernel32.SetThreadPriority(
-                _ctp.windll.kernel32.GetCurrentThread(), 1)
+            from output_thread_priority import set_current_priority
+            set_current_priority(1)
         except Exception:                                      # noqa: BLE001
             pass
         # ★ 2026-10-19：**主窗口从来没设过图标** —— 标题栏/任务栏一直用 exe 的默认图标，
@@ -1022,8 +1023,8 @@ class MainWindow(QMainWindow):
         rv.setContentsMargins(0, 0, 0, 0)
         rv.setSpacing(4)
         # ★ 2026-11-09（用户第 11 条）：多屏模式下这块右侧设置要按"该屏边框色"描一圈，
-        #   所以外面套一个 QFrame（QFrame 直接支持 stylesheet 的 border/圆角）。
-        right_frame = QFrame()
+        #   改用轻量自绘 _BorderFrame，选屏换色时只重绘边框，绝不触发整列 setStyleSheet re-polish。
+        right_frame = _BorderFrame(bg_token="card")
         right_frame.setObjectName("stageRightFrame")
         # ★ S8 #13：右侧列收紧（304/434 → 288/410），压低"预览与设置之间的缝"
         right_frame.setMinimumWidth(288)
@@ -3621,6 +3622,18 @@ class MainWindow(QMainWindow):
     def _drop_fingerprints(self, sids):
         return self._music_wf._drop_fingerprints(sids)
 
+    def _schedule_drop_fingerprints(self, sids):
+        return self._music_wf._schedule_drop_fingerprints(sids)
+
+    def _show_spout_unavailable(self, err):
+        return self._settings_ctrl._show_spout_unavailable(err)
+
+    def _set_spout_checkbox(self, checked, enabled=None):
+        return self._settings_ctrl._set_spout_checkbox(checked, enabled=enabled)
+
+    def _run_spout_probe_then(self, on_result):
+        return self._settings_ctrl._run_spout_probe_then(on_result)
+
     def _force_all_displays_closed(self):
         """启动时把所有输出显示统一设为「关闭（不弹出输出窗口）」。
 
@@ -5263,16 +5276,44 @@ class MainWindow(QMainWindow):
         now = time.perf_counter()
         gap = (now - self._last_draw_t) if self._last_draw_t else 0.0
         backlog = seq - self._drawn_seq if self._drawn_seq >= 0 else 0
+        ow = getattr(self, "out_win", None)
+        _has_single_ow = bool(ow is not None and not getattr(self, "out_wins", None))
+        _ow_vis = False
+        if _has_single_ow:
+            try:
+                _ow_vis = bool(ow.isVisible())
+            except Exception:                                  # noqa: BLE001
+                _ow_vis = False
+        _running = bool(getattr(self.engine, "running", False))
+        # 主预览与 OutputStudio 预览帧率上限（默认 ≤30fps，遵循用户设置的更低 fps）。
+        _pv_cap = 30.0
+        if _running:
+            try:
+                _cfg = getattr(self, "cfg", None)
+                _cdata = getattr(_cfg, "data", _cfg) if _cfg is not None else None
+                if isinstance(_cdata, dict):
+                    _pv_cfg = (_cdata.get("ui") or {}).get("preview") or {}
+                    _pv_cap = float(_pv_cfg.get("fps", 30) or 30)
+            except (TypeError, ValueError, AttributeError):
+                _pv_cap = 30.0
+            _pv_cap = max(1.0, min(30.0, _pv_cap))
+        # 无可见 Qt 单屏输出窗时（例如仅 Spout/NDI/原生 GLFW 输出），本回调仅服务预览，
+        # 按预览帧率上限合并/节流，防止 60fps 信号轰炸 GUI 主线程。
+        _aux_min_gap = (1.0 / _pv_cap) * 0.85 if _running else 0.0
+        if _running and not _ow_vis and _aux_min_gap > 0.0:
+            _prev_aux = float(getattr(self, "_aux_draw_t", 0.0) or 0.0)
+            if _prev_aux > 0.0 and (now - _prev_aux) < _aux_min_gap:
+                self._drawn_seq = seq
+                return
         img = self.engine.latest_frame()
         if img is None:
             return
         self._drawn_seq = seq
-        ow = getattr(self, "out_win", None)
         _probe = os.environ.get("AUTOVJ_DRAW_PROBE") == "1"
         _t0 = time.perf_counter()
         # ★ 2026-11-16：多屏多路时，每个输出窗由 `_on_display_windows_tick`
         #   按**自己的屏**喂帧；这里不能再把"当前选中屏"的帧塞给主屏窗口。
-        if ow is not None and not getattr(self, "out_wins", None):
+        if _has_single_ow:
             try:
                 _full = None
                 try:
@@ -5301,21 +5342,16 @@ class MainWindow(QMainWindow):
         if not _cover:
             # ★ 2026-12-01（用户：单屏模式用「窗口输出」时，不点那个输出窗，它的
             #   帧率就掉到十几帧；点一下让它盖住主窗反而正常）：
-            #   输出窗**可见但没盖住主窗**时，GUI 线程每一帧仍在做预览缩放 +
-            #   多屏输出页卡片重绘（实测 4~9ms/帧），输出窗的贴图被同一线程拖慢。
-            #   预览和输出页只是辅助信息，这里限到 15fps，把 GUI 时间优先留给
-            #   输出窗；输出窗自己的 30fps 喂帧不受影响（上面已经贴过图）。
-            _ow_vis = False
-            try:
-                _ow_vis = bool(ow is not None
-                               and not getattr(self, "out_wins", None)
-                               and ow.isVisible())
-            except Exception:                                   # noqa: BLE001
-                _ow_vis = False
+            #   输出窗**可见但没盖住主窗**时，预览和输出页限到 ≤15fps，把 GUI 时间
+            #   优先留给输出窗；无输出窗时按预览上限（≤30fps）节流，输出窗喂帧不受影响。
             _now2 = time.perf_counter()
             _aux_ok = True
             if _ow_vis:
-                _aux_ok = (_now2 - float(getattr(self, "_aux_draw_t", 0.0) or 0.0)) >= (1.0 / 15.0)
+                _ow_aux_cap = min(15.0, _pv_cap) if _running else 15.0
+                _aux_ok = (_now2 - float(getattr(self, "_aux_draw_t", 0.0) or 0.0)) >= (1.0 / _ow_aux_cap)
+            elif _running and _aux_min_gap > 0.0:
+                _prev_aux = float(getattr(self, "_aux_draw_t", 0.0) or 0.0)
+                _aux_ok = (_prev_aux <= 0.0) or ((_now2 - _prev_aux) >= _aux_min_gap)
             if _aux_ok:
                 self._aux_draw_t = _now2
                 # The 500 ms status timer can skip beats. Reuse the 10 Hz engine snapshot.
@@ -5343,10 +5379,11 @@ class MainWindow(QMainWindow):
                           img.width(), img.height(), bool(self.isVisible())))
         self._last_draw_t = time.perf_counter()
 
-        # 真实的「显示帧间隔」取证：短于 120ms 的抖动不记；每 2 秒最多记一行，
-        # 行内带这一窗口内的最差值 / 次数 / backlog / 视图后端 / 引擎 tick 间隔。
+        # 真实的「显示帧间隔」取证：短于阈值的抖动不记；每 2 秒最多记一行，
+        # 无 Qt 输出窗时按预览帧率上限抬高阈值，避免低预览 fps 误报 [OUT] 慢帧。
         try:
-            if gap > 0.12 and bool(getattr(self.engine, "running", False)):
+            _out_thresh = 0.12 if _ow_vis else max(0.12, (1.0 / _pv_cap) * 2.5)
+            if gap > _out_thresh and _running:
                 self._out_gap_max = max(self._out_gap_max, gap)
                 self._out_gap_n += 1
                 if now - self._out_gap_log_t >= 2.0:
@@ -5577,7 +5614,20 @@ class MainWindow(QMainWindow):
         if self._covered_by_output():
             return
         self._media_wf.refresh_scan_pause()
-        snap = self.audio.state.snapshot()
+        # 非阻塞取音频状态快照：若音频锁暂忙直接沿用上次缓存，绝不阻塞 GUI 主线程；
+        # 若单测在实例上覆写了 snapshot() 则尊重覆写。
+        _st = self.audio.state
+        _try_snap = (None if "snapshot" in getattr(_st, "__dict__", ())
+                     else getattr(_st, "snapshot_try", None))
+        _raw_snap = _try_snap() if callable(_try_snap) else _st.snapshot()
+        if _raw_snap is None:
+            _cached = getattr(self, "_last_audio_snap", None)
+            if _cached is None:
+                return
+            snap = dict(_cached)
+        else:
+            self._last_audio_snap = dict(_raw_snap)
+            snap = dict(_raw_snap)
         # ★ 倍频修正（朋友提交）：本分支已移除整套敲拍/MIDI/手动混合 BPM 控件，
         #   只保留倍频开关与范围；状态由引擎每 tick 算好，这里无锁读。
         status = self.engine.ui_snapshot() or {}
@@ -5592,11 +5642,28 @@ class MainWindow(QMainWindow):
         self.octave_controls.update_status(octave)
         self.lbl_section.update_audio(
             snap, section_info=getattr(self.engine, "_sec_info", None))
-        self.lbl_bpm.setText(self._bpm_text(snap) + self._rate_text(snap))
-        self.lbl_energy.setText(f"{tr('energy')} {snap['energy']:.2f}")
-        self.lbl_cpu.setText(f"CPU {cpu_percent():.0f}%")
+        _bpm_txt = self._bpm_text(snap) + self._rate_text(snap)
+        if self.lbl_bpm.text() != _bpm_txt:
+            self.lbl_bpm.setText(_bpm_txt)
+        _energy_txt = f"{tr('energy')} {snap['energy']:.2f}"
+        if self.lbl_energy.text() != _energy_txt:
+            self.lbl_energy.setText(_energy_txt)
+        # 系统 CPU 占比限频至每 2 秒采样一次并去重更新，降低 500ms 定时抖动。
+        _now_st = time.perf_counter()
+        if (_now_st - float(getattr(self, "_cpu_pct_t", 0.0) or 0.0) >= 2.0
+                or not hasattr(self, "_cpu_pct_val")):
+            self._cpu_pct_t = _now_st
+            try:
+                self._cpu_pct_val = float(cpu_percent())
+            except Exception:                                  # noqa: BLE001
+                self._cpu_pct_val = float(getattr(self, "_cpu_pct_val", 0.0) or 0.0)
+        _cpu_txt = f"CPU {self._cpu_pct_val:.0f}%"
+        if self.lbl_cpu.text() != _cpu_txt:
+            self.lbl_cpu.setText(_cpu_txt)
         self.mini_level.set_level(snap.get("level", 0.0))
-        self.btn_audio.setToolTip(T("音源设置\n当前：") + (snap.get("device_desc") or T("未采集")))
+        _aud_tip = T("音源设置\n当前：") + (snap.get("device_desc") or T("未采集"))
+        if self.btn_audio.toolTip() != _aud_tip:
+            self.btn_audio.setToolTip(_aud_tip)
 
         m = self.engine.mode
         # ★★ 这里**必须走无锁快照**（`modes_snapshot`），不能调 `manual_mode()`：
@@ -5617,10 +5684,7 @@ class MainWindow(QMainWindow):
         #     当前节奏：自动 · 常规切 16 拍 · 还有 5 拍
         #     当前节奏：不自动切换（手动）
         #   ⚠ 数据一律走 `ui_snapshot()`（无锁快照，铁律 13），绝不去抢引擎锁。
-        try:
-            _ui = self.engine.ui_snapshot() or {}
-        except Exception:                                        # noqa: BLE001
-            _ui = {}
+        _ui = status
         _kind = _ui.get("switch_kind")
         _cd = _ui.get("switch_cd")
         _secn = str(_ui.get("sec_name") or "")

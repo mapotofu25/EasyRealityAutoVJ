@@ -275,7 +275,7 @@ API int dxv_header(const uint8_t *src, int len, int *fmt, int *raw, int *off, in
     int f;
     if (tag == TAG_DXT1) f = FMT_DXT1;
     else if (tag == TAG_DXT5) f = FMT_DXT5;
-    else if (tag == TAG_YCG6 || tag == TAG_YG10) return 3;   /* 暂不支持（库内只有 1 个 YCG6） */
+    else if (tag == TAG_YCG6 || tag == TAG_YG10) return 3;   /* YCG6/YG10 走 PyAV YCoCg 平面 → GPU 着色器 */
     else return 4;                                           /* 旧式帧头，交给 FFmpeg */
 
     int r = src[6] ? 1 : 0;

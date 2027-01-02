@@ -124,7 +124,7 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                 return img
             if getattr(lay, "use_alpha", True) or not img.hasAlphaChannel():
                 return img
-            if isinstance(img, BcFrame):
+            if isinstance(img, (BcFrame, Nv12Frame)):
                 return replace(img, flatten=True)
             try:
                 key = img.cacheKey()
@@ -195,14 +195,38 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                             0.0, min(1.0, float(getattr(ps, "trans_p", 1.0))))
                     except (TypeError, ValueError):
                         prog = 1.0
+                    slot = "C:%s:%s" % (getattr(lay, "lid", "") or id(lay),
+                                        ps.clip_path)
                     crop = getattr(ps, "crop", None)
                     if crop:
                         rect = crop_src_rect(img, crop)      # 0~1 比例 → 图内像素
                         if rect is not None:
-                            img = img.copy(int(rect.x()), int(rect.y()),
-                                           int(rect.width()), int(rect.height()))
-                    slot = "C:%s:%s" % (getattr(lay, "lid", "") or id(lay),
-                                        ps.clip_path)
+                            fw, fh = int(img.width()), int(img.height())
+                            cx = max(0, min(fw - 1, int(rect.x())))
+                            cy = max(0, min(fh - 1, int(rect.y())))
+                            cw = max(1, min(int(rect.width()), fw - cx))
+                            ch = max(1, min(int(rect.height()), fh - cy))
+                            if (cx, cy, cw, ch) != (0, 0, fw, fh):
+                                if isinstance(img, (BcFrame, Nv12Frame)):
+                                    # GPU 纹理帧禁止调 QImage.copy；直接合并 crop 矩形透传给
+                                    # BcTextures / Nv12Textures 着色器在显存内完成裁剪。
+                                    ox, oy = img.crop[:2] if img.crop else (0, 0)
+                                    img = replace(img, crop=(ox + cx, oy + cy, cw, ch))
+                                else:
+                                    # 普通 QImage 走有界缓存裁剪：既保持与编辑器逐像素一致，
+                                    # 又避免静态图/重复帧每 tick 60Hz 拷贝与 GL 纹理重传。
+                                    _ck = (slot, img.cacheKey() if hasattr(img, "cacheKey") else id(img),
+                                           cx, cy, cw, ch)
+                                    _cc = getattr(lay, "_cue_crop_cache", None)
+                                    if not isinstance(_cc, dict):
+                                        _cc = lay._cue_crop_cache = {}
+                                    _cropped = _cc.get(_ck)
+                                    if _cropped is None:
+                                        _cropped = img.copy(cx, cy, cw, ch)
+                                        if len(_cc) >= 32:
+                                            _cc.pop(next(iter(_cc)), None)
+                                        _cc[_ck] = _cropped
+                                    img = _cropped
                     # 码表子层不做能量脉冲（CPU `_draw_cuesheet_layer` 传 1.0）
                     d = make(lay, img, item, xf, op, ref_w=cue_w, ref_h=cue_h,
                              pulse_override=1.0, slot=slot)
@@ -349,7 +373,8 @@ def collect(engine, layers, snap, W, H, cue_view=None, diagnostics=None):
                 if (is_kv and kv_progress == 1. and not out and op == 1.0 and blend == "normal"
                         and not getattr(lay, "kv_trans_active", False)
                         and not getattr(lay, "trans_active", False)
-                        and (isinstance(img, Nv12Frame) or isinstance(img, QImage)
+                        and ((isinstance(img, Nv12Frame) and not img.hasAlphaChannel())
+                             or isinstance(img, QImage)
                              and img.format() == QImage.Format_RGB32)
                         and d["rot"] == 0.0 and d["x"] <= 0 and d["y"] <= 0
                         and d["x"] + d["w"] >= W and d["y"] + d["h"] >= H):
