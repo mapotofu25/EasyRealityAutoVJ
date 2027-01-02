@@ -145,7 +145,9 @@ class Monitor(QDialog):
             elif d.get("playing") and ((numeric(fader) and fader <= .01)
                                        or (valid.get("audible") and d.get("audible") is False)):
                 labels.append(T("未送主输出"))
-            if d.get("loaded") and (not numeric(fader) or not numeric(knob) or not numeric(d.get("pos"))):
+            restricted = (not numeric(d.get("pos")) if src.settings.get("mode") == "prodjlink"
+                          else (not numeric(fader) or not numeric(knob) or not numeric(d.get("pos"))))
+            if d.get("loaded") and restricted:
                 labels.append(T("数据受限"))
             labels.append(loop_label(d))
             box.setTitle(f"Deck {n}   " + " · ".join(labels))
@@ -222,4 +224,3 @@ class Controls:
             self.monitor.raise_()
         elif self.monitor:
             self.monitor.hide()
-

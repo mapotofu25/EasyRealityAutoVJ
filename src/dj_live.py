@@ -111,6 +111,9 @@ def _number(deck, key):
     return val if numeric(val) else None
 
 
+_EPS = 0.01
+
+
 def normalize(rows, mixer, offset_s, sides=None):
     """Only measured signals take priority. Unassigned crossfader sides are unknown."""
     result = {}
@@ -136,8 +139,10 @@ def normalize(rows, mixer, offset_s, sides=None):
             values = [_number(eq, k) for k in ("low", "mid", "high")]
             if all(v is not None for v in values):
                 gain *= max(0.0, 1 + sum(values) / 3)
-        if playing is True and audible is True and fader is not None:
-            weights[num] = max(0.0, fader * gain)
+        if playing is True and audible is True and (fader is None or fader > _EPS):
+            # ProDJ Link reports on-air state but not a channel fader; use a
+            # neutral weight instead of dropping the only measured live signal.
+            weights[num] = max(0.0, (fader if fader is not None else 1.0) * gain)
         paused = playing is False and d.get("loaded") is True and flags.get("playing", False)
         state = DeckState(playing, audible, paused=paused)
         pos = _number(d, "pos") if flags.get("pos", True) else None
@@ -228,11 +233,14 @@ class LiveInput:
                 from dj.hub import DjHub
                 from dj.adapters.virtualdj import VirtualDjAdapter
                 from dj.adapters.djay import DjayAdapter
+                from dj.adapters.prodjlink import ProDjLinkAdapter
                 provider = DjHub(uuid.uuid4().hex, mode)
                 if mode == "virtualdj":
                     adapter = VirtualDjAdapter(provider, osc_port=self.settings["port"],
                                                http_port=self.settings.get("http", 80),
                                                listen_port=self.settings.get("back", 40101), start_http=True)
+                elif mode == "prodjlink":
+                    adapter = ProDjLinkAdapter(provider)
                 else:
                     adapter = DjayAdapter(provider, listen_port=self.settings["port"])
             adapter.start()
@@ -260,7 +268,10 @@ class LiveInput:
                 try:
                     raw = provider.snapshot()
                     now = time.monotonic()
-                    if mode != "lan":
+                    if mode == "prodjlink":
+                        raw["source"]["connected"] = bool(adapter.status().get("connected"))
+                        adapter.decorate(raw)
+                    elif mode != "lan":
                         channels = adapter.status()
                         raw["source"]["connected"] = any((channels.get(c) or {}).get("ok")
                                                          for c in ("osc", "http"))
@@ -417,4 +428,3 @@ class LiveInput:
             return
         live_decks = tuple(n for n, frame in frames.items() if frame.state.live is True)
         self.latest = (now, decision, cue, current, tuple(rows), matches, live_decks)
-

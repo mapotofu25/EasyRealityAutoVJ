@@ -6897,7 +6897,7 @@ class AudioSourceDialog(I18nDialog):
         dj_head.addWidget(self.btn_tutorial)
         dj_card_lay.addLayout(dj_head)
 
-        self.lbl_dj_sub = QLabel("VirtualDJ / djay Pro / Easy Reality Send")
+        self.lbl_dj_sub = QLabel("VirtualDJ / djay Pro / Easy Reality Send / ProDJ Link")
         self.lbl_dj_sub.setObjectName("cardSubtitle")
         self.lbl_dj_sub.setWordWrap(True)
         dj_card_lay.addWidget(self.lbl_dj_sub)
@@ -6939,6 +6939,11 @@ class AudioSourceDialog(I18nDialog):
         self._dj_auto_snd = False
         self.dj_page.mode.activated.connect(
             lambda *_: setattr(self, "_dj_auto_snd", False))
+        # ProDJ Link has no software-side tutorial yet; keep the button from
+        # opening an unrelated VirtualDJ guide.
+        self.dj_page.mode.currentIndexChanged.connect(
+            lambda i: self.btn_tutorial.setVisible(i != 4))
+        self.btn_tutorial.setVisible(self.dj_page.mode.currentIndex() != 4)
         self.tabs = _AudioDialogTabs(self)
         self.tabs.setCurrentIndex(int(bool(dj)))
 
@@ -7974,7 +7979,5 @@ class PreviewSettingsDialog(I18nDialog):
         self.res.setCurrentIndex(0)
         self.fps.setCurrentIndex(0)
         self._apply()
-
-
 
 
