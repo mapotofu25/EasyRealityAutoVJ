@@ -139,15 +139,23 @@ class OctaveControls(QWidget):
             self.label.setToolTip("")
 
     # ---- BPM 常用范围对话框 ----------------------------------------------
+    def _range_parent(self):
+        # 控件会被摆进「音频与 DJ」对话框；范围窗口必须归当前顶层窗口所有，
+        # 否则作为主窗口子窗口会被模态的「音频与 DJ」盖住/挡住输入。
+        parent = self.parentWidget()
+        return parent.window() if parent is not None else self.window
+
     def show_range(self):
         if self.range_dialog is not None:
+            self.range_dialog.show()
             self.range_dialog.raise_()
             self.range_dialog.activateWindow()
             return
-        dialog = QDialog(self.window)
+        dialog = QDialog(self._range_parent())
         dialog.setObjectName("tempoOctaveRange")
         dialog.setWindowTitle("BPM 倍频修正范围")
         dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.setWindowModality(Qt.WindowModal)
         self.range_dialog = dialog
         layout = QVBoxLayout(dialog)
         form = QFormLayout()
@@ -176,9 +184,12 @@ class OctaveControls(QWidget):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         dialog.finished.connect(self._range_closed)
+        dialog.destroyed.connect(lambda *_, d=dialog: self._range_destroyed(d))
         dialog.resize(380, 180)
         retranslate(dialog)
         dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _apply_range(self):
         low, high = self.range_low.value(), self.range_high.value()
@@ -195,3 +206,7 @@ class OctaveControls(QWidget):
 
     def _range_closed(self):
         self.range_dialog = None
+
+    def _range_destroyed(self, dialog):
+        if self.range_dialog is dialog:
+            self.range_dialog = None

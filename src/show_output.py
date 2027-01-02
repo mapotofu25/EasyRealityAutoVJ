@@ -11,6 +11,7 @@ def prepare(self, snap):
     # 合成
     self._phase_set("compose")
     self._split_cache = {}       # ★ 性能：split 裁切按帧缓存，帧首清空
+    self._overlay_cache = {}     # multi-route overlay composites rebuilt per tick
     # ★ 2026-11-26：Build Up 闪白每 tick 只算一次；GPU 渲染进程也要拿到它。
     #   以前只在 CPU 合成末尾画白，GPU 一屏一进程模式下画面由子进程出，
     #   所以“Build Up 段有切换、但不闪白”。
@@ -75,8 +76,7 @@ def compose(self, snap):
         try:
             if self._out_cfg:
                 _main = output_model.main_screen(self._out_cfg)
-                if (_main and _main.get("params")
-                        and str(_main.get("type") or "") != "main"):
+                if _main and _main.get("params"):
                     self._cp_cfg = output_model.effective_params(self.cfg, _main)
         except Exception as _e:                                # noqa: BLE001
             self._cp_cfg = None

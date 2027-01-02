@@ -258,6 +258,7 @@ class ProDjLinkAdapter(Adapter):
         self._meta = {}
         self._meta_seen = {}
         self._meta_attempts = {}
+        self._meta_pending = {}
         self._art = {}
         self._meta_queue = queue.Queue(maxsize=48)
         self._lock = threading.Lock()
@@ -306,6 +307,7 @@ class ProDjLinkAdapter(Adapter):
         self._meta.clear()
         self._meta_seen.clear()
         self._meta_attempts.clear()
+        self._meta_pending.clear()
         self._art.clear()
         self._connected = False
         self.stats = dict.fromkeys(self.stats, 0)
@@ -344,7 +346,7 @@ class ProDjLinkAdapter(Adapter):
         self.hub.set_source(mode="", connected=False, osc=False, http=False)
 
     def status(self):
-        connected = bool(self._connected)
+        connected = bool(self._connected) and self._thread is not None and self._thread.is_alive()
         now = self._clock()
         devices = self._device_count(now)
         return {
@@ -451,9 +453,10 @@ class ProDjLinkAdapter(Adapter):
         # Dedupe per deck, not globally: two decks sharing one USB source must
         # each receive the metadata for their own snapshot.
         seen_key = (number,) + key
-        current = self._meta.get(number)
-        if current and current[0] == key:
-            return
+        with self._lock:
+            current = self._meta.get(number)
+            if (current and current[0] == key) or self._meta_pending.get(number) == key:
+                return
         last = self._meta_seen.get(seen_key)
         attempts = self._meta_attempts.get(seen_key, 0)
         delay = min(10.0, 0.5 * (2 ** max(0, attempts - 1)))
@@ -467,12 +470,17 @@ class ProDjLinkAdapter(Adapter):
             return
         self._meta_seen[seen_key] = now
         self._meta_attempts[seen_key] = attempts + 1
+        with self._lock:
+            self._meta_pending[number] = key
         try:
             self._meta_queue.put_nowait((number, key, device["ip"], item["slot"],
                                          item["trackId"], item["trackType"]))
         except queue.Full:
             self._meta_seen.pop(seen_key, None)
             self._meta_attempts.pop(seen_key, None)
+            with self._lock:
+                if self._meta_pending.get(number) == key:
+                    self._meta_pending.pop(number, None)
 
     # ---------------- main worker ----------------
     def _run(self):
@@ -497,7 +505,7 @@ class ProDjLinkAdapter(Adapter):
                             break
                         try:
                             self.handle_packet(data, addr, now)
-                        except (ValueError, struct.error, IndexError, KeyError):
+                        except Exception:
                             self.stats["errors"] += 1
                 if self._local is None and self._devices:
                     peer = next(iter(self._devices.values()))["ip"]
@@ -508,7 +516,10 @@ class ProDjLinkAdapter(Adapter):
                 if self._claimed and now >= self._next_keepalive and self._local:
                     self._send_keepalive(now)
                 if now >= next_publish:
-                    self._publish(now)
+                    try:
+                        self._publish(now)
+                    except Exception:
+                        self.stats["errors"] += 1
                     next_publish = now + 0.04
         finally:
             try:
@@ -595,8 +606,13 @@ class ProDjLinkAdapter(Adapter):
                         with self._lock:
                             self._art[number] = (key, raw)
                         self.stats["art_ok"] += 1
-            except (OSError, ValueError, RuntimeError, KeyError, IndexError):
+            except Exception:
+                # Never let one malformed dbserver reply kill the metadata thread.
                 self.stats["meta_fail"] += 1
+            finally:
+                with self._lock:
+                    if self._meta_pending.get(number) == key:
+                        self._meta_pending.pop(number, None)
 
     def _open_db(self, ip, poser, timeout=0.8):
         sock = socket.create_connection((str(ip), DBServerQueryPort), timeout=timeout)
@@ -701,7 +717,7 @@ class ProDjLinkAdapter(Adapter):
                 sock.sendall(render_request(3, poser, slot, count, track_type))
                 messages = self._read_many(sock, 1.2)
                 return parse_metadata(messages)
-            except (OSError, ValueError, RuntimeError, KeyError, IndexError):
+            except (OSError, ValueError, TypeError, RuntimeError, KeyError, IndexError):
                 if attempt:
                     return None
                 time.sleep(0.4)
@@ -729,7 +745,7 @@ class ProDjLinkAdapter(Adapter):
             if not (blob.startswith(b"\xff\xd8") or blob.startswith(b"\x89PNG\r\n\x1a\n")):
                 return None
             return bytes(blob)
-        except (OSError, ValueError, RuntimeError, KeyError, IndexError):
+        except (OSError, ValueError, TypeError, RuntimeError, KeyError, IndexError):
             return None
         finally:
             if sock is not None:
@@ -747,7 +763,6 @@ class ProDjLinkAdapter(Adapter):
     def _publish(self, now):
         with self._lock:
             metadata = dict(self._meta)
-            artwork = dict(self._art)
         fresh = {n: p for n, p in self._players.items()
                  if n in PLAYER_NUMBERS and now - p["clock"] <= STALE_PLAYER_S}
         self._connected = bool(fresh)
@@ -800,10 +815,7 @@ class ProDjLinkAdapter(Adapter):
             self.hub.set_deck(
                 number, t=now, loaded=loaded, playing=playing, audible=audible,
                 bpm=effective_bpm, base_bpm=bpm_raw, rate=rate, pos=pos,
-                beatpos=p.get("beatNumber"), track=track, art=artwork.get(number, (None, None))[1],
-                pitch=(p.get("pitch") - 1.0) * 100.0 if p.get("pitch") is not None else None,
-                onAir=bool(p.get("onAir")), master=bool(p.get("master")),
-                synced=bool(p.get("synced")),
+                beatpos=p.get("beatNumber"), track=track,
             )
             loop_start = p.get("loopStartMs")
             loop_end = p.get("loopEndMs")

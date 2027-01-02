@@ -114,6 +114,49 @@ def test_pause_silent_and_retired_player(running, visible, expected):
     old.set_active.assert_called_once_with(False)
 
 
+def test_bpm_speed_sync_follows_only_output_visible_screens(monkeypatch):
+    import show_tick
+    show, snap = make_show("multi", "cpu")
+    plan = {"mode": "multi", "screens": [
+        {"id": "a", "type": "main", "layers": ["L"], "include": True},
+        {"id": "b", "type": "independent", "layers": ["L"], "include": True},
+    ]}
+    show._out_cfg = plan
+    show._hidden_sids = set()
+    show.cfg = {"auto": {"bpm_speed_sync": True}}
+    show._silent_standby = False
+    show._sync_shared_player_key = None
+    show._tick_speed_bpmsync = {False: 1.0, True: 2.0}
+    show._output_layer_ids.return_value = {"L"}
+    show._health_tick.return_value = None
+    player = Mock()
+    layer = SimpleNamespace(lid="L", visible=True, cache={"p": player},
+                            player=player, prev_player=None, speed=1.0,
+                            pause_silent=False, is_kv=False, opacity=1.0,
+                            hide_silent=False, trans_active=False, solo=False)
+    show.layers = [layer]
+    monkeypatch.setattr(
+        show_tick.output_model, "effective_params",
+        lambda data, scr: {"auto": {"bpm_speed_sync": scr["id"] == "a"}})
+
+    # Side B has sync=False but its layer hidden on B: only main A counts (True).
+    plan["screens"][1]["layer_vis"] = {"L": False}
+    show_tick.update_players(show, snap, 1.0, False)
+    assert player.set_speed.call_args.args[0] == 2.0
+    # Side B include=False should also be ignored.
+    plan["screens"][1].pop("layer_vis")
+    plan["screens"][1]["include"] = False
+    player.reset_mock()
+    show_tick.update_players(show, snap, 1.0, False)
+    assert player.set_speed.call_args.args[0] == 2.0
+    # Legacy single/stage mode (no output plan) uses global, matching the UI.
+    show._out_cfg = None
+    show.cfg = {"auto": {"bpm_speed_sync": False}}
+    player.reset_mock()
+    show_tick.update_players(show, snap, 1.0, False)
+    assert player.set_speed.call_args.args[0] == 1.0
+
+
 def test_preview_copy_remains_independent():
     from PySide6.QtGui import QImage
     show, snap = make_show(None, "cpu")

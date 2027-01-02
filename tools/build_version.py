@@ -123,10 +123,16 @@ DOC_HEAD_EN = os.path.join(ROOT, "使用说明_EN.txt")
 
 
 def stamp_docs(ver):
-    """把 `ver` 写进两版说明书的头部版本行（正文一律不动）。"""
+    """把 `ver` 写进说明书的标题、头部版本行与 HTML 角标（正文一律不动）。"""
     import re
+    try:
+        app_ver = str(runpy.run_path(os.path.join(SRC, "version.py")).get("APP_VERSION") or "")
+    except Exception:                                          # noqa: BLE001
+        app_ver = ""
     pat = re.compile(r"^(版本|Version)\s+[0-9]")
-    for path, tmpl in ((DOC_HEAD, "版本 %s"), (DOC_HEAD_EN, "Version %s")):
+    for path, tmpl, title in (
+            (DOC_HEAD, "版本 %s", "Easy Reality AutoVJ %s 使用说明"),
+            (DOC_HEAD_EN, "Version %s", "Easy Reality AutoVJ %s — User Guide")):
         if not os.path.exists(path):
             continue
         try:
@@ -136,6 +142,9 @@ def stamp_docs(ver):
             print("!! 说明书读取失败 %s: %s" % (os.path.basename(path), e))
             continue
         hit = False
+        if lines and app_ver and lines[0].startswith("Easy Reality AutoVJ "):
+            body0 = lines[0].rstrip("\r\n")
+            lines[0] = (title % app_ver) + lines[0][len(body0):]
         for i in range(min(8, len(lines))):
             body = lines[i].rstrip("\r\n")
             if pat.match(body.strip()):
@@ -150,6 +159,24 @@ def stamp_docs(ver):
             print("   说明书版本号 → %s（%s）" % (ver, os.path.basename(path)))
         except Exception as e:                                    # noqa: BLE001
             print("!! 说明书写入失败 %s: %s" % (os.path.basename(path), e))
+    # 新版使用说明.html 的版本角标
+    if app_ver:
+        for fn in os.listdir(ROOT):
+            if not fn.lower().endswith(".html"):
+                continue
+            path = os.path.join(ROOT, fn)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    s = f.read()
+                tag = "AutoVJ %s · %s" % (app_ver, "-".join(ver.split(".")[:3]))
+                s2, n = re.subn(r'("tag":\s*")AutoVJ[^"]*(")',
+                                lambda m: m.group(1) + tag + m.group(2), s)
+                if n:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(s2)
+                    print("   说明书 HTML 角标 → %s（%s）" % (tag, fn))
+            except Exception as e:                            # noqa: BLE001
+                print("!! 说明书 HTML 更新失败 %s: %s" % (fn, e))
 
 
 def set_seq(n):

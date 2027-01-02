@@ -1,6 +1,6 @@
-Easy Reality AutoVJ 1.6 fix — User Guide
+Easy Reality AutoVJ 1.7 — User Guide
 ====================================
-Version 2026.12.23.05
+Version 2027.01.03.05
 
 1. What this is
 ---------------

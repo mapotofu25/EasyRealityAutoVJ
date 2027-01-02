@@ -42,6 +42,24 @@ def compile_layout(cfg):
     return items, True
 
 
+def overlay_placements(cfg, target_id, target_w=0, target_h=0):
+    """Multi-route overlays drawn on top of a target screen's raw finished frame."""
+    items = []
+    for screen in OM.overlay_screens(cfg, target_id):
+        style = OM.overlay_style(screen)
+        if not style["opacity"]:
+            continue
+        sid = str(screen.get("id") or "")
+        sw, sh = OM.effective_size(cfg, screen)
+        w = style["w"] or sw
+        h = style["h"] or sh
+        rect = (int(style["x"]), int(style["y"]), max(1, int(w)), max(1, int(h)))
+        items.append(Placement(sid, rect, True, style["opacity"],
+                               tuple(style["crop"]), style["rotate"],
+                               style["flip_x"], style["flip_y"]))
+    return items
+
+
 def draw(p, item, image):
     x, y, w, h = item.rect
     p.setCompositionMode(QPainter.CompositionMode_SourceOver)
@@ -52,12 +70,14 @@ def draw(p, item, image):
     left, top, right, bottom = item.crop
     iw, ih = image.width() / 100, image.height() / 100
     src = QRectF(left * iw, top * ih, (100 - left - right) * iw, (100 - top - bottom) * ih)
+    # W/H are the pre-rotation placement size. Rotating 90/270 swaps the
+    # displayed footprint (anchored at X/Y) instead of squashing the picture
+    # back into the landscape box.
+    box_w, box_h = (h, w) if item.rotate % 180 else (w, h)
     p.save()
-    p.translate(x + w / 2, y + h / 2)
+    p.translate(x + box_w / 2, y + box_h / 2)
     p.rotate(item.rotate)
     p.scale(-1 if item.flip_x else 1, -1 if item.flip_y else 1)
-    if item.rotate % 180:
-        w, h = h, w
     p.drawImage(QRectF(-w / 2, -h / 2, w, h), image, src)
     p.restore()
 

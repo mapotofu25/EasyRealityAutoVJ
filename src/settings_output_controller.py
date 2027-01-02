@@ -43,14 +43,10 @@ class SettingsOutputController:
             return False
 
     def _migrate_main_screen_params_to_global(self):
-        """把主屏幕残留的 params 合并进全局并清空（一次性，幂等）。
+        """Merge legacy main-screen params into globals while preserving per-screen keys.
 
-        ★ 2026-11-26：主屏幕从本版起固定使用**全局设置**（单屏/多屏共用）。
-          旧配置/旧版本在 `screen["params"]` 里存过主屏 override；如果不搬走，
-          升级后这些值会被引擎忽略（静默失效）。这里把它们合并到全局：
-            · 普通段（auto/color/kv/beat/mode）直接 update；
-            · postfx.effects 二级字典逐键合并，避免整个 effects 被覆盖。
-          其它新建屏的 params 原样保留。
+        Per-screen keys allowed on the main screen in multi mode:
+        auto.bpm_speed_sync and postfx.effects.spectrum.*
         """
         _mw = self._mw
         try:
@@ -64,6 +60,7 @@ class SettingsOutputController:
                 if "params" in main:
                     main["params"] = {}
                 return
+            keep = {}
             for sec, val in p.items():
                 if not isinstance(val, dict):
                     try:
@@ -72,7 +69,20 @@ class SettingsOutputController:
                         pass
                     continue
                 if sec == "postfx":
-                    for k, v in val.items():
+                    pv = dict(val)
+                    effects = pv.get("effects")
+                    if isinstance(effects, dict):
+                        effects = dict(effects)
+                        if "spectrum" in effects:
+                            sp = effects.pop("spectrum")
+                            if isinstance(sp, dict) and sp:
+                                keep.setdefault("postfx", {}).setdefault(
+                                    "effects", {})["spectrum"] = dict(sp)
+                        if effects:
+                            pv["effects"] = effects
+                        else:
+                            pv.pop("effects", None)
+                    for k, v in pv.items():
                         if k == "effects" and isinstance(v, dict):
                             dst = _mw.cfg["postfx"].setdefault("effects", {})
                             for ek, ev in v.items():
@@ -82,6 +92,16 @@ class SettingsOutputController:
                                     dst[ek] = ev
                         else:
                             _mw.cfg["postfx"][k] = v
+                elif sec == "auto":
+                    pv = dict(val)
+                    if "bpm_speed_sync" in pv:
+                        keep.setdefault("auto", {})["bpm_speed_sync"] = pv.pop(
+                            "bpm_speed_sync")
+                    if pv:
+                        try:
+                            _mw.cfg["auto"].update(pv)
+                        except Exception:                      # noqa: BLE001
+                            pass
                 else:
                     try:
                         _mw.cfg[sec].update(val)
@@ -90,7 +110,7 @@ class SettingsOutputController:
                             _mw.cfg[sec] = val
                         except Exception:                      # noqa: BLE001
                             pass
-            main["params"] = {}
+            main["params"] = keep
             _mw.cfg.save()
         except Exception:                                      # noqa: BLE001
             pass
@@ -141,7 +161,9 @@ class SettingsOutputController:
         if sec == "beat" and sc.get("type") in ("copy", "split"):
             return True  # Drop is rendered on the source. Do not fall back to global.
         if str(sc.get("type") or "") == "main":
-            return False
+            # 多屏下主屏也只对「视频速度跟随音乐」做独立覆盖，其余保持主屏=全局。
+            if not (sec == "auto" and key == "bpm_speed_sync"):
+                return False
         try:
             import output_model as _om
             cfg = _om.active_config(_mw.cfg.data)
@@ -170,9 +192,8 @@ class SettingsOutputController:
         """
         _mw = self._mw
         sc = _mw._params_target_screen()
-        if sc is None or str(sc.get("type") or "") == "main":
-            # 普通演出台 / 主屏幕：面板就是全局一份（与引擎 `_out_cfg=None`
-            # 或主屏忽略 override 时同源）
+        if sc is None:
+            # 普通演出台（未启用多屏）：面板就是全局一份。
             try:
                 eff = {"auto": _mw.cfg["auto"], "postfx": _mw.cfg["postfx"],
                        "color": _mw.cfg["color"], "kv": _mw.cfg["kv"],
@@ -183,6 +204,7 @@ class SettingsOutputController:
         else:
             try:
                 import output_model as _om
+                # 主屏与独立屏都读生效参数（全局 + 该屏 override），支持逐屏独立项。
                 eff = _om.effective_params(_mw.cfg.data, sc)
             except Exception as e:                             # noqa: BLE001
                 _mw._log_ui_error("_reload_screen_params_ui.eff", e)
@@ -516,18 +538,19 @@ class SettingsOutputController:
 
     def _reload_spectrum(self):
         from PySide6.QtCore import QSignalBlocker
-        from dj_filter_widget import filter_target
         import output_model as om
         mw = self._mw
         panel = getattr(mw, "settings", None)
         if getattr(panel, "spectrum_group", None) is None:
             return
-        screen = filter_target(mw)
+        # 与 bpm_speed_sync 同一目标口径：多屏下未选中屏时回退主屏，
+        # 不要落到全局把主屏覆盖状态显示/写错。
+        screen = self._params_target_screen()
         mirrored = (screen or {}).get("type") in ("copy", "split")
         if mirrored:
             screen = om.source_screen(om.active_config(mw.cfg), screen)
         post = (om.effective_params(mw.cfg, screen)["postfx"]
-                if (screen or {}).get("type") == "independent" else mw.cfg["postfx"])
+                if screen is not None else mw.cfg["postfx"])
         values = (post.get("effects") or {}).get("spectrum") or {}
         enabled = bool(values.get("on", False))
         try:
@@ -552,14 +575,10 @@ class SettingsOutputController:
           postfx.effects[key][field]` 二级键，与全局同值会自动删键）。
         """
         _mw = self._mw
-        if key == "spectrum":
-            from dj_filter_widget import filter_target
-            sc = filter_target(_mw)
-            if (sc or {}).get("type") in ("copy", "split"):
-                return
-        else:
-            sc = _mw._params_target_screen()
-        if sc is not None and sc.get("type") != "main":
+        sc = _mw._params_target_screen()
+        if key == "spectrum" and (sc or {}).get("type") in ("copy", "split"):
+            return
+        if sc is not None and (sc.get("type") != "main" or key == "spectrum"):
             try:
                 import output_model as _om
                 _om.set_screen_effect_param(sc, key, field, val, _mw.cfg.data)
@@ -698,11 +717,21 @@ class SettingsOutputController:
                 if scr is not None and str(scr.get("type") or "") in ("main", "independent"):
                     lid = str(getattr(lay, "lid", "") or "")
                     scr["solo_layer"] = lid if bool(on) else ""
+                    _cleared_legacy = False
                     if not on and bool(getattr(lay, "solo", False)):
                         lay.solo = False
+                        _cleared_legacy = True
+                    if _cleared_legacy:
+                        try:
+                            _mw.engine.push_layers_to_cfg_now()
+                        except Exception:                          # noqa: BLE001
+                            pass
                     _mw.cfg.save()
                     try:
-                        _mw.engine.set_output_config(cfg)
+                        _upd = getattr(_mw.engine, "update_screen_layer_state", None)
+                        if not (callable(_upd) and _upd(
+                                str(screen_id), solo_layer=lid if bool(on) else "")):
+                            _mw.engine.set_output_config(cfg)
                     except Exception:                              # noqa: BLE001
                         pass
                     _mw._layers_call("refresh_header")
@@ -1509,10 +1538,16 @@ class SettingsOutputController:
                 #   连切分屏的 Qt 输出窗一起隐藏，否则「主屏走原生 GL 窗 + 切分屏绑
                 #   物理显示器」时切分屏那个窗又变黑；只保留切分屏等非实体屏窗，
                 #   并继续把它们的裁剪帧喂进去。
+                _ov_tids = set()
+                try:
+                    import output_model as _om
+                    _ov_tids = set(_om.overlay_targets(_om.active_config(_mw.cfg.data)))
+                except Exception:                      # noqa: BLE001
+                    _ov_tids = set()
                 _keep = set()
                 for _sid, _w in list(_mw.out_wins.items()):
                     _t = str(getattr(_w, "_sid_type", "") or "")
-                    if _t in ("main", "independent", "combined"):
+                    if _t in ("main", "independent", "combined") and _sid not in _ov_tids:
                         try:
                             if _w.isVisible():
                                 _w.hide()
@@ -1730,22 +1765,12 @@ class SettingsOutputController:
             return
         try:
             if on:
-                # 原生 GLFW 窗已经是主屏输出；Qt 窗必须彻底隐藏，否则它仍在
-                # GUI 定时器里上传 1080p，和 engine 的 GPU 合成抢 GIL/GPU。
-                try:
-                    if _mw.out_win is not None and _mw.out_win.isVisible():
-                        _mw.out_win.hide()
-                except Exception:                          # noqa: BLE001
-                    pass
-                for _sid, _w in list(_mw.out_wins.items()):
-                    try:
-                        _w.hide()
-                    except Exception:                          # noqa: BLE001
-                        pass
+                # 原生 GLFW 窗只接管主屏/独立屏；叠加目标仍由引擎合成，需要 Qt 输出窗。
                 try:
                     _mw.engine.set_display_routes(set())
                 except Exception:                          # noqa: BLE001
                     pass
+                _mw._ensure_multi_output_windows()
                 return
             _mw.apply_output_screen()
         except Exception:                                      # noqa: BLE001
@@ -1768,6 +1793,7 @@ class SettingsOutputController:
             cfg = None
         if not cfg:
             return
+        overlay_targets = set(_om.overlay_targets(cfg))
         screens = [s for s in (cfg.get("screens") or [])
                    if s.get("include", True) is not False
                    and str(s.get("type") or "") != "copy"]
@@ -1792,13 +1818,14 @@ class SettingsOutputController:
                 disp = -2
             if disp < 0 or disp >= len(qscreens):
                 continue
-            if _native_main and str(s.get("type") or "") == "main":
+            if _native_main and str(s.get("type") or "") == "main" and sid not in overlay_targets:
                 continue
             # Each physical main/independent screen has its own GLFW renderer.
             # Opening another Qt window on that monitor causes duplicate uploads
             # and competing fullscreen windows, even if the main screen is off.
             if (_native_render and disp >= 0
-                    and s.get("type") in ("main", "independent")):
+                    and s.get("type") in ("main", "independent")
+                    and sid not in overlay_targets):
                 continue
             # Legacy windowed or duplicate routes stay closed in multi-output.
             if disp >= 0:
@@ -1931,21 +1958,35 @@ class SettingsOutputController:
                 #   窗时切分屏打不开显示器输出」。现在只藏实体屏窗口；切分/复制屏
                 #   的 Qt 窗继续由多屏创建逻辑打开并保留其 display 路由（喂同一份
                 #   裁剪帧）。没有绑定显示器的切分屏仍是关闭状态。
+                _ov_tids = set()
                 try:
-                    for _w in list((_mw.out_wins or {}).values()):
+                    import output_model as _om
+                    _ov_tids = set(_om.overlay_targets(_om.active_config(_mw.cfg.data)))
+                except Exception:                              # noqa: BLE001
+                    _ov_tids = set()
+                try:
+                    for _sid, _w in list((_mw.out_wins or {}).items()):
                         if _w is None:
                             continue
                         _t = str(getattr(_w, "_sid_type", "") or "")
-                        if _t in ("split", "copy"):
+                        if _t in ("split", "copy") or _sid in _ov_tids:
                             continue
                         if _w.isVisible():
                             _w.hide()
                 except Exception:                          # noqa: BLE001
                     pass
                 try:
+                    _main_id = ""
+                    try:
+                        import output_model as _om2
+                        _main_id = str((_om2.main_screen(
+                            _om2.active_config(_mw.cfg.data)) or {}).get("id") or "")
+                    except Exception:                          # noqa: BLE001
+                        _main_id = ""
                     if (_mw.out_win is not None
                             and str(getattr(_mw.out_win, "_sid_type", "") or "")
-                            not in ("split", "copy")):
+                            not in ("split", "copy")
+                            and _main_id not in _ov_tids):
                         _mw.out_win.hide()
                 except Exception:                          # noqa: BLE001
                     pass

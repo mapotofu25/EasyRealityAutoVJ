@@ -610,8 +610,24 @@ def check_stage_toolbar(w):
         ck("屏幕标题显示当前对象", "·" in w.lbl_multi_scope.text(), w.lbl_multi_scope.text())
         capture(mode)
         ck(mode + " 输出模式", st.mode_combo.currentData() == mode
-           and st.btn_canvas.isVisible() == (mode == "single")
+           and st.btn_canvas.isVisible()
            and st.btn_add_screen.isVisible() and st.btn_open_lib.isVisible())
+        try:
+            from PySide6.QtCore import QPoint as _QP
+            _lay = st.top_bar.layout()
+            _vis = []
+            for _i in range(_lay.count()):
+                _w = _lay.itemAt(_i).widget()
+                if _w is not None and _w.isVisible() and _w.width() > 0:
+                    _p = _w.mapTo(st.top_bar, _QP(0, 0))
+                    _vis.append((_p.x(), _p.x() + _w.width(), _w))
+            _vis.sort(key=lambda t: t[0])
+            _gaps = {b[0] - a[1] for a, b in zip(_vis, _vis[1:])}
+            ck(mode + " 顶栏选项间距统一",
+               len(_gaps) <= 1 and (not _gaps or abs(next(iter(_gaps)) - _lay.spacing()) <= 1),
+               (_gaps, _lay.spacing()))
+        except Exception as _e:                                    # noqa: BLE001
+            ck(mode + " 顶栏选项间距统一", False, str(_e))
         st.btn_cfg_menu.menu().aboutToShow.emit()
         ck(mode + " 合并配置", not st.cfg_combo.isVisible()
            and any(a.isChecked() for a in st.btn_cfg_menu.menu().actions()))
@@ -621,6 +637,12 @@ def check_stage_toolbar(w):
 
 
 def main():
+    # 被 build_exe.py 以管道捕获时默认编码可能是 GBK，打印 ✅ 会 UnicodeEncodeError。
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:                                          # noqa: BLE001
+            pass
     print("UI 冒烟（offscreen）  %s" % ROOT, flush=True)
     # 清掉上一次的残留日志，只看本次
     try:

@@ -223,6 +223,7 @@ class OutputPreview(QWidget):
         self.mode = "multi"
         self.screens = []
         self.thumbs = {}
+        self.raw_thumbs = {}
         self.selected_id = ""
         self.zoom = 1.0
         self.pan = QPointF(0.0, 0.0)
@@ -304,6 +305,7 @@ class OutputPreview(QWidget):
         self._preview_off = off
         if off:
             self.thumbs = {}
+            self.raw_thumbs = {}
             self._last_thumb_key = None
         for lbl in getattr(self, "_card_labels", {}).values():
             lbl.setVisible(not off)
@@ -377,7 +379,7 @@ class OutputPreview(QWidget):
             x0, y0, x1, y1 = 0.0, 0.0, float(cw), float(ch)
             for sc in (self.cfg or {}).get("screens") or []:
                 try:
-                    sx, sy, sw, sh = OM.screen_rect(self.cfg, sc)
+                    sx, sy, sw, sh = mapping_display_rect(self.cfg, sc)
                 except Exception:                                  # noqa: BLE001
                     continue
                 x0 = min(x0, float(sx)); y0 = min(y0, float(sy))
@@ -413,7 +415,7 @@ class OutputPreview(QWidget):
             s = self._screen(sid)
             if s is None:
                 return self.fit_all()
-            x, y, w, h = OM.screen_rect(self.cfg, s)
+            x, y, w, h = mapping_display_rect(self.cfg, s)
             wr = QRectF(x, y, max(1, w), max(1, h))
         else:
             s = self._screen(sid)
@@ -460,7 +462,7 @@ class OutputPreview(QWidget):
             for s in self._source_frames():
                 if s.get("id") == exclude_sid:
                     continue
-                x, y, w, h = OM.screen_rect(self.cfg, s)
+                x, y, w, h = mapping_display_rect(self.cfg, s)
                 rects.append(QRectF(x, y, w, h))
         return rects
 
@@ -514,7 +516,7 @@ class OutputPreview(QWidget):
         for s in reversed(self.screens):
             if s.get("type") != "split":
                 continue
-            x, y, w, h = OM.screen_rect(self.cfg, s)
+            x, y, w, h = mapping_display_rect(self.cfg, s)
             sr = self._rect_screen(x, y, w, h)
             if sr.adjusted(-5, -5, 5, 5).contains(pos):
                 # 八方向边缘
@@ -525,7 +527,7 @@ class OutputPreview(QWidget):
                 if abs(pos.y() - sr.bottom()) <= 6: edge += "b"
                 return s, ("split_edge:" + edge) if edge else "split"
         for s in reversed(self._source_frames()):
-            x, y, w, h = OM.screen_rect(self.cfg, s)
+            x, y, w, h = mapping_display_rect(self.cfg, s)
             sr = self._rect_screen(x, y, w, h)
             if sr.contains(pos):
                 return s, "layout"
@@ -581,7 +583,7 @@ class OutputPreview(QWidget):
                 self._drag = {"kind": "resize", "sid": s.get("id"),
                               "start": pos, "orig": list(r)}
             elif kind == "layout":
-                x, y, w, h = OM.screen_rect(self.cfg, s)
+                x, y, w, h = mapping_display_rect(self.cfg, s)
                 self._drag = {"kind": "layout", "sid": s.get("id"), "start": pos,
                               "orig": [x, y, w, h]}
             elif kind == "frame":
@@ -589,7 +591,7 @@ class OutputPreview(QWidget):
                 self._drag = {"kind": "move", "sid": s.get("id"), "start": pos,
                               "orig": list(r)}
             elif kind and kind.startswith("split"):
-                x, y, w, h = OM.screen_rect(self.cfg, s)
+                x, y, w, h = mapping_display_rect(self.cfg, s)
                 self._drag = {"kind": kind, "sid": s.get("id"), "start": pos,
                               "orig": [x, y, w, h],
                               "uv": list(s.get("uv") or [0, 0, 1, 1])}
@@ -691,7 +693,7 @@ class OutputPreview(QWidget):
             # 移动裁切窗：保持大小，改 UV 左上
             x, y, w, h = d["orig"]
             src = OM.source_screen(self.cfg, s)
-            sx, sy, sw, sh = OM.screen_rect(self.cfg, src)
+            sx, sy, sw, sh = mapping_display_rect(self.cfg, src)
             uv = d["uv"]
             u0, v0, u1, v1 = uv
             cw, ch = u1 - u0, v1 - v0
@@ -701,7 +703,7 @@ class OutputPreview(QWidget):
         elif kind and str(kind).startswith("split_edge"):
             x, y, w, h = d["orig"]
             src = OM.source_screen(self.cfg, s)
-            sx, sy, sw, sh = OM.screen_rect(self.cfg, src)
+            sx, sy, sw, sh = mapping_display_rect(self.cfg, src)
             u0, v0, u1, v1 = d["uv"]
             edge = kind.split(":", 1)[1]
             if "l" in edge: u0 = max(0.0, min(u1 - 0.002, u0 + wd.x() / max(1, sw)))
@@ -1035,13 +1037,13 @@ class OutputPreview(QWidget):
             p.drawImage(canvas, thumb, QRectF(0, 0, thumb.width(), thumb.height()))
         # 源屏幕布局框
         for s in self._source_frames():
-            x, y, w, h = OM.screen_rect(self.cfg, s)
+            x, y, w, h = mapping_display_rect(self.cfg, s)
             sr = self._rect_screen(x, y, w, h)
             self._paint_frame(p, s, sr, content=None, transparent_center=True)
         # ★ V1：画布**外**的屏 —— 灰虚线描边 + 名字，明确它没进合成但不该"消失"
         for sc in (self.cfg or {}).get("screens") or []:
             try:
-                x, y, w, h = OM.screen_rect(self.cfg, sc)
+                x, y, w, h = mapping_display_rect(self.cfg, sc)
             except Exception:                                      # noqa: BLE001
                 continue
             if x >= 0 and y >= 0 and x + w <= cw and y + h <= ch:
@@ -1060,13 +1062,13 @@ class OutputPreview(QWidget):
         # 复制/切分标记
         for s in self.screens:
             if s.get("type") == "copy":
-                x, y, w, h = OM.screen_rect(self.cfg, s)
+                x, y, w, h = mapping_display_rect(self.cfg, s)
                 sr = self._rect_screen(x, y, w, h)
                 p.setPen(_dash_pen(OM.effective_color(self.cfg, s), 2, Qt.DotLine))
                 p.drawRect(sr.adjusted(4, 4, -4, -4))
                 self._label(p, s, sr.adjusted(6, 6, -6, -6))
             elif s.get("type") == "split":
-                x, y, w, h = OM.screen_rect(self.cfg, s)
+                x, y, w, h = mapping_display_rect(self.cfg, s)
                 sr = self._rect_screen(x, y, w, h)
                 p.fillRect(sr, QColor(0, 0, 0, 38))
                 p.setPen(_dash_pen(OM.effective_color(self.cfg, s), 2))
@@ -1083,10 +1085,7 @@ class OutputPreview(QWidget):
                 self._label(p, s, sr)
         s = self._screen(self.selected_id)
         if s is not None:
-            if s.get("type") in ("main", "independent"):
-                x, y, w, h = OM.screen_rect(self.cfg, s)
-            else:
-                x, y, w, h = OM.screen_rect(self.cfg, s)
+            x, y, w, h = mapping_display_rect(self.cfg, s)
             sr = self._rect_screen(x, y, w, h)
             p.setPen(_dash_pen("#ffffff", 2))
             p.drawRect(sr.adjusted(-2, -2, 2, 2))
@@ -1563,6 +1562,86 @@ class ScreenSettingsPanel(QWidget):
         v3.addWidget(self.out_name)
         lay.addWidget(g3)
 
+        g3b = QGroupBox("多路叠加")
+        self.g3b = g3b
+        f3b = QFormLayout(g3b)
+        self.overlay_to = QComboBox()
+        self.overlay_to.currentIndexChanged.connect(self._on_overlay_to)
+        f3b.addRow("叠加到", self.overlay_to)
+        self.overlay_hint = QLabel("")
+        self.overlay_hint.setWordWrap(True)
+        self.overlay_hint.setStyleSheet("color:#888;")
+        f3b.addRow(self.overlay_hint)
+        self.ov_include = QCheckBox("参与输出")
+        self.ov_include.toggled.connect(self._on_overlay_edit)
+        self.ov_lock = QCheckBox("锁定位置")
+        self.ov_lock.toggled.connect(self._on_overlay_edit)
+        _ov_row = QHBoxLayout()
+        _ov_row.addWidget(self.ov_include)
+        _ov_row.addWidget(self.ov_lock)
+        f3b.addRow(_ov_row)
+        self._ov_spin = {}
+        for key, lo, hi in (("x", -16384, 16384), ("y", -16384, 16384),
+                            ("w", 0, 16384), ("h", 0, 16384),
+                            ("opacity", 0, 100), ("z", -999, 999)):
+            sp = QSpinBox()
+            sp.setRange(lo, hi)
+            if key == "opacity":
+                sp.setSuffix("%")
+            if key in ("w", "h"):
+                sp.setToolTip(T("默认跟随屏幕大小；修改后按自定义尺寸显示"))
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self._on_overlay_edit)
+            self._ov_spin[key] = sp
+        f3b.addRow("不透明度", self._ov_spin["opacity"])
+        _xy = QHBoxLayout()
+        _xy.addWidget(self._ov_spin["x"])
+        _xy.addWidget(self._ov_spin["y"])
+        f3b.addRow("位置 X / Y", _xy)
+        _wh = QHBoxLayout()
+        _wh.addWidget(self._ov_spin["w"])
+        _wh.addWidget(self._ov_spin["h"])
+        f3b.addRow("尺寸 W / H", _wh)
+        self.ov_reset = QPushButton("恢复源尺寸")
+        self.ov_reset.clicked.connect(self._on_overlay_reset)
+        f3b.addRow(self.ov_reset)
+        self._ov_crop = {}
+        for key in ("l", "r", "t", "b"):
+            sp = QSpinBox()
+            sp.setRange(0, 99)
+            sp.setSuffix("%")
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self._on_overlay_edit)
+            self._ov_crop[key] = sp
+        _lr = QHBoxLayout()
+        _lr.addWidget(self._ov_crop["l"])
+        _lr.addWidget(self._ov_crop["r"])
+        f3b.addRow("裁切 左 / 右", _lr)
+        _tb = QHBoxLayout()
+        _tb.addWidget(self._ov_crop["t"])
+        _tb.addWidget(self._ov_crop["b"])
+        f3b.addRow("裁切 上 / 下", _tb)
+        self.ov_rotate = QComboBox()
+        for angle in (0, 90, 180, 270):
+            self.ov_rotate.addItem(str(angle) + "°", angle)
+        self.ov_rotate.setToolTip(T("旋转 90°/270° 时显示宽高自动互换，不拉伸画面"))
+        self.ov_rotate.currentIndexChanged.connect(self._on_overlay_edit)
+        f3b.addRow("旋转", self.ov_rotate)
+        self.ov_flip_x = QCheckBox("水平镜像")
+        self.ov_flip_y = QCheckBox("垂直镜像")
+        _flip_row = QHBoxLayout()
+        _flip_row.addWidget(self.ov_flip_x)
+        _flip_row.addWidget(self.ov_flip_y)
+        f3b.addRow(_flip_row)
+        for c in (self.ov_flip_x, self.ov_flip_y):
+            c.toggled.connect(self._on_overlay_edit)
+        f3b.addRow("前后顺序", self._ov_spin["z"])
+        self.ov_reset_all = QPushButton("重置叠加")
+        self.ov_reset_all.setToolTip(T("把叠加位置、尺寸、不透明度、前后顺序、裁切、旋转、镜像和锁定恢复默认（保留叠加目标和参与输出）"))
+        self.ov_reset_all.clicked.connect(self._on_overlay_reset_all)
+        f3b.addRow(self.ov_reset_all)
+        lay.addWidget(g3b)
+
         g4 = QGroupBox("性能")
         v4 = QVBoxLayout(g4)
         self.chk_follow = QCheckBox("跟随主屏幕设置")
@@ -1677,7 +1756,97 @@ class ScreenSettingsPanel(QWidget):
                                  "复制/切分/主屏不单独选图层：复制跟随主屏，切分跟随源屏。")
         self.chk_spout.setChecked(bool((screen or {}).get("spout")))
         self.chk_ndi.setChecked(bool((screen or {}).get("ndi")))
-        self.chk_spout.setEnabled(bool(screen)); self.chk_ndi.setEnabled(bool(screen))
+        _ov_tid = OM.overlay_target_id(screen)
+        _editable = bool(screen) and t in ("main", "independent", "split")
+        _ov_editable = bool(screen) and t in ("main", "independent", "split")
+        self.chk_spout.setEnabled(_editable)
+        self.chk_ndi.setEnabled(_editable)
+        show_overlay = (mode == "multi" and t in ("main", "independent", "split"))
+        self.g3b.setVisible(show_overlay)
+        self.overlay_to.blockSignals(True)
+        self.overlay_to.clear()
+        self.overlay_to.addItem("不叠加（独立输出）", "")
+        if cfg and show_overlay:
+            _cur_sid = str((screen or {}).get("id") or "")
+            for _sc in cfg.get("screens") or []:
+                _sid2 = str(_sc.get("id") or "")
+                if not _sid2 or _sid2 == _cur_sid:
+                    continue
+                if _sc.get("type") not in ("main", "independent", "split"):
+                    continue
+                if OM.overlay_would_cycle(cfg, _cur_sid, _sid2):
+                    continue
+                self.overlay_to.addItem(_sc.get("name") or _sid2, _sid2)
+        _idx = self.overlay_to.findData(_ov_tid)
+        self.overlay_to.setCurrentIndex(max(0, _idx))
+        self.overlay_to.blockSignals(False)
+        self.overlay_to.setEnabled(show_overlay)
+        _ost = OM.overlay_style(screen)
+        _ov_active = bool(show_overlay and _ov_tid)
+        _ov_locked = bool(_ost.get("locked"))
+        self._ov_loading = True
+        try:
+            self.ov_include.blockSignals(True)
+            self.ov_include.setChecked(bool((screen or {}).get("include", True)))
+            self.ov_include.blockSignals(False)
+            self.ov_include.setVisible(show_overlay)
+            self.ov_include.setEnabled(_ov_editable)
+            self.ov_lock.blockSignals(True)
+            self.ov_lock.setChecked(_ov_locked)
+            self.ov_lock.blockSignals(False)
+            self.ov_lock.setVisible(show_overlay)
+            self.ov_lock.setEnabled(_ov_active)
+            try:
+                _sw, _sh = OM.effective_size(cfg, screen) if screen else (16, 16)
+            except Exception:                                  # noqa: BLE001
+                _sw, _sh = 16, 16
+            self._ov_src_size = (int(_sw), int(_sh))
+            # 存储的 0 表示「跟随屏幕大小」，界面显示当前屏幕实际尺寸而不是 0。
+            _vals = {"x": _ost["x"], "y": _ost["y"],
+                     "w": (_ost["w"] or _sw), "h": (_ost["h"] or _sh),
+                     "opacity": _ost["opacity"], "z": _ost["z"]}
+            for k, sp in self._ov_spin.items():
+                sp.blockSignals(True)
+                sp.setValue(int(_vals.get(k, 0)))
+                sp.blockSignals(False)
+                sp.setVisible(show_overlay)
+                # 锁定位置只锁 X/Y（及画布拖动），其他叠加参数仍可调。
+                sp.setEnabled(_ov_active and not (_ov_locked and k in ("x", "y")))
+            _cr = _ost["crop"]
+            _cmap = {"l": _cr[0], "t": _cr[1], "r": _cr[2], "b": _cr[3]}
+            for k, sp in self._ov_crop.items():
+                sp.blockSignals(True)
+                sp.setValue(int(_cmap.get(k, 0)))
+                sp.blockSignals(False)
+                sp.setVisible(show_overlay)
+                sp.setEnabled(_ov_active)
+            self.ov_rotate.blockSignals(True)
+            self.ov_rotate.setCurrentIndex(max(0, self.ov_rotate.findData(_ost["rotate"])))
+            self.ov_rotate.blockSignals(False)
+            self.ov_rotate.setVisible(show_overlay)
+            self.ov_rotate.setEnabled(_ov_active)
+            for c, val in ((self.ov_flip_x, _ost["flip_x"]),
+                           (self.ov_flip_y, _ost["flip_y"])):
+                c.blockSignals(True)
+                c.setChecked(bool(val))
+                c.blockSignals(False)
+                c.setVisible(show_overlay)
+                c.setEnabled(_ov_active)
+            self.ov_reset.setVisible(show_overlay)
+            self.ov_reset.setEnabled(_ov_active)
+            self.ov_reset_all.setVisible(show_overlay)
+            self.ov_reset_all.setEnabled(_ov_active)
+        finally:
+            self._ov_loading = False
+        if show_overlay:
+            if _ov_tid:
+                _tgt = OM.screen_by_id(cfg, _ov_tid)
+                self.overlay_hint.setText(
+                    "叠加到「%s」的输出（本屏仍保留自己的输出）；需开启透明背景。"
+                    % ((_tgt or {}).get("name") or _ov_tid))
+            else:
+                self.overlay_hint.setText(
+                    "选一个目标屏后，本屏画面叠到它的输出上（本屏仍保留自己的输出）；位置/透明度等可在下方或「输出画布」调整。")
         self.chk_follow.setVisible(mode == "multi" and t == "independent")
         self.chk_follow.setChecked(follow)
         self.chk_follow.setEnabled(t == "independent")
@@ -1687,7 +1856,12 @@ class ScreenSettingsPanel(QWidget):
         try:
             names = OM.screen_output_names(cfg)
             nm = names.get((screen or {}).get("id"), (screen or {}).get("name") or "")
-            self.out_name.setText("发送端名称：%s" % nm)
+            if _ov_tid:
+                _tgt = OM.screen_by_id(cfg, _ov_tid)
+                self.out_name.setText("发送端名称：%s（同时叠加到「%s」输出）"
+                                      % (nm, (_tgt or {}).get("name") or _ov_tid))
+            else:
+                self.out_name.setText("发送端名称：%s" % nm)
         except Exception:
             self.out_name.setText("")
         # 位置/UV
@@ -1751,6 +1925,100 @@ class ScreenSettingsPanel(QWidget):
         self.changed.emit()
         self.studio.apply()
 
+    def _on_overlay_to(self, *_):
+        if self._loading or not self.screen or self.mode != "multi":
+            return
+        if self.screen.get("type") not in ("main", "independent", "split"):
+            return
+        tid = str(self.overlay_to.currentData() or "")
+        old = self.screen.get("overlay")
+        if tid:
+            ov = OM.overlay_style(self.screen)
+            if not isinstance(old, dict) or str(old.get("to") or "") != tid:
+                ov.update(x=0, y=0, w=0, h=0, opacity=100)
+            ov["to"] = tid
+            self.screen["overlay"] = ov
+        else:
+            self.screen.pop("overlay", None)
+        self.changed.emit()
+        self.studio.apply()
+        try:
+            self.set_screen(self.screen, self.cfg, self.mode)
+        except Exception:                                          # noqa: BLE001
+            pass
+
+    def _on_overlay_edit(self, *_):
+        if getattr(self, "_ov_loading", False) or self._loading or not self.screen:
+            return
+        if self.mode != "multi" or self.screen.get("type") not in ("main", "independent", "split"):
+            return
+        self.screen["include"] = bool(self.ov_include.isChecked())
+        tid = OM.overlay_target_id(self.screen)
+        if not tid:
+            self.changed.emit()
+            self.studio.apply()
+            return
+        ov = OM.overlay_style(self.screen)
+        try:
+            _sw, _sh = OM.effective_size(self.cfg, self.screen)
+        except Exception:                                      # noqa: BLE001
+            _sw, _sh = 0, 0
+        _shown = getattr(self, "_ov_src_size", None) or (_sw, _sh)
+        for k in ("x", "y", "w", "h", "opacity", "z"):
+            val = int(self._ov_spin[k].value())
+            # 尺寸项未手改（仍等于回填时的屏幕尺寸）时保持 0=跟随屏幕，
+            # 只改其他选项不会把它固化成显式尺寸。
+            if k == "w" and int(ov.get("w", 0) or 0) == 0 and val == int(_shown[0]):
+                val = 0
+            elif k == "h" and int(ov.get("h", 0) or 0) == 0 and val == int(_shown[1]):
+                val = 0
+            ov[k] = val
+        cmap = {k: int(sp.value()) for k, sp in self._ov_crop.items()}
+        ov["crop"] = [cmap["l"], cmap["t"], cmap["r"], cmap["b"]]
+        ov["rotate"] = int(self.ov_rotate.currentData() or 0)
+        ov["flip_x"] = bool(self.ov_flip_x.isChecked())
+        ov["flip_y"] = bool(self.ov_flip_y.isChecked())
+        ov["locked"] = bool(self.ov_lock.isChecked())
+        ov["to"] = tid
+        self.screen["overlay"] = ov
+        self.changed.emit()
+        self.studio.apply()
+
+    def _on_overlay_reset(self):
+        if self._loading or not self.screen:
+            return
+        ov = self.screen.get("overlay")
+        if not isinstance(ov, dict) or not str(ov.get("to") or ""):
+            return
+        st = OM.overlay_style(self.screen)
+        st["w"] = st["h"] = 0
+        st["to"] = str(ov.get("to") or "")
+        self.screen["overlay"] = st
+        self.changed.emit()
+        self.studio.apply()
+        try:
+            self.set_screen(self.screen, self.cfg, self.mode)
+        except Exception:                                          # noqa: BLE001
+            pass
+
+    def _on_overlay_reset_all(self):
+        if self._loading or not self.screen:
+            return
+        tid = OM.overlay_target_id(self.screen)
+        if not tid:
+            return
+        self.screen["overlay"] = {
+            "to": tid, "x": 0, "y": 0, "w": 0, "h": 0, "opacity": 100,
+            "z": 0, "crop": [0, 0, 0, 0], "rotate": 0,
+            "flip_x": False, "flip_y": False, "locked": False,
+        }
+        self.changed.emit()
+        self.studio.apply()
+        try:
+            self.set_screen(self.screen, self.cfg, self.mode)
+        except Exception:                                      # noqa: BLE001
+            pass
+
     def _on_any(self, *_):
         if self._loading or not self.screen:
             return
@@ -1800,6 +2068,10 @@ class ScreenSettingsPanel(QWidget):
             if it.checkState() == Qt.Checked:
                 ids.append(it.data(Qt.UserRole))
         self.screen["layers"] = ids
+        try:
+            self.studio.main._prune_screen_layer_state(self.screen, ids)
+        except Exception:                                          # noqa: BLE001
+            pass
         self.studio.apply()
 
     def _on_color(self):
@@ -1876,7 +2148,6 @@ class OutputStudio(QWidget):
         self.act_cfg_del.triggered.connect(lambda _c=False: self.delete_config())
         self.btn_cfg_menu.setMenu(self._cfg_menu)
         bar.addWidget(self.btn_cfg_menu)
-        bar.addSpacing(12)
         from stage_toolbar import config_picker
         config_picker(self.btn_cfg_menu, self.cfg_combo, self.main)
         self.mode_combo = ArrowComboBox()
@@ -1907,17 +2178,14 @@ class OutputStudio(QWidget):
         self.lbl_x = QLabel("×")
         bar.addWidget(self.lbl_x)
         bar.addWidget(self.comb_h)
-        bar.addSpacing(8)
         self.btn_auto_layout = QPushButton("自动排列")
         self.btn_auto_layout.setToolTip("把主屏/独立屏边对边横向排开")
         self.btn_auto_layout.clicked.connect(self._auto_layout)
         bar.addWidget(self.btn_auto_layout)
-        bar.addSpacing(8)
         self.btn_add_screen = QPushButton(T("新建屏幕"))
         self.btn_add_screen.setToolTip(T("新建屏幕（独立 / 复制）"))
         self.btn_add_screen.clicked.connect(self.add_screen)
         bar.addWidget(self.btn_add_screen)
-        bar.addSpacing(8)
         self.chk_snap = QCheckBox("吸附")
         self.chk_snap.setChecked(True)
         self.chk_snap.toggled.connect(self._on_snap)
@@ -2280,9 +2548,8 @@ class OutputStudio(QWidget):
                 # ★ T4 #6（用户第 6 条）：单路模式下「整合画布 + 自动排列」也**不再放顶部条**，
                 #   整组搬进「输出画布…」窗口（那窗口本来就是干这个的）。顶部条单路下只剩「模式」。
                 w.setVisible(False)
-            # ★ T1 #1（用户第 1 条）：「输出画布…」只属于**单路**模式
-            #   （多路每屏各自输出，没有"整合画布"这回事）。
-            self.btn_canvas.setVisible(single)
+            # 「输出画布…」：单路是整合画布 Mapping，多路是各输出路的叠加 Mapping。
+            self.btn_canvas.setVisible(True)
         except Exception:
             pass
         # ★ U2（用户第 2 条）：多路把「输出设置」绑到**当前选中的屏**（读它的分辨率/
@@ -2684,6 +2951,11 @@ class OutputStudio(QWidget):
                 _rev = int(self.main.engine.latest_route_thumbs_rev())
             except Exception:                                  # noqa: BLE001
                 _rev = 0
+            try:
+                raw = self.main.engine.latest_route_raw_thumbs()
+            except Exception:                                  # noqa: BLE001
+                raw = {}
+            self.preview.raw_thumbs = raw or {}
             th = self.main.engine.latest_route_thumbs()
             # rev 是主判据；同时保留 dict 身份兜底（测试/旧调用可能只换 dict 不升 rev）
             if (_rev == int(getattr(self, "_last_thumb_rev", -1))
@@ -2891,6 +3163,9 @@ class OutputStudio(QWidget):
         main = OM.main_screen(cfg)
         s = OM._new_screen(v["name"], v["type"], v["width"], v["height"], v["color"],
                            source_id=v["source_id"])
+        # 新屏继承主屏的 Spout/NDI 输出开关，避免新建后 OBS 里找不到这块屏。
+        for _k in ("spout", "ndi"):
+            s[_k] = bool((main or {}).get(_k, False))
         if v["type"] == "copy":
             s["source_id"] = (main or {}).get("id") or ""
             s["layers"] = None
@@ -2940,7 +3215,7 @@ class OutputStudio(QWidget):
             for z in OM.mapping_screens(cfg):
                 if z is s:
                     continue
-                zx, zy, zw, zh = OM.screen_rect(cfg, z)
+                zx, zy, zw, zh = OM.display_rect(cfg, z)
                 _lx = max(_lx, zx + zw)
             s["layout"] = [int(_lx), 0]
         except Exception:                                          # noqa: BLE001
@@ -2990,9 +3265,10 @@ class OutputStudio(QWidget):
         #   不再出现"OBS 里只勾到一屏"的困惑。
         try:
             main = OM.main_screen(cfg) or {}
+            # _new_screen() 总会写入 spout/ndi=False；新建的复制/切分屏也要
+            # 明确继承主屏输出开关，否则 OBS 收集器里看不到这块新屏。
             for _k in ("spout", "ndi"):
-                if _k not in s or s.get(_k) is None:
-                    s[_k] = bool(main.get(_k, False))
+                s[_k] = bool(main.get(_k, False))
         except Exception:                                          # noqa: BLE001
             pass
         xs = [OM._normalize_preview_rect(x.get("preview_rect")) for x in cfg["screens"][:-1]]
@@ -3096,10 +3372,14 @@ class OutputStudio(QWidget):
     # ---------- 输出画布窗口（用户第 11 条）----------
     def open_output_canvas(self):
         """打开「输出画布」窗口（单例：再点一次只是前置 + 刷新）。"""
-        win = getattr(self, "_canvas_win", None)
+        cfg = self.active_config()
+        multi = str((cfg or {}).get("mode") or "multi") == "multi"
+        attr = "_overlay_win" if multi else "_canvas_win"
+        cls = OverlayCanvasWindow if multi else OutputCanvasWindow
+        win = getattr(self, attr, None)
         if win is None:
-            win = OutputCanvasWindow(self)
-            self._canvas_win = win
+            win = cls(self)
+            setattr(self, attr, win)
         else:
             # ★ 单例窗口关闭后再次打开 ⇒ 从**当前真配置**重新初始化副本/快照，
             #   否则窗口里还是上一次打开时的旧值；窗口仍可见时只前置，别丢未应用的编辑。
@@ -3109,7 +3389,13 @@ class OutputStudio(QWidget):
                     win._real_cfg = _real
                     win._snapshot = copy.deepcopy(_real or {})
                     win.cfg = copy.deepcopy(_real or {})
-                    win.board.set_config(win.cfg)
+                    if multi:
+                        win.editing_id = ""
+                        win._snap_by_id = {
+                            str(s.get("id") or ""): s
+                            for s in (win._snapshot or {}).get("screens") or []}
+                    else:
+                        win.board.set_config(win.cfg)
                     win._applied = False
             except Exception:                                      # noqa: BLE001
                 pass
@@ -3210,7 +3496,7 @@ class OutputStudio(QWidget):
             # ★ 用户第 12 条（I2）：字号**明显放大**，并且把 名字 / 分辨率 / UV 三行
             #   **整体居中**画在格子中间（原来是左上角 11px，缩到 4096 宽后基本看不清）。
             #   ⚠ 两行用两种字号 ⇒ 先量高度再整体居中，否则 UV 行会往下漂、小格里被裁。
-            pw, ph = OM.mapping_size(cfg, s)
+            pw, ph = w, h
             uv = OM.screen_uv(cfg, s)
             # ★ 2026-11-11（用户：L1 显示不完全）：以前只按**高度**缩字号，
             #   窄屏（L1 203×597）的 UV 行比格子宽得多，直接左右被裁。
@@ -3355,8 +3641,8 @@ def fit_block(lines, avail_w, avail_h, hi=28, lo=10, shorten=None):
 
 
 def mapping_display_rect(cfg, screen, screens=None):
-    """编辑器、导出与合成使用同一目标矩形。"""
-    return OM.screen_rect(cfg, screen)
+    """编辑器、导出与合成使用同一目标矩形（旋转 90/270 时宽高显示为互换后的占用区）。"""
+    return OM.display_rect(cfg, screen)
 
 
 class _CanvasBoard(QWidget):
@@ -3416,8 +3702,10 @@ class _CanvasBoard(QWidget):
         return OM.mapping_screens(self.cfg) if self.cfg else []
 
     def _display_rect(self, s):
-        """画布上显示用的矩形（= 该屏自己的 `layout`；导出 PNG 也走同一套）。"""
+        """画布上显示用的矩形（该屏 layout 经旋转后的占用区；导出也走同一套）。"""
         return mapping_display_rect(self.cfg, s)
+
+    # 单路 Mapping 的编辑/导出统一使用 OM.display_rect（旋转后占位）。
 
     def _hit_all(self, pos):
         """这一点的**所有**屏（从上到下）。重叠时用来做"点击循环选择"。"""
@@ -3540,14 +3828,14 @@ class _CanvasBoard(QWidget):
             s = OM.mapping_item(self.cfg, sid)
             if s is None:
                 return x, y
-            w, h = OM.mapping_size(self.cfg, s)
+            _sx, _sy, w, h = mapping_display_rect(self.cfg, s)
             cw, ch = OM.combined_size(self.cfg)
             thr = 8.0
             tx, ty = [0.0, cw / 2.0, float(cw)], [0.0, ch / 2.0, float(ch)]
             for o in self._frames():
                 if o.get("id") == sid:
                     continue
-                ox, oy, ow, oh = OM.screen_rect(self.cfg, o)
+                ox, oy, ow, oh = mapping_display_rect(self.cfg, o)
                 tx += [ox, ox + ow / 2.0, ox + ow]
                 ty += [oy, oy + oh / 2.0, oy + oh]
             best_x = best_y = None
@@ -4002,6 +4290,7 @@ class _MappingControls(QWidget):
         self.rotation = QComboBox()
         for angle in (0, 90, 180, 270):
             self.rotation.addItem(str(angle) + "°", angle)
+        self.rotation.setToolTip(T("旋转 90°/270° 时显示宽高自动互换，不拉伸画面"))
         form.addRow(T("旋转"), self.rotation)
         form.addRow(self.flip_x, self.flip_y)
         self.rotation.currentIndexChanged.connect(self.edit)
@@ -4187,7 +4476,6 @@ class OutputCanvasWindow(QDialog):
         bar.addWidget(self.sp_w)
         bar.addWidget(QLabel("×"))
         bar.addWidget(self.sp_h)
-        bar.addSpacing(10)
         self.btn_auto = QPushButton("自动排列")
         self.btn_auto.setToolTip("把主屏/独立屏边对边横向排开")
         self.btn_auto.clicked.connect(self._auto)
@@ -4270,7 +4558,7 @@ class OutputCanvasWindow(QDialog):
         if cfg:
             bw = bh = 0
             for s in OM.layout_sources(cfg):
-                x, y, w, h = OM.screen_rect(cfg, s)
+                x, y, w, h = mapping_display_rect(cfg, s)
                 bw, bh = max(bw, x + w), max(bh, y + h)
             if bw > 0 and bh > 0:
                 cfg["combined_size"] = [max(16, min(self.MAX_SIDE, int(bw))),
@@ -4380,7 +4668,7 @@ class OutputCanvasWindow(QDialog):
             cw, ch = OM.combined_size(cfg)
             bw = bh = 0
             for s in OM.layout_sources(cfg):
-                x, y, w, h = OM.screen_rect(cfg, s)
+                x, y, w, h = mapping_display_rect(cfg, s)
                 bw, bh = max(bw, x + w), max(bh, y + h)
             if bw > int(cw) or bh > int(ch):
                 over = []
@@ -4428,6 +4716,556 @@ class OutputCanvasWindow(QDialog):
     def _export(self):
         # ★ 导出窗口里**当前看到的副本**（没点应用也能导出对的排版）
         self.studio.export_mapping(self.cfg)
+
+
+# ---------------------------------------------------------------- 多路叠加画布（Mapping）
+class _OverlayBoard(QWidget):
+    """多路所有输出路的实时预览；叠加屏按几何画在目标路画面上，可拖动。"""
+    picked = Signal(str)
+    moved = Signal(str)
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setMinimumSize(460, 280)
+        self._tiles = []
+        self._drag = None
+
+    def routes(self):
+        cfg = self.win.cfg or {}
+        return [s for s in cfg.get("screens") or [] if isinstance(s, dict)]
+
+    def _layout_tiles(self):
+        cfg = self.win.cfg or {}
+        routes = self.routes()
+        W, H = max(1, self.width()), max(1, self.height())
+        n = max(1, len(routes))
+        cols = max(1, int(((n * W / max(1.0, H)) ** 0.5) + 0.999))
+        cols = min(cols, n)
+        rows = (n + cols - 1) // cols
+        cw, ch = W / cols, H / rows
+        out = []
+        for i, s in enumerate(routes):
+            c, r = i % cols, i // cols
+            box = QRectF(c * cw + 6, r * ch + 6, cw - 12, ch - 26)
+            sw, sh = OM.effective_size(cfg, s)
+            sw, sh = max(16, int(sw)), max(16, int(sh))
+            k = min(box.width() / sw, box.height() / sh)
+            tw, th = max(16.0, sw * k), max(16.0, sh * k)
+            rect = QRectF(box.x() + (box.width() - tw) / 2,
+                          box.y() + (box.height() - th) / 2, tw, th)
+            out.append((rect, s, (rect.x(), rect.y(), tw / sw, th / sh)))
+        return out
+
+    def paintEvent(self, _ev):
+        cfg = self.win.cfg or {}
+        p = QPainter(self)
+        try:
+            p.fillRect(self.rect(), QColor("#101216"))
+            thumbs = {}
+            raw = {}
+            if self.win.live.isChecked():
+                thumbs = dict(getattr(self.win.studio.preview, "thumbs", None) or {})
+                raw = dict(getattr(self.win.studio.preview, "raw_thumbs", None) or {})
+            tiles = self._layout_tiles()
+            self._tiles = tiles
+            for rect, screen, (ox, oy, sx, sy) in tiles:
+                sid = str(screen.get("id") or "")
+                p.fillRect(rect, QColor("#000000"))
+                # 画布按当前（含未应用的）参数只合成一次；叠加目标缩略图已经
+                # 由引擎合成过，必须取裸帧否则叠加会叠两遍、W/H 调整也看不出来。
+                # 切分屏等非叠加目标没有裸帧记录，仍用合成缩略图。
+                _targets = set(OM.overlay_targets(cfg) or {})
+                thumb = raw.get(sid) if (raw and sid in _targets) else thumbs.get(sid)
+                if thumb is None and raw:
+                    thumb = raw.get(sid)
+                if thumb is not None and not thumb.isNull():
+                    p.drawImage(rect, thumb)
+                else:
+                    p.setPen(QColor("#888"))
+                    p.drawText(rect, Qt.AlignCenter, T("暂无画面，等待预览帧"))
+                if raw and (sid not in _targets or raw.get(sid) is not None):
+                    # 自身也是叠加目标的源用已合成的缩略图，链式叠加不会丢上层；
+                    # 直接叠加源用裸帧，非目标屏两者相同。
+                    overlay_tids = _targets
+                    sources = {}
+                    for _k, _v in raw.items():
+                        sources[str(_k)] = _v
+                    for _k, _v in thumbs.items():
+                        _k = str(_k)
+                        if _k in overlay_tids or _k not in sources:
+                            sources[_k] = _v
+                    items = [it for it in mapping_render.overlay_placements(cfg, sid)
+                             if it.source in sources and sources.get(it.source) is not None]
+                    if items:
+                        sub = QImage(max(1, int(rect.width())), max(1, int(rect.height())),
+                                     QImage.Format_ARGB32_Premultiplied)
+                        sub.fill(Qt.transparent)
+                        mapping_render.compose(sub, items, sources, scale=(sx, sy))
+                        p.drawImage(rect.topLeft(), sub)
+                p.setPen(QPen(QColor("#3a4a60"), 1))
+                p.drawRect(rect)
+                p.setPen(QColor("#4da3ff" if str(self.win.editing_id) == sid else "#ddd"))
+                p.drawText(QRectF(rect.x(), rect.bottom() + 3, rect.width(), 18),
+                           Qt.AlignCenter, "%s  %dx%d" % (
+                               screen.get("name") or sid, *OM.effective_size(cfg, screen)))
+        finally:
+            p.end()
+
+    def _hit(self, pos):
+        cfg = self.win.cfg or {}
+        for rect, screen, (ox, oy, sx, sy) in reversed(self._tiles):
+            if not rect.contains(pos):
+                continue
+            sid = str(screen.get("id") or "")
+            for it in reversed(mapping_render.overlay_placements(cfg, sid)):
+                x, y, w, h = it.rect
+                if it.rotate % 180:
+                    w, h = h, w
+                r = QRectF(ox + x * sx, oy + y * sy, w * sx, h * sy)
+                if r.contains(pos):
+                    return ("overlay", it.source, sx, sy)
+            return ("target", sid, sx, sy)
+        return None
+
+    def mousePressEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        hit = self._hit(ev.position())
+        if hit is None:
+            return
+        kind, sid, sx, sy = hit
+        self.win.select_screen(sid)
+        if kind == "overlay":
+            st = OM.overlay_style(OM.screen_by_id(self.win.cfg or {}, sid))
+            if not st.get("locked"):
+                self._drag = {"id": sid, "pos": QPointF(ev.position()),
+                              "x": st["x"], "y": st["y"],
+                              "sx": max(1e-6, sx), "sy": max(1e-6, sy)}
+        self.update()
+
+    def mouseMoveEvent(self, ev):
+        d = self._drag
+        if not d:
+            return
+        scr = OM.screen_by_id(self.win.cfg or {}, d["id"])
+        if scr is None or not isinstance(scr.get("overlay"), dict):
+            return
+        if OM.overlay_style(scr).get("locked"):
+            self._drag = None
+            return
+        delta = ev.position() - d["pos"]
+        scr["overlay"]["x"] = int(round(d["x"] + delta.x() / d["sx"]))
+        scr["overlay"]["y"] = int(round(d["y"] + delta.y() / d["sy"]))
+        self.win.sync_controls()
+        self.update()
+
+    def mouseReleaseEvent(self, ev):
+        if self._drag is not None:
+            sid = str(self._drag.get("id") or "")
+            self._drag = None
+            self.moved.emit(sid)
+
+
+class OverlayCanvasWindow(QDialog):
+    """多路模式的输出画布（Mapping）：所有输出路实时预览 + 独立屏叠加设置。"""
+
+    def __init__(self, studio, parent=None):
+        super().__init__(parent or studio)
+        self.studio = studio
+        self._real_cfg = studio.active_config()
+        try:
+            self._snapshot = copy.deepcopy(self._real_cfg or {})
+            self.cfg = copy.deepcopy(self._real_cfg or {})
+        except Exception:                                          # noqa: BLE001
+            self._snapshot, self.cfg = {}, {}
+        self.editing_id = ""
+        self._loading = False
+        self._applied = False
+        self.setWindowTitle(T("输出画布（多路 Mapping）"))
+        self.resize(980, 640)
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel(T("列表里点屏幕，再选「叠加到」；画布上可直接拖动叠加屏。")))
+        bar.addStretch(1)
+        self.live = QCheckBox(T("画面预览"))
+        self.live.setChecked(True)
+        self.live.toggled.connect(lambda _c=False: self.board.update())
+        bar.addWidget(self.live)
+        lay.addLayout(bar)
+        body = QHBoxLayout()
+        self.board = _OverlayBoard(self)
+        self.board.picked.connect(self.select_screen)
+        self.board.moved.connect(lambda _sid="": self._stage())
+        body.addWidget(self.board, 1)
+        form_host = QWidget()
+        form = QFormLayout(form_host)
+        self.sel = QComboBox()
+        self.sel.currentIndexChanged.connect(self._on_select)
+        form.addRow(T("屏幕"), self.sel)
+        self.target = QComboBox()
+        self.target.currentIndexChanged.connect(self._on_target)
+        form.addRow(T("叠加到"), self.target)
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet("color:#888;")
+        form.addRow(self.hint)
+        self.spin = {}
+        for key, lo, hi in (("x", -16384, 16384), ("y", -16384, 16384),
+                            ("w", 0, 16384), ("h", 0, 16384),
+                            ("opacity", 0, 100), ("z", -999, 999)):
+            sp = QSpinBox()
+            sp.setRange(lo, hi)
+            if key == "opacity":
+                sp.setSuffix("%")
+            if key in ("w", "h"):
+                sp.setToolTip(T("默认跟随屏幕大小；修改后按自定义尺寸显示"))
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self._on_edit)
+            self.spin[key] = sp
+        self.crop = []
+        crop_spins = {}
+        for k in ("l", "r", "t", "b"):
+            sp = QSpinBox()
+            sp.setRange(0, 99)
+            sp.setSuffix("%")
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self._on_edit)
+            self.crop.append((k, sp))
+            crop_spins[k] = sp
+        self.rotate = QComboBox()
+        for angle in (0, 90, 180, 270):
+            self.rotate.addItem(str(angle) + "°", angle)
+        self.rotate.setToolTip(T("旋转 90°/270° 时显示宽高自动互换，不拉伸画面"))
+        self.rotate.currentIndexChanged.connect(self._on_edit)
+        self.flip_x = QCheckBox(T("水平镜像"))
+        self.flip_y = QCheckBox(T("垂直镜像"))
+        for c in (self.flip_x, self.flip_y):
+            c.toggled.connect(self._on_edit)
+        self.ov_include = QCheckBox(T("参与输出"))
+        self.ov_lock = QCheckBox(T("锁定位置"))
+        self.ov_reset = QPushButton(T("恢复源尺寸"))
+        self.ov_reset_all = QPushButton(T("重置叠加"))
+        self.ov_reset_all.setToolTip(T("把叠加位置、尺寸、不透明度、前后顺序、裁切、旋转、镜像和锁定恢复默认（保留叠加目标和参与输出）"))
+        self.ov_include.toggled.connect(self._on_include)
+        self.ov_lock.toggled.connect(self._on_edit)
+        self.ov_reset.clicked.connect(self._on_reset_size)
+        self.ov_reset_all.clicked.connect(self._on_reset_all)
+        # 与单路输出画布右侧保持同一套排布与选项顺序。
+        form.addRow(T("前后顺序"), self.spin["z"])
+        form.addRow(self.ov_include, self.ov_lock)
+        form.addRow(T("不透明度"), self.spin["opacity"])
+        _xy = QHBoxLayout()
+        _xy.addWidget(self.spin["x"])
+        _xy.addWidget(self.spin["y"])
+        form.addRow(T("位置 X / Y"), _xy)
+        _wh = QHBoxLayout()
+        _wh.addWidget(self.spin["w"])
+        _wh.addWidget(self.spin["h"])
+        form.addRow(T("尺寸 W / H"), _wh)
+        form.addRow(self.ov_reset)
+        _lr = QHBoxLayout()
+        _lr.addWidget(crop_spins["l"])
+        _lr.addWidget(crop_spins["r"])
+        form.addRow(T("裁切 左 / 右"), _lr)
+        _tb = QHBoxLayout()
+        _tb.addWidget(crop_spins["t"])
+        _tb.addWidget(crop_spins["b"])
+        form.addRow(T("裁切 上 / 下"), _tb)
+        form.addRow(T("旋转"), self.rotate)
+        _flip_row = QHBoxLayout()
+        _flip_row.addWidget(self.flip_x)
+        _flip_row.addWidget(self.flip_y)
+        form.addRow(_flip_row)
+        form.addRow(self.ov_reset_all)
+        self._snap_by_id = {str(s.get("id") or ""): s
+                            for s in (self._snapshot or {}).get("screens") or []}
+        form_host.setMinimumWidth(300)
+        body.addWidget(form_host, 0)
+        lay.addLayout(body, 1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self.btn_apply = QPushButton(T("应用"))
+        self.btn_apply.setToolTip(T("把这里的叠加设置写入配置并立即生效"))
+        self.btn_apply.clicked.connect(self._apply_changes)
+        btns.addWidget(self.btn_apply)
+        self.btn_cancel = QPushButton(T("取消"))
+        self.btn_cancel.setToolTip(T("丢弃本次改动，恢复打开窗口时的设置"))
+        self.btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self.btn_cancel)
+        lay.addLayout(btns)
+        self._timer = QTimer(self)
+        self._timer.setInterval(150)
+        self._timer.timeout.connect(self._tick)
+        self.reload()
+
+    def showEvent(self, ev):
+        self._timer.start()
+        super().showEvent(ev)
+
+    def hideEvent(self, ev):
+        self._timer.stop()
+        super().hideEvent(ev)
+
+    def _tick(self):
+        if self.isVisible() and self.live.isChecked():
+            self.board.update()
+
+    def reload(self):
+        self._loading = True
+        cfg = self.cfg or {}
+        self.sel.clear()
+        for s in cfg.get("screens") or []:
+            self.sel.addItem("%s（%s）" % (s.get("name") or s.get("id"),
+                                          OM.TYPE_LABELS.get(s.get("type"), "")),
+                             str(s.get("id") or ""))
+        self._loading = False
+        if not self.editing_id or self.sel.findData(self.editing_id) < 0:
+            overlaid = OM.overlaid_ids(cfg)
+            first = next((str(s.get("id") or "") for s in cfg.get("screens") or []
+                          if str(s.get("id") or "") in overlaid), "")
+            if not first:
+                first = next((str(s.get("id") or "") for s in cfg.get("screens") or []
+                              if s.get("type") == "independent"), "")
+            if not first and self.sel.count():
+                first = str(self.sel.itemData(0) or "")
+            self.editing_id = first or ""
+        self.select_screen(self.editing_id)
+        self.board.update()
+
+    def select_screen(self, sid):
+        sid = str(sid or "")
+        if not sid:
+            return
+        i = self.sel.findData(sid)
+        if i >= 0:
+            self.sel.blockSignals(True)
+            self.sel.setCurrentIndex(i)
+            self.sel.blockSignals(False)
+        self.editing_id = sid
+        self.sync_controls()
+        self.board.update()
+
+    def sync_controls(self):
+        cfg = self.cfg or {}
+        s = OM.screen_by_id(cfg, self.editing_id)
+        editing = bool(s is not None and s.get("type") in ("main", "independent", "split"))
+        tid = OM.overlay_target_id(s) if editing else ""
+        self._loading = True
+        self.target.clear()
+        self.target.addItem(T("不叠加（独立输出）"), "")
+        if editing:
+            for t in cfg.get("screens") or []:
+                oid = str(t.get("id") or "")
+                if not oid or oid == self.editing_id:
+                    continue
+                if t.get("type") not in ("main", "independent", "split"):
+                    continue
+                if OM.overlay_would_cycle(cfg, self.editing_id, oid):
+                    continue
+                self.target.addItem(t.get("name") or oid, oid)
+        i = self.target.findData(tid)
+        self.target.setCurrentIndex(max(0, i))
+        self.target.setEnabled(editing)
+        active = editing and bool(tid)
+        st = OM.overlay_style(s)
+        locked = bool(st.get("locked"))
+        self.ov_include.blockSignals(True)
+        self.ov_include.setChecked(bool((s or {}).get("include", True)) if editing else True)
+        self.ov_include.blockSignals(False)
+        self.ov_include.setEnabled(editing)
+        self.ov_lock.blockSignals(True)
+        self.ov_lock.setChecked(locked)
+        self.ov_lock.blockSignals(False)
+        self.ov_lock.setEnabled(active)
+        try:
+            _sw, _sh = OM.effective_size(cfg, s) if s is not None else (16, 16)
+        except Exception:                                      # noqa: BLE001
+            _sw, _sh = 16, 16
+        self._ov_src_size = (int(_sw), int(_sh))
+        # 存储 0=跟随屏幕大小，界面显示当前屏幕实际尺寸。
+        vals = {"x": st["x"], "y": st["y"],
+                "w": (st["w"] or _sw), "h": (st["h"] or _sh),
+                "opacity": st["opacity"], "z": st["z"]}
+        for k, sp in self.spin.items():
+            sp.blockSignals(True)
+            sp.setValue(int(vals.get(k, 0)))
+            sp.blockSignals(False)
+            # 锁定位置只锁 X/Y 和画布拖动，其他叠加参数保持可调。
+            sp.setEnabled(active and not (locked and k in ("x", "y")))
+        cr = st["crop"]
+        cmap = {"l": cr[0], "t": cr[1], "r": cr[2], "b": cr[3]}
+        for k, sp in self.crop:
+            sp.blockSignals(True)
+            sp.setValue(int(cmap.get(k, 0)))
+            sp.blockSignals(False)
+            sp.setEnabled(active)
+        self.rotate.blockSignals(True)
+        self.rotate.setCurrentIndex(max(0, self.rotate.findData(st["rotate"])))
+        self.rotate.blockSignals(False)
+        self.rotate.setEnabled(active)
+        for c, val in ((self.flip_x, st["flip_x"]), (self.flip_y, st["flip_y"])):
+            c.blockSignals(True)
+            c.setChecked(val)
+            c.blockSignals(False)
+            c.setEnabled(active)
+        self.ov_reset.setEnabled(active)
+        self.ov_reset_all.setEnabled(active)
+        if s is None:
+            self.hint.setText("")
+        elif not editing:
+            self.hint.setText(T("复制屏由源屏派生，不单独设置叠加；主屏、独立屏和切分屏可互相叠加。"))
+        elif not tid:
+            self.hint.setText(T("选「叠加到」把本屏画面盖到目标输出上（本屏仍保留自己的输出）；需开启本屏透明背景。"))
+        else:
+            tgt = OM.screen_by_id(cfg, tid)
+            self.hint.setText(T("叠加到「%s」（本屏仍保留自己的输出）；尺寸默认跟随屏幕大小。")
+                              % ((tgt or {}).get("name") or tid))
+        self._loading = False
+
+    def _on_include(self, *_):
+        if self._loading:
+            return
+        s = OM.screen_by_id(self.cfg or {}, self.editing_id)
+        if s is None:
+            return
+        s["include"] = bool(self.ov_include.isChecked())
+        self._stage()
+
+    def _on_reset_size(self):
+        if self._loading:
+            return
+        s = OM.screen_by_id(self.cfg or {}, self.editing_id)
+        if s is None or not OM.overlay_target_id(s):
+            return
+        st = OM.overlay_style(s)
+        st["w"] = st["h"] = 0
+        st["to"] = OM.overlay_target_id(s)
+        s["overlay"] = st
+        self._stage()
+
+    def _on_reset_all(self):
+        if self._loading:
+            return
+        s = OM.screen_by_id(self.cfg or {}, self.editing_id)
+        tid = OM.overlay_target_id(s) if s is not None else ""
+        if s is None or not tid:
+            return
+        s["overlay"] = {
+            "to": tid, "x": 0, "y": 0, "w": 0, "h": 0, "opacity": 100,
+            "z": 0, "crop": [0, 0, 0, 0], "rotate": 0,
+            "flip_x": False, "flip_y": False, "locked": False,
+        }
+        self._stage()
+
+    def _on_select(self, *_):
+        if self._loading:
+            return
+        self.select_screen(self.sel.currentData())
+
+    def _on_target(self, *_):
+        if self._loading:
+            return
+        s = OM.screen_by_id(self.cfg or {}, self.editing_id)
+        if s is None or s.get("type") not in ("main", "independent", "split"):
+            return
+        tid = str(self.target.currentData() or "")
+        if tid:
+            ov = OM.overlay_style(s)
+            if OM.overlay_target_id(s) != tid:
+                ov.update(x=0, y=0, w=0, h=0, opacity=100)
+            ov["to"] = tid
+            s["overlay"] = ov
+        else:
+            s.pop("overlay", None)
+        self._stage()
+
+    def _on_edit(self, *_):
+        if self._loading:
+            return
+        s = OM.screen_by_id(self.cfg or {}, self.editing_id)
+        if s is None or s.get("type") not in ("main", "independent", "split"):
+            return
+        tid = OM.overlay_target_id(s)
+        if not tid:
+            return
+        ov = OM.overlay_style(s)
+        try:
+            _sw, _sh = OM.effective_size(self.cfg or {}, s)
+        except Exception:                                      # noqa: BLE001
+            _sw, _sh = 0, 0
+        _shown = getattr(self, "_ov_src_size", None) or (_sw, _sh)
+        for k in ("x", "y", "w", "h", "opacity", "z"):
+            val = int(self.spin[k].value())
+            if k == "w" and int(ov.get("w", 0) or 0) == 0 and val == int(_shown[0]):
+                val = 0
+            elif k == "h" and int(ov.get("h", 0) or 0) == 0 and val == int(_shown[1]):
+                val = 0
+            ov[k] = val
+        cmap = {k: int(sp.value()) for k, sp in self.crop}
+        ov["crop"] = [cmap["l"], cmap["t"], cmap["r"], cmap["b"]]
+        ov["rotate"] = int(self.rotate.currentData() or 0)
+        ov["flip_x"] = bool(self.flip_x.isChecked())
+        ov["flip_y"] = bool(self.flip_y.isChecked())
+        ov["locked"] = bool(self.ov_lock.isChecked())
+        ov["to"] = tid
+        s["overlay"] = ov
+        self._stage()
+
+    def _stage(self):
+        try:
+            self.sync_controls()
+            self.board.update()
+        except Exception:                                          # noqa: BLE001
+            pass
+
+    def _apply_changes(self):
+        try:
+            self.studio._flush_geometry_apply()
+        except Exception:                                          # noqa: BLE001
+            pass
+        # 数字框关闭了键盘追踪；直接点「应用」时先提交仍在编辑中的文本，
+        # 否则刚输入的 W/H 等值还没写进 self.cfg 就被复制走（表现为未生效）。
+        for sp in list(self.spin.values()) + [sp for _, sp in self.crop]:
+            try:
+                sp.interpretText()
+            except Exception:                                      # noqa: BLE001
+                pass
+        try:
+            self._on_edit()
+        except Exception:                                          # noqa: BLE001
+            pass
+        real = self.studio.active_config()
+        if real is None or real.get("id") != (self.cfg or {}).get("id"):
+            QMessageBox.warning(self, self.windowTitle(), T("输出配置已切换，请重新打开画布。"))
+            return
+        cp_by_id = {str(s.get("id") or ""): s for s in (self.cfg.get("screens") or [])}
+        for s0 in real.get("screens") or []:
+            sid0 = str(s0.get("id") or "")
+            cp = cp_by_id.get(sid0)
+            if cp is None:
+                continue
+            if isinstance(cp.get("overlay"), dict) and cp["overlay"].get("to"):
+                s0["overlay"] = copy.deepcopy(cp["overlay"])
+            else:
+                s0.pop("overlay", None)
+            snap = self._snap_by_id.get(sid0) or {}
+            if bool(cp.get("include", True)) != bool(snap.get("include", True)):
+                s0["include"] = bool(cp.get("include", True))
+        OM.prune_overlays(real)
+        self.studio.apply()
+        self._snapshot = copy.deepcopy(self.cfg)
+        self._applied = True
+        self.accept()
+
+    def reject(self):
+        if not getattr(self, "_applied", False):
+            try:
+                self.cfg = copy.deepcopy(self._snapshot or {})
+                self.reload()
+            except Exception:                                      # noqa: BLE001
+                pass
+        super().reject()
 
 
 # ---------------------------------------------------------------- 浮动素材库占位

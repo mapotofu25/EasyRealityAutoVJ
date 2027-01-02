@@ -4110,17 +4110,67 @@ class MainWindow(QMainWindow):
         except Exception:                                          # noqa: BLE001
             return None
 
+    def _main_screen_dict(self):
+        try:
+            import output_model as _om
+            cfg = _om.active_config(self.cfg.data)
+            return _om.main_screen(cfg) if cfg else None
+        except Exception:                                          # noqa: BLE001
+            return None
+
     def _layer_vis_state(self, lay, screen_id=None):
-        """返回图层在指定屏幕上的小眼睛状态（多屏下读该屏独立覆盖）。"""
+        """返回图层在指定屏幕上的小眼睛状态；单屏/未给屏时回退主屏配置。"""
         from layer_policy import layer_visible_on_screen
         scr = self._screen_dict_by_id(screen_id) if (screen_id and self._multi_ui_active()) else None
+        if scr is None:
+            scr = self._main_screen_dict()
         return layer_visible_on_screen(scr, lay)
 
     def _layer_solo_state(self, lay, screen_id=None):
-        """返回图层在指定屏幕上的 Solo 状态（多屏下读该屏独立 Solo）。"""
+        """返回图层在指定屏幕上的 Solo 状态；单屏/未给屏时回退主屏配置。"""
         from layer_policy import layer_solo_on_screen
         scr = self._screen_dict_by_id(screen_id) if (screen_id and self._multi_ui_active()) else None
+        if scr is None:
+            scr = self._main_screen_dict()
         return layer_solo_on_screen(scr, lay)
+
+    def _prune_screen_layer_state(self, scr, keep_ids):
+        """清理已不在本屏的 layer_vis / solo_layer，避免重新挂回时复活旧状态。"""
+        if not isinstance(scr, dict):
+            return
+        keep = {str(x) for x in (keep_ids or ())}
+        lv = scr.get("layer_vis")
+        if isinstance(lv, dict):
+            for k in [k for k in list(lv.keys()) if str(k) not in keep]:
+                lv.pop(k, None)
+        sid = str(scr.get("solo_layer") or "")
+        if sid and sid not in keep:
+            scr["solo_layer"] = ""
+
+    def _commit_screen_layers(self, scr, ordered_ids, cfg=None):
+        """统一提交屏幕图层成员/顺序变更：清理残留状态、落盘、下发并刷新。"""
+        if not isinstance(scr, dict):
+            return
+        ordered = [str(x) for x in (ordered_ids or [])]
+        scr["layers"] = ordered
+        scr["layers_bound"] = True
+        self._prune_screen_layer_state(scr, ordered)
+        try:
+            self.engine.push_layers_to_cfg_now()
+        except Exception:                                      # noqa: BLE001
+            pass
+        self.cfg.save()
+        try:
+            self.engine.set_output_config(cfg)
+        except Exception:                                      # noqa: BLE001
+            pass
+        self._refresh_blocks_after_binding()
+        self._layers_call("refresh_header")
+        try:
+            if hasattr(self, "output_studio") and self.output_studio is not None:
+                self.output_studio.refresh_all()
+        except Exception:                                      # noqa: BLE001
+            pass
 
     def set_layer_visible(self, idx, visible, screen_id=None):
         """切换图层显隐：多屏复用图层按屏幕独立控制，不互相影响；独享或单屏直接改图层本体。"""
@@ -4142,7 +4192,9 @@ class MainWindow(QMainWindow):
                     lv[lid] = vis
                     self.cfg.save()
                     try:
-                        self.engine.set_output_config(cfg)
+                        _upd = getattr(self.engine, "update_screen_layer_state", None)
+                        if not (callable(_upd) and _upd(str(screen_id), layer_vis={lid: vis})):
+                            self.engine.set_output_config(cfg)
                     except Exception:                              # noqa: BLE001
                         pass
                     self._layers_call("refresh_header", idx)
@@ -4216,28 +4268,7 @@ class MainWindow(QMainWindow):
                 if lid_s not in cur:
                     return False
                 cur = [x for x in cur if x != lid_s]
-                if isinstance(scr.get("layer_vis"), dict):
-                    scr["layer_vis"].pop(lid_s, None)
-                if str(scr.get("solo_layer") or "") == lid_s:
-                    scr["solo_layer"] = ""
-            scr["layers"] = cur
-            scr["layers_bound"] = True
-            try:
-                self.engine.push_layers_to_cfg_now()
-            except Exception:                                      # noqa: BLE001
-                pass
-            self.cfg.save()
-            try:
-                self.engine.set_output_config(cfg)
-            except Exception:                                      # noqa: BLE001
-                pass
-            self._refresh_blocks_after_binding()
-            self._layers_call("refresh_header")
-            try:
-                if hasattr(self, "output_studio") and self.output_studio is not None:
-                    self.output_studio.refresh_all()
-            except Exception:                                      # noqa: BLE001
-                pass
+            self._commit_screen_layers(scr, cur, cfg=cfg)
             return True
         except Exception as e:                                     # noqa: BLE001
             self._log_ui_error("set_layer_on_screen", e)
@@ -4338,24 +4369,7 @@ class MainWindow(QMainWindow):
                         ins = pos
                         break
                 new_order.insert(ins, x)
-            scr["layers"] = new_order
-            scr["layers_bound"] = True
-            try:
-                self.engine.push_layers_to_cfg_now()
-            except Exception:                                      # noqa: BLE001
-                pass
-            self.cfg.save()
-            try:
-                self.engine.set_output_config(cfg)
-            except Exception:                                      # noqa: BLE001
-                pass
-            self._refresh_blocks_after_binding()
-            self._layers_call("refresh_header")
-            try:
-                if hasattr(self, "output_studio") and self.output_studio is not None:
-                    self.output_studio.refresh_all()
-            except Exception:                                      # noqa: BLE001
-                pass
+            self._commit_screen_layers(scr, new_order, cfg=cfg)
         except Exception as e:                                     # noqa: BLE001
             self._log_ui_error("reuse_layers_to_screen", e)
 
@@ -4719,6 +4733,20 @@ class MainWindow(QMainWindow):
                     self._cur_layer = self.engine.layers.index(lay)
                 except ValueError:
                     pass
+                # 单屏演出台拖动（无屏 id）：主屏显式 layers 顺序也要跟随全局顺序
+                if not (src_sid and dst_sid):
+                    try:
+                        import output_model as _om
+                        cfg = _om.active_config(self.cfg.data)
+                        main = _om.main_screen(cfg) if cfg else None
+                        if main is not None and main.get("layers") is not None:
+                            all_ids = [str(l.lid) for l in self.engine.layers]
+                            members = set(str(x) for x in _om.effective_layers(cfg, main, all_ids))
+                            main["layers"] = [x for x in all_ids if x in members]
+                            if self._multi_ui_active():
+                                self.engine.set_output_config(cfg)
+                    except Exception as e:                         # noqa: BLE001
+                        self._log_ui_error("move_layer_drag.main_sync", e)
                 # 2) 同步目标屏（同屏/跨屏）的 screen["layers"] 顺序与成员关系
                 if src_sid and dst_sid:
                     try:
@@ -4734,6 +4762,7 @@ class MainWindow(QMainWindow):
                                            if str(x) != _lid_s]
                                     src["layers"] = cur
                                     src["layers_bound"] = True
+                                    self._prune_screen_layer_state(src, cur)
                                 cur2 = [str(x) for x in _om.effective_layers(cfg, dst, all_ids)
                                         if str(x) != _lid_s]
                                 if anchor_lid and str(anchor_lid) in cur2:
@@ -4743,6 +4772,7 @@ class MainWindow(QMainWindow):
                                 cur2.insert(max(0, min(len(cur2), ai2)), _lid_s)
                                 dst["layers"] = cur2
                                 dst["layers_bound"] = True
+                                self._prune_screen_layer_state(dst, cur2)
                                 self.engine.set_output_config(cfg)
                                 changed = True
                         elif dst is not None and str(dst.get("type")) in ("main", "independent"):

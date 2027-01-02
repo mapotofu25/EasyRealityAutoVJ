@@ -135,6 +135,7 @@ def _new_screen(name, stype, width, height, color, source_id=""):
         "spout": False,
         "ndi": False,
         "follow_main": True,
+        "alpha": True,
         # 多路模式上方预览工作区里的位置/大小（仅 UI，不影响输出）
         "preview_rect": None,
         "preview_fit": "fit",     # fit / fill / 1:1
@@ -199,6 +200,7 @@ def _ensure_screen(s, cfg, index, all_layer_ids, used_colors):
         s["layers"] = None
         s.pop("layer_vis", None)
         s.pop("solo_layer", None)
+        s.pop("overlay", None)
     elif stype == "main":
         # ★ 主屏保留显式 layers/layers_bound；只有老配置没这个键时才留 None（=全量）
         if "layers" in s and not isinstance(s.get("layers"), list):
@@ -226,6 +228,14 @@ def _ensure_screen(s, cfg, index, all_layer_ids, used_colors):
     s["preview_fit"] = str(s.get("preview_fit") or "fit")
     if s["preview_fit"] not in ("fit", "fill", "1:1"):
         s["preview_fit"] = "fit"
+    ov = s.get("overlay")
+    if isinstance(ov, dict):
+        style = overlay_style(s)
+        ov = dict(style, to=str(ov.get("to") or ""))
+        if ov["to"]:
+            s["overlay"] = ov
+        else:
+            s.pop("overlay", None)
     return s
 
 
@@ -392,11 +402,15 @@ def consumed_sources(cfg, shown=(), preview="", thumbnails=False):
     if (cfg or {}).get("mode") == "single":
         selected.update(mapping_source_id(item) for item in layout_sources(cfg))
     network = bool((cfg or {}).get("ndi_enabled") or (cfg or {}).get("spout_enabled"))
+    displayed = set()
     for screen in screens:
         sid = str(screen.get("id") or "")
         if not (thumbnails or network or sid in selected or screen.get("ndi")
-                or screen.get("spout") or _as_int(screen.get("display"), -2) >= 0):
+                or screen.get("spout")
+                or (screen.get("include", True) is not False
+                    and _as_int(screen.get("display"), -2) >= 0)):
             continue
+        displayed.add(sid)
         seen = set()
         while sid and sid not in seen:
             seen.add(sid)
@@ -405,6 +419,17 @@ def consumed_sources(cfg, shown=(), preview="", thumbnails=False):
                 needed.add(sid)
                 break
             sid = str(source.get("source_id") or "")
+    changed = True
+    while changed:
+        changed = False
+        for target_id, overlays in overlay_targets(cfg).items():
+            if target_id not in needed and target_id not in displayed:
+                continue
+            for s in overlays:
+                osid = str(s.get("id") or "")
+                if osid and osid not in needed:
+                    needed.add(osid)
+                    changed = True
     return needed
 
 
@@ -814,6 +839,105 @@ def unbind_layer(lid, cfg=None, data=None):
     return out
 
 
+def overlay_target_id(screen):
+    """Multi-route: target screen this independent screen is drawn onto; '' = own output."""
+    ov = (screen or {}).get("overlay")
+    if isinstance(ov, dict):
+        return str(ov.get("to") or "")
+    return ""
+
+
+def overlay_style(screen):
+    """Geometry/opacity for a multi-route overlay; independent of single-route mapping."""
+    ov = (screen or {}).get("overlay")
+    if not isinstance(ov, dict):
+        ov = {}
+    crop = ov.get("crop")
+    if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+        crop = (0, 0, 0, 0)
+    left, top, right, bottom = (max(0, min(99, _as_int(v))) for v in crop)
+    return {
+        "x": _as_int(ov.get("x"), 0),
+        "y": _as_int(ov.get("y"), 0),
+        "w": max(0, _as_int(ov.get("w"), 0)),
+        "h": max(0, _as_int(ov.get("h"), 0)),
+        "opacity": max(0, min(100, _as_int(ov.get("opacity"), 100))),
+        "rotate": _as_int(ov.get("rotate")) % 360 // 90 * 90,
+        "flip_x": bool(ov.get("flip_x")), "flip_y": bool(ov.get("flip_y")),
+        "crop": [left, top, min(right, 99 - left), min(bottom, 99 - top)],
+        "z": _as_int(ov.get("z"), 0),
+        "locked": bool(ov.get("locked")),
+    }
+
+
+def overlay_would_cycle(cfg, sid, tid):
+    """把 sid 的叠加上级设为 tid 是否会成环或指向无效屏。"""
+    sid, tid = str(sid or ""), str(tid or "")
+    if not sid or not tid or sid == tid:
+        return True
+    by_id = {str(s.get("id") or ""): s for s in (cfg or {}).get("screens") or []
+             if isinstance(s, dict)}
+    cur, seen = tid, set()
+    while cur:
+        if cur == sid or cur in seen:
+            return True
+        seen.add(cur)
+        scr = by_id.get(cur)
+        if not isinstance(scr, dict):
+            return True
+        cur = overlay_target_id(scr)
+    return False
+
+
+def overlay_screens(cfg, target_id):
+    """Valid screens overlaid onto target_id (bottom to top) in multi-route mode.
+
+    主屏、独立屏和切分屏都可以叠加到任意另一块主屏/独立屏/切分屏，也都可以
+    被叠加（允许链式，禁止成环）；被叠加的屏仍保留自己的输出路由。
+    """
+    cfg = cfg or {}
+    tid = str(target_id or "")
+    if not tid:
+        return []
+    screens = [s for s in (cfg.get("screens") or []) if isinstance(s, dict)]
+    by_id = {str(s.get("id") or ""): s for s in screens}
+    target = by_id.get(tid)
+    if target is None or target.get("type") not in ("main", "independent", "split"):
+        return []
+    index = {str(s.get("id") or ""): i for i, s in enumerate(screens)}
+    out = []
+    for s in screens:
+        if s is target or s.get("type") not in ("main", "independent", "split"):
+            continue
+        if not bool(s.get("include", True)):
+            continue
+        if overlay_target_id(s) != tid:
+            continue
+        if overlay_would_cycle(cfg, str(s.get("id") or ""), tid):
+            continue
+        out.append(s)
+    out.sort(key=lambda s: (overlay_style(s)["z"], index.get(str(s.get("id") or ""), 0)))
+    return out
+
+
+def overlay_targets(cfg):
+    """{target_sid: [overlay screens, bottom to top]} for every valid target."""
+    out = {}
+    for s in (cfg or {}).get("screens") or []:
+        sid = str((s or {}).get("id") or "") if isinstance(s, dict) else ""
+        if not sid:
+            continue
+        group = overlay_screens(cfg, sid)
+        if group:
+            out[sid] = group
+    return out
+
+
+def overlaid_ids(cfg):
+    return {str(s.get("id") or "")
+            for group in overlay_targets(cfg).values() for s in group}
+
+
 def mapping_source_id(item):
     """Mapping 实例只引用一块真实屏的成品，不独立解码或生成路由。"""
     return item.get("source_id") if item.get("type") == "instance" else item.get("id")
@@ -881,6 +1005,25 @@ def mapping_size(cfg, item):
     return effective_size(cfg, source)
 
 
+def prune_overlays(cfg):
+    """Drop invalid multi-route overlay links; the screen then outputs on its own."""
+    screens = [s for s in (cfg or {}).get("screens") or [] if isinstance(s, dict)]
+    by_id = {str(s.get("id") or ""): s for s in screens}
+    for s in screens:
+        ov = s.get("overlay")
+        if not isinstance(ov, dict):
+            continue
+        tid = str(ov.get("to") or "")
+        tgt = by_id.get(tid)
+        if not tid or tid not in by_id:
+            s.pop("overlay", None)
+            continue
+        if (s.get("type") not in ("main", "independent", "split") or tgt is None or tgt is s
+                or tgt.get("type") not in ("main", "independent", "split")
+                or overlay_would_cycle(cfg, str(s.get("id") or ""), tid)):
+            s.pop("overlay", None)
+
+
 def prune_mapping(cfg):
     """清理删屏后的引用；不为旧工程自动创建排序或复制项。"""
     items = mapping_screens(cfg)
@@ -888,6 +1031,7 @@ def prune_mapping(cfg):
         cfg["mapping_order"] = [item["id"] for item in items]
     if "mapping_copies" in cfg:
         cfg["mapping_copies"] = [item for item in items if item.get("type") == "instance"]
+    prune_overlays(cfg)
 
 
 def combined_size(cfg):
@@ -904,8 +1048,7 @@ def combined_size(cfg):
     x0 = y0 = 10 ** 9
     x1 = y1 = 0
     for s in layout_sources(cfg):
-        w, h = mapping_size(cfg, s)
-        x, y = _normalize_layout(s.get("layout"))
+        x, y, w, h = display_rect(cfg, s)
         x0, y0 = min(x0, x), min(y0, y)
         x1, y1 = max(x1, x + w), max(y1, y + h)
     if x1 <= 0 or y1 <= 0:
@@ -913,12 +1056,24 @@ def combined_size(cfg):
     return (max(16, x1), max(16, y1))
 
 
+def display_rect(cfg, screen, _seen=None):
+    """单路布局里屏幕旋转后的实际占用矩形（90/270 宽高互换，锚点仍为布局左上角）。"""
+    x, y, w, h = screen_rect(cfg, screen, _seen)
+    try:
+        rot = int(mapping_style(screen).get("rotate", 0) or 0)
+    except Exception:                                          # noqa: BLE001
+        rot = 0
+    if rot % 180:
+        w, h = h, w
+    return (x, y, w, h)
+
+
 def auto_layout(cfg, direction="h"):
     """把主屏 + 独立屏自动排开（边对边），返回 combined size。"""
     srcs = layout_sources(cfg)
     x = y = 0
     for s in srcs:
-        w, h = mapping_size(cfg, s)
+        _sx, _sy, w, h = display_rect(cfg, s)
         if s.get("mapping_locked"):
             lx, ly = _normalize_layout(s.get("layout"))
             x = max(x, lx + w if direction == "h" else ly + h)
@@ -932,8 +1087,7 @@ def auto_layout(cfg, direction="h"):
     # 自动排完后以包围盒为默认整合尺寸
     bw = bh = 0
     for s in srcs:
-        w, h = mapping_size(cfg, s)
-        lx, ly = s.get("layout") or [0, 0]
+        lx, ly, w, h = display_rect(cfg, s)
         bw, bh = max(bw, lx + w), max(bh, ly + h)
     cfg["combined_size"] = [max(16, bw or cw or 1280), max(16, bh or ch or 720)]
     return tuple(cfg["combined_size"])
@@ -976,7 +1130,7 @@ def screen_uv(cfg, screen, _seen=None):
             _seen.add(sid)
         src = source_screen(cfg, screen)
         return screen_uv(cfg, src, _seen) if src else [0.0, 0.0, 1.0, 1.0]
-    x, y, w, h = screen_rect(cfg, screen)
+    x, y, w, h = display_rect(cfg, screen)
     return _normalize_uv([x / cw, y / ch, (x + w) / cw, (y + h) / ch])
 
 

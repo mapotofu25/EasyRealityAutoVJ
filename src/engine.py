@@ -38,8 +38,8 @@ import build_up_timing
 import show_output
 import show_tick
 from layer_policy import (canvas_effect_layers, crop_src_rect as _crop_src_rect, dip_opacity, effect_target, glitch_rows,
-                          kv_transition, layer_solo_on_screen, layer_visible_on_screen, routed_layer_ids,
-                          screen_has_solo, screen_layer_state_same)
+                          kv_transition, layer_solo_on_screen, layer_visible_on_any_screen, layer_visible_on_screen,
+                          routed_layer_ids, screen_has_solo, screen_layer_state_same)
 from auto_pool import AUTO_POOL_SIZE, is_auto_candidate, least_recent_clips, record_auto_play
 from media_availability import MediaAvailability
 from beatgrid import GridClock
@@ -1913,12 +1913,16 @@ class AutoVJEngine(QObject):
         self._out_mode = "multi"
         self._screen_canvases = {}
         self._combined_canvas = None
+        self._overlay_cache = {"_tok": None, "items": {}}
+        self._overlay_pools = {}
+        self._overlay_pool_i = 0
         # ★ U7：按屏 override 的 color/postfx。跑某屏的调色时临时把参数换成它那份，
         #   跑完立刻复位（None = 用全局 self.cfg）。
         self._cp_cfg = None
         self._screen_cp_calls = 0      # 统计"这帧额外跑了几次按屏调色"（性能判据用）
         self._route_hb_t = 0.0         # 路由心跳上次落盘时刻（BUG-A 取证用，10s 一行）
         self._route_thumbs = {}
+        self._route_raw_thumbs = {}
         # ★ 2026-11-11（用户：多屏预览看起来不到 30 帧）：
         #   QImage.cacheKey() 在图像释放后可能被**复用**，GUI 用 cacheKey 判重会
         #   把新帧误判成旧帧（实测输出页只刷 ~10fps）。这里用单调递增的 rev
@@ -6133,7 +6137,7 @@ class AutoVJEngine(QObject):
         if now < float(getattr(lay, "_heal_next_t", 0.0) or 0.0):
             return
         lay._heal_next_t = now + _HEAL_CHECK_INTERVAL
-        if not getattr(lay, "visible", True):
+        if not AutoVJEngine._layer_runtime_visible(self, lay):
             return
         if not getattr(p, "_active", True):
             return
@@ -6226,7 +6230,7 @@ class AutoVJEngine(QObject):
         """
         if not self.running:
             return
-        if not getattr(lay, "visible", True):
+        if not AutoVJEngine._layer_runtime_visible(self, lay):
             return
         if not (0 <= lay.cur < len(lay.clips)):
             return
@@ -8846,7 +8850,7 @@ class AutoVJEngine(QObject):
     def cuesheet_wanted(self):
         """是否**有可见的码表图层**在等位置数据（小眼睛关掉 ⇒ 完全不检测）。"""
         for lay in (getattr(self, "layers", None) or []):
-            if getattr(lay, "is_cuesheet", False) and getattr(lay, "visible", True):
+            if getattr(lay, "is_cuesheet", False) and AutoVJEngine._layer_runtime_visible(self, lay):
                 return True
         return False
 
@@ -9075,7 +9079,7 @@ class AutoVJEngine(QObject):
             st.tick_pos = None
             # 逐层"本帧不接管"的原因（`layers=` 段逐层输出；全局 why 只取第一个，
             # 与旧行为一致，兼容既有日志解析）。
-            if not getattr(lay, "visible", True):
+            if not AutoVJEngine._layer_runtime_visible(self, lay):
                 lw = "hidden"
             elif self._cue_layer_foreign_song(lay):
                 # ★ 2026-12-01：别的层正在放的歌不属于本层码表 ⇒ 本层正常静默。
@@ -9164,7 +9168,7 @@ class AutoVJEngine(QObject):
             _now = time.perf_counter()
             _dark = False
             for lay in lays:
-                if (getattr(lay, "visible", True)
+                if (AutoVJEngine._layer_runtime_visible(self, lay)
                         and getattr(self._cue_state(lay), "rt", None) is not None
                         and not getattr(lay, "cs_active", False)
                         # ★ 2026-12-01：本层码表**不含**当前这首歌 ⇒ 静默是正常的，
@@ -9559,7 +9563,7 @@ class AutoVJEngine(QObject):
         for lay in self.layers:
             if getattr(lay, "is_kv", False) or getattr(lay, "is_cuesheet", False):
                 continue
-            if not getattr(lay, "visible", True):
+            if not AutoVJEngine._layer_runtime_visible(self, lay):
                 continue
             clips = getattr(lay, "clips", None) or []
             idx = getattr(lay, "cur", -1)
@@ -10982,9 +10986,11 @@ class AutoVJEngine(QObject):
             try:
                 _main = output_model.main_screen(self._out_cfg) if self._out_cfg else None
                 _disp = int((_main or {}).get("display", -2))
+                _ov_tids = set(output_model.overlay_targets(self._out_cfg))
+                _main_ov = str((_main or {}).get("id") or "") in _ov_tids
             except Exception:                                  # noqa: BLE001
-                _disp = -2
-            self._gpu_native = bool(_disp >= 0)
+                _disp, _main_ov = -2, False
+            self._gpu_native = bool(_disp >= 0 and not _main_ov)
             self._render_note("GPU 一屏一进程模式已启用 native=%s disp=%s"
                               % (self._gpu_native, _disp))
             if self._gpu_native:
@@ -11229,9 +11235,22 @@ class AutoVJEngine(QObject):
                                              or (render and kind == "split"))
             if _nd or engine_sends_sp:
                 need.add(sid)
-            if kind in ("split", "copy"):
+        # Multi-route overlays are composed in the parent: capture target and sources.
+        # 先纳入叠加目标/来源，再对 split/copy 源屏做闭包：只作为叠加源（或链式
+        # 中间屏）的切分屏，其源屏也必须触发子进程 capture。
+        for _tid, _ovs in output_model.overlay_targets(plan).items():
+            need.add(str(_tid))
+            need.update(str(s.get("id") or "") for s in _ovs)
+        changed = True
+        while changed:
+            changed = False
+            for _sid, _kind, _name, _sp, _nd in specs:
+                sid = str(_sid or "")
+                kind = str(_kind or "")
+                if kind not in ("split", "copy"):
+                    continue
                 # 切分屏/复制屏没有自己的渲染任务；只要引擎仍要消费它的画面时（Spout/NDI/
-                # Qt 输出窗/演出台预览卡片）就必须让源屏回传成品帧，防止源屏省读回或降频。
+                # Qt 输出窗/演出台预览卡片/叠加源）就必须让源屏回传成品帧。
                 if not (_sp or _nd or sid in need
                         or getattr(self, "_route_thumb_consumers", False)):
                     continue
@@ -11247,8 +11266,9 @@ class AutoVJEngine(QObject):
                             (output_model.main_screen(plan) or {}).get("id") or "")
                     except Exception:                          # noqa: BLE001
                         _srcid = ""
-                if _srcid:
+                if _srcid and _srcid not in need:
                     need.add(_srcid)
+                    changed = True
         return need
 
     _LEGACY_SID = "legacy_main"
@@ -11477,6 +11497,7 @@ class AutoVJEngine(QObject):
         # ★ 2026-12-01：原生显示接管某屏后，仍需为「引擎侧还要用到成品帧」的屏
         #   保留回传（切分屏裁源屏、NDI、Qt 输出窗）。详见 _render_engine_frame_sids。
         _need_sids = self._render_engine_frame_sids(_specs)
+        _overlay_tids = set(output_model.overlay_targets(plan))
         t0 = time.perf_counter()
         _rp = [0.0, 0.0, 0.0, 0.0] if os.environ.get("AUTOVJ_RENDER_PROFILE") else None
         _rpt = time.perf_counter()
@@ -11506,7 +11527,8 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": _msid, "screen": main, "canvas": self.canvas,
                              "layers": self._main_screen_layers(),
                              "main": True,
-                             "display": bool(_md >= 0),
+                             "display": bool(_md >= 0 and _msid not in _overlay_tids
+                                             and main.get("include", True) is not False),
                              "capture": bool(_single_mode
                                              or getattr(self, "_single_out_full", False)
                                              or _md < 0
@@ -11550,7 +11572,8 @@ class AutoVJEngine(QObject):
                 jobs.append({"sid": sid, "screen": s, "canvas": cv,
                              "layers": self._out_layers_by_ids(ids),
                              "main": False,
-                             "display": bool(_sd >= 0),
+                             "display": bool(_sd >= 0 and sid not in _overlay_tids
+                                             and s.get("include", True) is not False),
                              "capture": bool(_single_mode or _sd < 0 or sid in _need_sids),
                              "display_monitor": _sd if _sd >= 0 else 0,
                              "alpha": bool((getattr(self, "_screen_alpha", None)
@@ -11698,9 +11721,10 @@ class AutoVJEngine(QObject):
                     "alpha": bool(job["alpha"]),
                     "flash": int(_fa or 0),
                     # 主屏显示关闭时仍要合成并回传预览，只是不开原生窗。
-                    "display": bool(job.get("display")),
+                    "display": bool(job.get("display") and sid not in _overlay_tids),
                     # Single mode previews the assembled canvas in the parent.
-                    "preview": bool(job["main"] and not _single_mode),
+                    "preview": bool(job["main"] and not _single_mode
+                                    and sid not in _overlay_tids),
                     "thumbnail": bool(self._thumb_gate),
                     "thumb_w": int(_tw), "thumb_h": int(_th),
                     "display_monitor": int(job.get("display_monitor") or 0),
@@ -11711,15 +11735,18 @@ class AutoVJEngine(QObject):
                                     if job["main"] else "")),
                     "send_fps": _output_fps(self),
                     "spout": (str(sp_names.get(sid) or "")
-                              if sid in sp_sids and self.running else ""),
-                    "ndi": bool(sid in nd_sids and self.running),
+                              if sid in sp_sids and self.running
+                              and sid not in _overlay_tids else ""),
+                    "ndi": bool(sid in nd_sids and self.running
+                                and sid not in _overlay_tids),
                     "capture": bool(job.get("capture")),
                     # A direct independent output needs no CPU mirror unless
                     # the parent consumes it. Keep capture intent for fallback.
                     "direct_only": sid in direct_only,
                     "pipeline": (sp_names.get("__combined__" if _single_mode else sid)
                                  if self.running and not nd_sids and not getattr(self, "_single_out_full", False)
-                                 and not getattr(self, "_display_route_ids", None) else None),
+                                 and not getattr(self, "_display_route_ids", None)
+                                 and sid not in _overlay_tids else None),
                     "layers": desc, "lut": None,
                     "blackout": bool(getattr(self, "blackout", False))})
             if _rp is not None:
@@ -11995,6 +12022,7 @@ class AutoVJEngine(QObject):
 
     def _publish_render_preview(self, emit_preview=True):
         cli = getattr(self, "_render_client", None)
+        _overlay_groups = {}
         try:
             _th = {}
             _route_full = {}
@@ -12003,9 +12031,11 @@ class AutoVJEngine(QObject):
             #   `_single_out_full` 轮询，多路窗口模式（display=-1）拿不到成品帧，
             #   输出窗就是黑的。现在只要存在 Qt 显示路由就轮询 sink。
             _plan = getattr(self, "_out_cfg", None) or {}
+            _overlay_groups = output_model.overlay_targets(_plan)
             _need_full = bool(getattr(self, "_single_out_full", False)
                               or (getattr(self, "_display_route_ids", None) or set())
-                              or str(_plan.get("mode") or "multi") == "single")
+                              or str(_plan.get("mode") or "multi") == "single"
+                              or _overlay_groups)
             if not _need_full:
                 # display=None（切分屏默认没有物理输出）按 -2 处理，等价「窗口模式」，
                 # 需要成品帧；以前 `int(None)` 抛异常被吞，结果取决于遍历顺序。
@@ -12037,10 +12067,23 @@ class AutoVJEngine(QObject):
             self._cards_skipped = skip_cards
             if skip_cards:
                 self._thumb_gate = False
+            _raw_new = dict(getattr(self, "_route_raw_thumbs", None) or {})
+            _raw_changed = False
             for client_sid, _c in _clients.items():
                 if not skip_cards:
                     try:
-                        _th.update(_c.poll_thumbs() or {})
+                        _cth = _c.poll_thumbs() or {}
+                        if _cth:
+                            _raw_new.update(_cth)
+                            _raw_changed = True
+                        if _overlay_groups:
+                            # 子进程缩略图是未叠加的裸帧；目标屏的卡片缩略图
+                            # 只允许由下面叠加后的帧覆盖，否则每个未到缩略图
+                            # 节流点的 tick 都会把卡片刷回裸帧，叠加区来回闪。
+                            for _osid in list(_cth):
+                                if str(_osid) in _overlay_groups:
+                                    _cth.pop(_osid, None)
+                        _th.update(_cth)
                     except Exception:                  # noqa: BLE001
                         pass
                 if _need_full and (client_sid not in direct or client_sid in _disp_ids
@@ -12105,6 +12148,19 @@ class AutoVJEngine(QObject):
                         _sf = None
                     if _sf is not None and not _sf.isNull():
                         _df[_sid] = _sf
+                for _tsid in _overlay_groups:
+                    try:
+                        _base = (getattr(self, "_render_route_frames", None)
+                                 or {}).get(_tsid)
+                        if _base is None or _base.isNull():
+                            _sc = output_model.screen_by_id(_plan, _tsid)
+                            if _sc and str(_sc.get("type") or "") == "split":
+                                _base = self._split_route_frame(_plan, _tsid)
+                        _of = self._overlay_output_frame(_plan, _tsid, _base)
+                    except Exception:                  # noqa: BLE001
+                        _of = None
+                    if _of is not None and not _of.isNull():
+                        _df[_tsid] = _of
                 self._display_frames = _df
             # ★ 2026-11-30（用户：切分屏预览卡全黑）：渲染子进程只给
             #   `main`/`independent` 出 job，`type="split"` 没有自己的帧和缩略图；
@@ -12116,6 +12172,7 @@ class AutoVJEngine(QObject):
             if (bool(getattr(self, "_thumb_gate", True))
                     and bool(getattr(self, "_route_thumb_consumers", True))
                     and not bool(getattr(self, "_gui_covered", False))):
+                _raw_split = {}
                 for _sid, _kind, _name, _sp, _nd in self._route_specs():
                     if _kind != "split":
                         continue
@@ -12128,9 +12185,31 @@ class AutoVJEngine(QObject):
                                 _sf.width(), _sf.height(),
                                 max_side=_split_cap)
                             # 目标 ≥ 裁切尺寸时 `_preview_thumb` 只 copy，不放大。
-                            _th[_sid] = _preview_thumb(_sf, max(_sw, _sh))
+                            _raw_thumb = _preview_thumb(_sf, max(_sw, _sh))
+                            _th[_sid] = _raw_thumb
+                            if _sid in _overlay_groups:
+                                _raw_split[_sid] = _raw_thumb
                     except Exception:                  # noqa: BLE001
                         pass
+                if _raw_split:
+                    _raw_new.update(_raw_split)
+                    _raw_changed = True
+                for _tsid in _overlay_groups:
+                    try:
+                        _base = (getattr(self, "_render_route_frames", None)
+                                 or {}).get(_tsid)
+                        if _base is None or _base.isNull():
+                            _sc = output_model.screen_by_id(_plan, _tsid)
+                            if _sc and str(_sc.get("type") or "") == "split":
+                                _base = self._split_route_frame(_plan, _tsid)
+                        _of = self._overlay_output_frame(_plan, _tsid, _base)
+                        if _of is not None and not _of.isNull():
+                            _th[_tsid] = _preview_thumb(
+                                _of, self._preview_thumb_side(_of))
+                    except Exception:                  # noqa: BLE001
+                        pass
+            if _raw_changed:
+                self._route_raw_thumbs = _raw_new
             if _th:
                 # 子进程只回传「本 tick 有变化」的屏；直接整份替换会让没变化的
                 # 卡片黑一帧（切分屏缩略图也会丢）。与上一份合并更稳。
@@ -12142,6 +12221,26 @@ class AutoVJEngine(QObject):
             pass
         if not emit_preview:
             return False
+        if _overlay_groups:
+            try:
+                _main = output_model.main_screen(_plan) or {}
+                _msid = str(_main.get("id") or "")
+            except Exception:                                      # noqa: BLE001
+                _msid = ""
+            _psid = str(getattr(self, "_preview_route_id", "") or "")
+            _esid = _msid if _msid in _overlay_groups else (
+                _psid if _psid in _overlay_groups else "")
+            if _esid:
+                _base = (getattr(self, "_render_route_frames", None)
+                         or {}).get(_esid)
+                if _base is None or _base.isNull():
+                    _sc = output_model.screen_by_id(_plan, _esid)
+                    if _sc and str(_sc.get("type") or "") == "split":
+                        _base = self._split_route_frame(_plan, _esid)
+                _of = self._overlay_output_frame(_plan, _esid, _base)
+                if _of is not None and not _of.isNull():
+                    self._publish_gui_frame(_of)
+                return True
         if cli is None:
             return False
         if not getattr(self, "_single_out_full", False) and not _preview_emit_due(self, update=False):
@@ -12300,7 +12399,9 @@ class AutoVJEngine(QObject):
             except (TypeError, ValueError):
                 _disp = -2
             _native = bool(_disp >= 0 and
-                           str(os.environ.get("AUTOVJ_GPU_NATIVE", "1")) != "0")
+                           str(os.environ.get("AUTOVJ_GPU_NATIVE", "1")) != "0"
+                           and not output_model.overlay_screens(
+                               _plan, str((_main or {}).get("id") or "")))
             _title = str((_main or {}).get("name") or "Easy Reality Output")
             self._gpu_log("GPU 场景合成初始化：native=%s disp=%s plan=%s title=%s"
                           % (_native, _disp, bool(_plan), _title))
@@ -12780,6 +12881,10 @@ class AutoVJEngine(QObject):
         """无锁只读：{screen_id: QImage 缩略图}，给上方输出预览工作区。"""
         return self._route_thumbs
 
+    def latest_route_raw_thumbs(self):
+        """未叠加裸屏缩略图；多路输出画布用它按当前参数合成一次，避免重复叠加。"""
+        return getattr(self, "_route_raw_thumbs", None) or {}
+
     def latest_route_thumbs_rev(self):
         """缩略图批次号（每次 `_route_thumbs` 被替换 +1），供 GUI 判新帧。"""
         return int(getattr(self, "_route_thumb_rev", 0))
@@ -13044,6 +13149,29 @@ class AutoVJEngine(QObject):
                 sid = str(s.get("id") or "")
                 if sid:
                     shown.add(sid)
+        # 被覆盖时也不能把可见输出所依赖的叠加源/切分源停掉：
+        # 若源屏自己没有输出路由，以前会被当成隐藏屏，导致目标上叠加冻结/消失。
+        changed = True
+        while changed:
+            changed = False
+            for s in screens:
+                sid = str(s.get("id") or "")
+                if not sid or sid not in shown:
+                    continue
+                deps = []
+                for ov in output_model.overlay_screens(plan, sid):
+                    deps.append(str(ov.get("id") or ""))
+                if str(s.get("type") or "") in ("split", "copy"):
+                    try:
+                        _src = output_model.source_screen(plan, s)
+                    except Exception:                              # noqa: BLE001
+                        _src = None
+                    if _src is not None:
+                        deps.append(str(_src.get("id") or ""))
+                for did in deps:
+                    if did and did not in shown:
+                        shown.add(did)
+                        changed = True
         hidden = set()
         for s in screens:
             sid = str(s.get("id") or "")
@@ -13056,6 +13184,58 @@ class AutoVJEngine(QObject):
     def set_preview_route(self, sid):
         """选择本地输出窗口/主预览要显示哪一路（多路模式）。"""
         self._preview_route_id = str(sid or "")
+
+    def update_screen_layer_state(self, sid, layer_vis=None, solo_layer=None):
+        """轻量更新 _out_cfg 某屏的按屏显隐 / Solo（不加锁，不重建发送端）。
+
+        只复制被改的那块屏与 plan 顶层，整份替换引用，避免引擎忙时
+        `set_output_config` 等锁超时导致界面状态和实际画面不一致。
+        """
+        sid = str(sid or "")
+        if not sid:
+            return False
+        plan = getattr(self, "_out_cfg", None)
+        if not isinstance(plan, dict):
+            return False
+        screens = list(plan.get("screens") or [])
+        new_screens = []
+        changed = False
+        for scr in screens:
+            if not isinstance(scr, dict) or str(scr.get("id") or "") != sid:
+                new_screens.append(scr)
+                continue
+            ns = dict(scr)
+            if isinstance(layer_vis, dict):
+                lv = dict(ns.get("layer_vis") or {}) if isinstance(ns.get("layer_vis"), dict) else {}
+                for k, v in layer_vis.items():
+                    if v is None:
+                        lv.pop(str(k), None)
+                    else:
+                        lv[str(k)] = bool(v)
+                ns["layer_vis"] = lv
+            if solo_layer is not None:
+                ns["solo_layer"] = str(solo_layer or "")
+            new_screens.append(ns)
+            changed = True
+        if not changed:
+            return False
+        np_ = dict(plan)
+        np_["screens"] = new_screens
+        self._out_cfg = np_
+        return True
+
+    def _layer_runtime_visible(self, lay):
+        """图层在任一屏幕可见（单屏模式仅看主屏）；决定解码器/码表是否活跃。"""
+        try:
+            plan = getattr(self, "_out_cfg", None)
+            if plan:
+                all_ids = [str(getattr(l, "lid", "")) for l in (self.layers or [])]
+                return layer_visible_on_any_screen(plan, lay, all_ids)
+            active = output_model.active_config(getattr(self, "cfg", {}))
+            main = output_model.main_screen(active) if active else None
+            return layer_visible_on_screen(main, lay)
+        except Exception:                                      # noqa: BLE001
+            return bool(getattr(lay, "visible", True))
 
     def _out_layers_by_ids(self, ids):
         if ids is None:
@@ -13110,11 +13290,12 @@ class AutoVJEngine(QObject):
             _all_ids = [str(getattr(l, "lid", "")) for l in self.layers]
         except Exception:                                      # noqa: BLE001
             _all_ids = []
+        _overlaid = output_model.overlaid_ids(plan)
         for _s in (plan.get("screens") or []):
             _sid = str(_s.get("id") or "")
             if not _sid:
                 continue
-            _on = mapping or bool(_s.get("alpha", False))
+            _on = mapping or bool(_s.get("alpha", False)) or _sid in _overlaid
             _per[_sid] = _on
             _t = str(_s.get("type") or "")
             if _t in ("main", "copy"):
@@ -13204,12 +13385,23 @@ class AutoVJEngine(QObject):
         try:
             _pmain = output_model.main_screen(plan) if plan else None
             _pdisp = int((_pmain or {}).get("display", -2))
+            _ov_tids = set(output_model.overlay_targets(plan)) if plan else set()
+            _main_ov = str((_pmain or {}).get("id") or "") in _ov_tids
             if getattr(self, "_render_active", False):
-                _want_native = bool(_pdisp >= 0)
+                _want_native = bool(_pdisp >= 0 and not _main_ov)
+                _ov_changed = (_ov_tids != getattr(self, "_overlay_tids_seen", None))
+                self._overlay_tids_seen = set(_ov_tids)
                 if _want_native != bool(getattr(self, "_gpu_native", False)):
                     self._gpu_native = _want_native
                     try:
                         self.native_display_changed.emit(_want_native)
+                    except Exception:                      # noqa: BLE001
+                        pass
+                elif _ov_changed:
+                    # 叠加目标变化会让子进程释放/恢复原生显示；即使主屏
+                    # native 布尔没变，也要让 GUI 重新同步 Qt 输出窗。
+                    try:
+                        self.native_display_changed.emit(bool(self._gpu_native))
                     except Exception:                      # noqa: BLE001
                         pass
                 self._render_note("输出计划更新：render native=%s disp=%s"
@@ -13232,10 +13424,13 @@ class AutoVJEngine(QObject):
         _stage_sp = set()
         _maps = {}
         _render_on = bool(getattr(self, "_render_active", False))
+        _overlay_tids = set(output_model.overlay_targets(plan))
         if self._gpu_stage is not None or _render_on:
             try:
                 for _sid, _kind, _name, _sp, _nd in self._route_specs():
                     if not _sp:
+                        continue
+                    if str(_sid) in _overlay_tids:
                         continue
                     if _render_on and str(_kind or "") == "split":
                         # ★ 2026-12-01：一屏一进程渲染器只合成实体屏，没有切分屏
@@ -13257,6 +13452,8 @@ class AutoVJEngine(QObject):
         self._stage_spout_sids = _stage_sp
         self._sync_route_senders()
         self._route_frames.clear()
+        self._overlay_cache = {"_tok": None, "items": {}}
+        self._overlay_pools = {}
 
     def _route_specs(self):
         """返回当前需要发送/预览的路由：[(route_id, frame_kind, name, spout, ndi)]。"""
@@ -13402,8 +13599,7 @@ class AutoVJEngine(QObject):
             mw, mh = output_model.effective_size(plan, main)
             try:
                 self._cp_cfg = (output_model.effective_params(self.cfg, main)
-                                if ((main or {}).get("params")
-                                    and str((main or {}).get("type") or "") != "main")
+                                if (main or {}).get("params")
                                 else None)
             except Exception:                                  # noqa: BLE001
                 self._cp_cfg = None
@@ -13602,9 +13798,13 @@ class AutoVJEngine(QObject):
             # A full independent stack can differ from a main screen with
             # a restricted layer binding, custom order, or per-screen visible/solo overrides.
             _main = output_model.main_screen(plan)
+            _layers = getattr(self, "layers", None) if self is not None else None
+            if _layers is None:
+                _layers = [type("_L", (), {"lid": str(x), "visible": True, "solo": False})()
+                           for x in (all_ids or [])]
             return (set(routed_layer_ids(plan, s, all_ids)) == set(all_ids)
                     and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids)
-                    and screen_layer_state_same(plan, _main, s, self.layers))
+                    and screen_layer_state_same(plan, _main, s, _layers))
         except Exception:                                      # noqa: BLE001
             return False
 
@@ -13655,11 +13855,109 @@ class AutoVJEngine(QObject):
             # A full independent stack can differ from a main screen with
             # a restricted layer binding, custom order, or per-screen visible/solo overrides.
             _main = output_model.main_screen(plan)
+            _layers = getattr(self, "layers", None) if self is not None else None
+            if _layers is None:
+                _layers = [type("_L", (), {"lid": str(x), "visible": True, "solo": False})()
+                           for x in (all_ids or [])]
             return (set(routed_layer_ids(plan, s, all_ids)) == set(all_ids)
                     and set(routed_layer_ids(plan, None, all_ids)) == set(all_ids)
-                    and screen_layer_state_same(plan, _main, s, self.layers))
+                    and screen_layer_state_same(plan, _main, s, _layers))
         except Exception:
             return False
+
+    def _overlay_source_frame(self, plan, screen):
+        sid = str((screen or {}).get("id") or "")
+        if not sid:
+            return None
+        if getattr(self, "_render_active", False):
+            if str((screen or {}).get("type") or "") == "split":
+                try:
+                    frame = self._split_route_frame(plan, sid)
+                except Exception:                              # noqa: BLE001
+                    frame = None
+                return frame if frame is not None and not frame.isNull() else None
+            frame = (getattr(self, "_render_route_frames", None) or {}).get(sid)
+            return frame if frame is not None and not frame.isNull() else None
+        try:
+            frame = self._route_frame(plan, sid, str((screen or {}).get("type") or "independent"))
+        except Exception:                                      # noqa: BLE001
+            frame = self._screen_canvases.get(sid)
+        return frame if frame is not None and not frame.isNull() else None
+
+    def _overlay_output_frame(self, plan, sid, base, _depth=0):
+        """Multi-route: compose valid overlay screens onto a route's raw frame.
+
+        Overlay sources keep their own output route and may themselves be targets
+        of other screens (chains allowed, cycles rejected by output_model).
+        """
+        if base is None or base.isNull():
+            return base
+        if str((plan or {}).get("mode") or "multi") == "single":
+            return base
+        if _depth > 16:
+            return base
+        items = mapping_render.overlay_placements(plan, sid)
+        if not items:
+            return base
+        targets = set(output_model.overlay_targets(plan) or {})
+        frames = {}
+        for item in items:
+            src = output_model.screen_by_id(plan, item.source)
+            frame = self._overlay_source_frame(plan, src)
+            if frame is None:
+                continue
+            if item.source in targets:
+                frame = self._overlay_output_frame(plan, item.source, frame, _depth + 1)
+            if frame is not None and not frame.isNull():
+                frames[item.source] = frame
+        items = [it for it in items if it.source in frames]
+        if not items:
+            return base
+        # Cache only within one engine tick (show_tick.begin renews the token).
+        # Never key by Python id(): freed QImages reuse ids and returned stale
+        # frames, making overlaid previews flicker between old and new pictures.
+        tok = getattr(self, "_out_snap_token", None)
+        cache = getattr(self, "_overlay_cache", None)
+        if (not isinstance(cache, dict) or cache.get("_tok") is not tok
+                or not isinstance(cache.get("items"), dict)):
+            cache = {"_tok": tok, "items": {}}
+            self._overlay_cache = cache
+        citems = cache["items"]
+        try:
+            key = (str(sid), int(base.cacheKey()),
+                   tuple((it.source, int(frames[it.source].cacheKey())) for it in items))
+        except Exception:                                      # noqa: BLE001
+            key = None
+        hit = citems.get(key) if key is not None else None
+        if hit is not None and not hit.isNull():
+            return hit
+        pools = getattr(self, "_overlay_pools", None)
+        if pools is None:
+            pools = self._overlay_pools = {}
+        pool = pools.setdefault(str(sid), [])
+        idx = int(getattr(self, "_overlay_pool_i", 0)) + 1
+        self._overlay_pool_i = idx
+        fmt = (QImage.Format_ARGB32_Premultiplied if base.hasAlphaChannel()
+               else QImage.Format_RGB32)
+        slots = 8
+        cv = pool[idx % slots] if len(pool) >= slots else None
+        if (cv is None or cv.width() != base.width() or cv.height() != base.height()
+                or cv.format() != fmt):
+            cv = QImage(base.width(), base.height(), fmt)
+            if len(pool) < slots:
+                pool.append(cv)
+            else:
+                pool[idx % slots] = cv
+        p = QPainter(cv)
+        try:
+            p.setCompositionMode(QPainter.CompositionMode_Source)
+            p.drawImage(0, 0, base)
+        finally:
+            p.end()
+        mapping_render.compose(cv, items, frames, blit=None)
+        if key is not None:
+            citems[key] = cv
+        return cv
 
     def _build_combined(self, snap, render_frames=None):
         """Apply Mapping to the finished source frames only, once per tick."""
@@ -13964,19 +14262,31 @@ class AutoVJEngine(QObject):
         # multi
         self._phase_set("pub_frames")
         _hidden = set(getattr(self, "_hidden_sids", None) or ())
+        _overlay_tids = set(output_model.overlay_targets(plan))
+        raw_thumbs = {}
         for s in plan.get("screens") or []:
             sid = str(s.get("id") or "")
             if sid and sid in _hidden:
                 continue
-            frame = self._route_frame(plan, sid, str(s.get("type") or "independent"))
+            raw_frame = self._route_frame(plan, sid, str(s.get("type") or "independent"))
+            frame = raw_frame
+            if raw_frame is not None and sid in _overlay_tids:
+                frame = self._overlay_output_frame(plan, sid, raw_frame)
             if frame is not None:
                 frames[sid] = frame
                 if do_thumbs:
+                    if raw_frame is not None and sid in _overlay_tids:
+                        raw_thumbs[sid] = _preview_thumb(
+                            raw_frame, self._preview_thumb_side(raw_frame))
                     thumbs[sid] = _preview_thumb(frame, self._preview_thumb_side(frame))
                     try:
                         time.sleep(0)
                     except Exception:                      # noqa: BLE001
                         pass
+        if raw_thumbs:
+            _raw = dict(getattr(self, "_route_raw_thumbs", None) or {})
+            _raw.update(raw_thumbs)
+            self._route_raw_thumbs = _raw
         self._route_frames = frames
         self._phase_set("pub_disp")
         _disp = self._publish_display_frames(frames)
@@ -14137,10 +14447,12 @@ class AutoVJEngine(QObject):
                 _main_sid = str((output_model.main_screen(plan) or {}).get("id") or "")
             except Exception:                                  # noqa: BLE001
                 _main_sid = ""
+        _overlay_tids = set(output_model.overlay_targets(plan))
         _specs = self._route_specs()
         for _ri, (sid, kind, name, want_sp, want_nd) in enumerate(_specs):
             _staged = str(sid) in (getattr(self, "_stage_spout_sids", None) or set())
-            if _render and str(sid) in (getattr(self, "_render_job_sids", None) or set()):
+            if (_render and str(sid) in (getattr(self, "_render_job_sids", None) or set())
+                    and str(sid) not in _overlay_tids):
                 _staged = True      # 本 tick 已提交给子进程的屏：子进程负责直发 Spout
             if _staged and _render and str(kind or "") == "split":
                 # ★ 2026-12-01：渲染子进程没有切分屏的合成任务（见
@@ -14180,6 +14492,10 @@ class AutoVJEngine(QObject):
                 #   不能再无条件 `continue`，否则补丁形同虚设。
                 if kind == "split":
                     frame = self._split_route_frame(plan, sid)
+                if frame is None or frame.isNull():
+                    continue
+            if str(sid) in _overlay_tids:
+                frame = self._overlay_output_frame(plan, str(sid), frame)
                 if frame is None or frame.isNull():
                     continue
             # ★★ 2026-11-25：每条路由**只做一次**私有快照；同帧的多条路由
@@ -14442,7 +14758,7 @@ class AutoVJEngine(QObject):
 
     def _compose(self, snap):
         """主屏合成（保留旧入口）：主画布 + **主屏自己的**图层，允许 GPU 合成。"""
-        _plan = getattr(self, "_out_cfg", None)
+        _plan = getattr(self, "_out_cfg", None) or output_model.active_config(getattr(self, "cfg", {}))
         _main_scr = output_model.main_screen(_plan) if _plan else None
         self._compose_to(self.canvas, self._main_screen_layers(), snap, allow_gpu=True, screen=_main_scr)
 

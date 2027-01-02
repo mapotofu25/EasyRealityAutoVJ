@@ -43,11 +43,15 @@ def cover_pixmap(raw):
     source = QBuffer()
     source.setData(raw)
     source.open(QIODevice.ReadOnly)
-    reader = QImageReader(source, b"jpeg")
+    reader = QImageReader(source)
     size = reader.size()
-    if size.isEmpty() or max(size.width(), size.height()) > 512:
+    if size.isEmpty() or size.width() * size.height() > 16_777_216:
         return QPixmap()
-    return QPixmap.fromImage(reader.read())
+    if max(size.width(), size.height()) > 256:
+        size.scale(256, 256, Qt.KeepAspectRatio)
+        reader.setScaledSize(size)
+    image = reader.read()
+    return QPixmap() if image.isNull() else QPixmap.fromImage(image)
 
 
 def fmt(value, suffix=""):

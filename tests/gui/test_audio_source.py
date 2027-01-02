@@ -402,6 +402,26 @@ def test_octave_controls_placed_in_audio_card_header(audio_host, qtbot):
     dialog.reject()
 
 
+def test_octave_range_dialog_stays_above_audio_dialog(audio_host, qtbot):
+    from tempo_octave_controls import OctaveControls
+
+    host = audio_host
+    dialog = open_dialog(qtbot, host)
+    controls = OctaveControls(host)
+    dialog.add_octave_controls(controls)
+    controls.show()
+    controls.show_range()
+    qtbot.waitUntil(lambda: controls.range_dialog is not None and controls.range_dialog.isVisible())
+    range_dialog = controls.range_dialog
+    assert range_dialog.parent() is dialog
+    assert range_dialog.windowModality() == Qt.WindowModal
+    controls.show_range()
+    assert controls.range_dialog is range_dialog
+    range_dialog.reject()
+    qtbot.waitUntil(lambda: controls.range_dialog is None)
+    dialog.reject()
+
+
 def test_ersnd_old_ip_only_conflict_cancel(audio_host, qtbot, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
     host = audio_host

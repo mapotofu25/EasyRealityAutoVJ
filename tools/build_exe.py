@@ -119,6 +119,11 @@ cmd = [
     "--hidden-import", "output_studio",
     "--hidden-import", "ndi_out",
     "--hidden-import", "ndi_proc",
+    # ProDJ Link（CDJ / XDJ）DJ 数据源及其二进制协议解析（dj_live 内运行时导入）
+    "--hidden-import", "dj.adapters.prodjlink",
+    "--hidden-import", "prodjlink_protocol",
+    "--hidden-import", "prodjlink_net",
+    "--hidden-import", "construct",
     # ★ Spout 发送（2026-10-29 新增）：engine 里是 `import spout_out` 的**运行时**导入
     #   （和 ndi_out 一样包在 try 里），PyInstaller 静态分析扫不到 ⇒ 必须显式列出，
     #   否则包里 `import spout_out` 必失败 ⇒ Spout 输出整条静默失效（只剩退避日志）。

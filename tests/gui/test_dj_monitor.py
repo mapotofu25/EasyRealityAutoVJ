@@ -84,6 +84,19 @@ def test_direct_worker_can_shutdown_without_hardware(qtbot, mode, monkeypatch):
         qtbot.waitUntil(lambda: not source.thread.is_alive(), timeout=5000)
 
 
+def test_cover_pixmap_reads_png_and_large_artwork(qtbot):
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+    from dj_monitor import cover_pixmap
+    for fmt, size in (("JPEG", 200), ("PNG", 200), ("JPEG", 700), ("PNG", 700)):
+        image = QImage(size, size, QImage.Format_RGB32)
+        image.fill(QColor("red"))
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        assert image.save(buf, fmt)
+        assert not cover_pixmap(bytes(buf.data())).isNull()
+
+
 def test_source_dialog_preserves_legacy_assignment(qtbot):
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QComboBox, QDialog

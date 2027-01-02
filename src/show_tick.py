@@ -7,7 +7,11 @@ import math
 import os
 import time
 
-from layer_policy import effect_target
+import output_model
+from layer_policy import (effect_target, layer_solo_on_screen,
+                          layer_visible_on_any_screen,
+                          layer_visible_on_screen, routed_layer_ids,
+                          screen_has_solo)
 
 
 def begin(self):
@@ -202,6 +206,12 @@ def select_layers(self, snap, _song_guard, _prof_m, content_speed):
     #   ⚠ 只在 `lib_bpm > 0`（= 认到歌且库里有 BPM）时换基准；
     #     没认到歌时逐值同改前（仍走 `snap["bpm"]`）。
     speed = content_speed(snap, bool(self.cfg["auto"].get("bpm_speed_sync")))
+    try:
+        # 逐屏「视频速度跟随音乐」：缓存开/关两种基础倍速，按图层所在屏幕取用。
+        self._tick_speed_bpmsync = {True: content_speed(snap, True),
+                                    False: content_speed(snap, False)}
+    except Exception:                                          # noqa: BLE001
+        self._tick_speed_bpmsync = None
 
     # 非逐拍模式的按拍位切换
     if (self.running and not _no_auto_switch and not _standby and not _song_guard
@@ -247,6 +257,41 @@ def update_players(self, snap, speed, _standby):
     #   与 `_compose` 里的 `hide_silent` 同帧同值，避免 hide 和 pause 的时机不一致。
     silent_now = self._silent_now_debounced
     out_ids = self._output_layer_ids()
+    all_ids = [str(getattr(l, "lid", "")) for l in self.layers]
+    _plan = getattr(self, "_out_cfg", None)
+    _main_scr = None
+    try:
+        if not _plan:
+            _active = output_model.active_config(getattr(self, "cfg", {}))
+            _main_scr = output_model.main_screen(_active) if _active else None
+    except Exception:                                          # noqa: BLE001
+        _main_scr = None
+    _screen_sync = []
+    _main_sync = None
+    try:
+        if _plan:
+            _hidden = set(getattr(self, "_hidden_sids", None) or ())
+            for _scr in (_plan.get("screens") or []):
+                if not isinstance(_scr, dict):
+                    continue
+                if str(_scr.get("type") or "") not in ("main", "independent"):
+                    continue
+                if _scr.get("include", True) is False:
+                    continue
+                if str(_scr.get("id") or "") in _hidden:
+                    continue
+                _ids = set(routed_layer_ids(_plan, _scr, all_ids))
+                _eff = output_model.effective_params(getattr(self, "cfg", {}), _scr)
+                _screen_sync.append(
+                    (_scr, _ids, bool(((_eff.get("auto") or {}).get(
+                        "bpm_speed_sync", True)))))
+        else:
+            # 普通演出台（未启用多屏）面板编辑的是全局值，引擎也必须读全局。
+            _main_sync = bool((self.cfg.get("auto") or {}).get(
+                "bpm_speed_sync", True))
+    except Exception:                                          # noqa: BLE001
+        _screen_sync, _main_sync = [], None
+    _spd_map = getattr(self, "_tick_speed_bpmsync", None)
     _sync_shared = getattr(self, "_sync_shared_player_key", None)
     players_by_id = {}
     want_active = {}
@@ -259,13 +304,19 @@ def update_players(self, snap, speed, _standby):
                 pass
         # ★★ 活跃标记必须按**身份**遍历 `cache ∪ {lay.player, lay.prev_player}`，
         #   不能只遍历 `lay.cache`：`lay.player` 并不保证在缓存里。
+        # 按屏显隐：任一屏可见（单屏模式看主屏）就保持解码器活跃。
+        try:
+            vis_any = (layer_visible_on_any_screen(_plan, lay, all_ids)
+                       if _plan else layer_visible_on_screen(_main_scr, lay))
+        except Exception:                                      # noqa: BLE001
+            vis_any = bool(getattr(lay, "visible", True))
         # Hidden layers cannot finish a transition in compose. Release their decoders here.
-        if not bool(getattr(lay, "visible", True)):
+        if not vis_any:
             try:
                 lay.trans_active = False
             except Exception:
                 pass
-        vis_now = (bool(getattr(lay, "visible", True))
+        vis_now = (vis_any
                    or bool(getattr(lay, "trans_active", False)))
         # 不在这份输出配置里的层（单屏下属于其他屏幕）既不合成也不解码。
         if str(getattr(lay, "lid", "")) not in out_ids:
@@ -278,8 +329,31 @@ def update_players(self, snap, speed, _standby):
             vis_now = False
         if effect_target(lay) and getattr(lay, "hide_silent", False) and silent_now:
             vis_now = False
+        # 逐屏「视频速度跟随音乐」：取本层可见屏幕的生效设置；多屏共用同一层时
+        # 任一可见屏开启即跟随（单解码器无法同时用两种速度）。
+        _lay_sync = None
+        if _screen_sync:
+            _lid = str(getattr(lay, "lid", "") or "")
+            _vals = []
+            for _sc, _ids, _s in _screen_sync:
+                if _lid not in _ids or _op_now <= 0.002:
+                    continue
+                if not layer_visible_on_screen(_sc, lay):
+                    continue
+                _stack = [ls for ls in self.layers
+                          if str(getattr(ls, "lid", "") or "") in _ids]
+                if screen_has_solo(_sc, _stack) and not layer_solo_on_screen(_sc, lay):
+                    continue
+                _vals.append(bool(_s))
+            if _vals:
+                _lay_sync = any(_vals)
+        if _lay_sync is None:
+            _lay_sync = (_main_sync if _main_sync is not None
+                         else bool(self.cfg["auto"].get("bpm_speed_sync", True)))
+        _base_speed = (_spd_map.get(bool(_lay_sync), speed)
+                       if isinstance(_spd_map, dict) else speed)
         # Kv 待机层不受 BPM 速度同步影响（保持原速播放）
-        lsp = 1.0 if getattr(lay, "is_kv", False) else speed
+        lsp = 1.0 if getattr(lay, "is_kv", False) else _base_speed
         lay_speed = max(0.1, min(4.0, lsp * float(getattr(lay, "speed", 1.0) or 1.0)))
         seen_in_lay = set()
         for p in list((getattr(lay, "cache", None) or {}).values()) + [lay.player, lay.prev_player]:

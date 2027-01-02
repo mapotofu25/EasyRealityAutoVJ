@@ -211,6 +211,7 @@ def test_metadata_waits_for_claim_and_retries_after_failure():
     adapter._number = 1
     adapter.handle_packet(status_packet(), ADDR, now=2.0)
     assert adapter._meta_queue.get_nowait()[0] == 2
+    adapter._meta_pending.clear()
     adapter.handle_packet(status_packet(), ADDR, now=2.2)
     assert adapter._meta_queue.empty()
     adapter.handle_packet(status_packet(), ADDR, now=2.6)
@@ -230,6 +231,52 @@ def test_claim_becomes_ready_early_when_two_players_are_announcing():
     assert adapter._claim_ready(1.2)
     adapter.handle_packet(second, ("192.168.31.110", 50000), now=0.0)
     assert adapter._claim_ready(0.3)
+
+
+def test_inflight_metadata_request_is_not_enqueued_again():
+    hub = DjHub("s", "prodjlink", clock=lambda: 1.0)
+    adapter = ProDjLinkAdapter(hub, metadata=True, artwork=False, clock=lambda: 1.0)
+    adapter._claimed = True
+    adapter._number = 1
+    adapter._devices[2] = {"ip": "192.168.31.110"}
+    adapter.handle_packet(status_packet(), ADDR, now=1.0)
+    adapter.handle_packet(status_packet(), ADDR, now=1.6)
+    adapter.handle_packet(status_packet(), ADDR, now=2.6)
+    assert adapter._meta_queue.qsize() == 1
+    assert adapter._meta_pending[2] == (2, 3, 101, 1)
+
+
+def test_metadata_worker_survives_unexpected_error_and_keeps_running():
+    hub = DjHub("s", "prodjlink", clock=lambda: 1.0)
+    adapter = ProDjLinkAdapter(hub, metadata=True, artwork=False, clock=lambda: 1.0)
+    calls = []
+
+    def fake_fetch(ip, slot, track_id, track_type):
+        calls.append(track_id)
+        if len(calls) == 1:
+            raise TypeError("bad dbserver reply")
+        return {"title": "Next Song", "artist": "Artist", "duration": 200.0}
+
+    adapter._fetch_metadata = fake_fetch
+    first_key = (2, 3, 101, 1)
+    second_key = (2, 3, 202, 2)
+    adapter._meta_pending[2] = first_key
+    adapter._meta_queue.put((2, first_key, "127.0.0.1", 3, 101, 1))
+    adapter._meta_queue.put((2, second_key, "127.0.0.1", 3, 202, 2))
+    worker = threading.Thread(target=adapter._metadata_worker, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while adapter._meta.get(2) is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert worker.is_alive()
+        assert adapter._meta[2][0] == second_key
+        assert adapter._meta[2][1]["title"] == "Next Song"
+        assert adapter.stats["meta_fail"] == 1
+        assert not adapter._meta_pending
+    finally:
+        adapter._stop.set()
+        worker.join(1.0)
 
 
 class FakeDbServer:

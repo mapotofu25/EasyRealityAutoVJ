@@ -184,16 +184,33 @@ def test_transform_crop_and_reset_between_placements():
         for col in range(16):
             frames["a"].setPixelColor(col, row, QColor("green"))
     a, b = cfg["screens"]
-    a["mapping"] = {"flip_x": True, "rotate": 90}
+    a["mapping"] = {"flip_x": True}
     b["layout"] = [20, 0]
     b["mapping"] = {"size": [12, 16]}
     output = tick(host)
     assert output.pixelColor(4, 1) == QColor("red")
-    assert output.pixelColor(4, 14) == QColor("green")
+    assert output.pixelColor(18, 14) == QColor("green")
     assert output.pixelColor(24, 1) == QColor("blue")
     a["mapping"] = {"crop": [50, 0, 0, 0]}
     host._plan_rev_ready += 1
-    assert tick(host).pixelColor(4, 14) == QColor("red")
+    assert tick(host).pixelColor(18, 14) == QColor("red")
+    # 90° rotation swaps the footprint (16x32 at 0,0) without stretching;
+    # single-route and multi-route share the same mapping renderer.
+    cfg["combined_size"] = [32, 32]
+    host._combined_canvas = image("black", 32, 32)
+    _f = QImage(32, 32, QImage.Format_ARGB32_Premultiplied)
+    _f.fill(QColor("black"))
+    host._combined_pool = [_f]
+    a["layout"] = [0, 0]
+    a["mapping"] = {"rotate": 90}
+    b["include"] = False
+    host._plan_rev_ready += 1
+    out = tick(host)
+    assert out.pixelColor(4, 4) == QColor("green")
+    assert out.pixelColor(12, 12) == QColor("green")
+    assert out.pixelColor(4, 28) == QColor("red")
+    assert out.pixelColor(12, 28) == QColor("red")
+    assert out.pixelColor(20, 16).alpha() == 0
 
 
 @pytest.mark.gui

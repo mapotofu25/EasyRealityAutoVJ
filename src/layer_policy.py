@@ -92,6 +92,27 @@ def screen_has_solo(screen, layers):
     return any(layer_solo_on_screen(screen, lay) for lay in (layers or ()))
 
 
+def layer_visible_on_any_screen(plan, layer, all_ids):
+    """任一可编辑屏幕（主屏/独立屏）按自己的显隐状态可见即为 True。
+
+    用于播放器活跃判定和码表运行时：图层本体 visible=False 但被复用到
+    另一块屏并点亮小眼睛时，解码器和码表仍须继续运行。
+    """
+    lid = str(getattr(layer, "lid", "") or "")
+    screens = [s for s in ((plan or {}).get("screens") or [])
+               if isinstance(s, dict) and str(s.get("type") or "") in ("main", "independent")]
+    if not screens or not lid:
+        return bool(getattr(layer, "visible", True))
+    ids = [str(x) for x in (all_ids or ())]
+    for scr in screens:
+        if lid not in set(routed_layer_ids(plan, scr, ids)):
+            continue
+        eff = layer_source(plan, scr) or scr
+        if layer_visible_on_screen(eff, layer):
+            return True
+    return False
+
+
 def screen_layer_state_same(plan, main, screen, all_layers):
     """主屏与目标独立屏是否具有完全一致的图层顺序、逐层可见性与 Solo 状态。"""
     all_ids = [str(getattr(l, "lid", "")) for l in (all_layers or ())]

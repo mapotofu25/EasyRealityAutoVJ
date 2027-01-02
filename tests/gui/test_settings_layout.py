@@ -102,18 +102,27 @@ def test_spectrum_toggle_on_source_screen(qtbot, config_factory, mode):
     panel.show()
     ctrl._reload_screen_params_ui()
     box, slider = panel.spectrum_on, panel.spectrum_level
-    global_fx = cfg["postfx"]["effects"]["spectrum"]
+    global_fx = dict(cfg["postfx"]["effects"]["spectrum"])
     assert not global_fx["on"] and not box.isChecked()
+    # Main screen now has its own override in multi-screen params; global stays untouched.
     qtbot.mouseClick(box, Qt.LeftButton, pos=QPoint(8, box.height() // 2))
-    assert global_fx["on"] and box.isChecked() and slider.isVisible()
+    assert box.isChecked() and slider.isVisible()
+    assert cfg["postfx"]["effects"]["spectrum"] == global_fx
+    assert om.effective_params(cfg.data, main)["postfx"]["effects"]["spectrum"]["on"] is True
     slider.setValue(71)
+    assert om.effective_params(cfg.data, main)["postfx"]["effects"]["spectrum"]["level"] == 71
+    # Independent side screen does NOT inherit main's override.
     host.output_studio.selected_id = side["id"]
     ctrl._reload_screen_params_ui()
-    assert box.isChecked() and slider.value() == 71
+    assert not box.isChecked() and slider.isHidden()
+    qtbot.mouseClick(box, Qt.LeftButton, pos=QPoint(8, box.height() // 2))
+    assert box.isChecked() and slider.isVisible()
     slider.setValue(24)
+    # Toggling side off keeps main enabled and leaves global unchanged.
     qtbot.mouseClick(box, Qt.LeftButton, pos=QPoint(8, box.height() // 2))
     assert not box.isChecked() and slider.isHidden()
-    assert global_fx["on"] and global_fx["level"] == 71
+    assert om.effective_params(cfg.data, main)["postfx"]["effects"]["spectrum"]["on"] is True
+    assert cfg["postfx"]["effects"]["spectrum"] == global_fx
     host.output_studio.selected_id = split["id"]
     ctrl._reload_screen_params_ui()
     assert not box.isChecked() and not box.isEnabled()
@@ -122,12 +131,46 @@ def test_spectrum_toggle_on_source_screen(qtbot, config_factory, mode):
     assert box.isChecked() and slider.value() == 71
     qtbot.mouseClick(box, Qt.LeftButton, pos=QPoint(8, box.height() // 2))
     ctrl._reload_screen_params_ui()
-    assert not global_fx["on"] and not box.isChecked() and slider.isHidden()
+    assert not box.isChecked() and slider.isHidden()
+    assert cfg["postfx"]["effects"]["spectrum"] == global_fx
     cfg.quiesce()
     saved = config_factory()
     restored = om.screen_by_id(om.active_config(saved), side["id"])
-    assert saved["postfx"]["effects"]["spectrum"] == {"on": False, "level": 71}
+    restored_main = om.main_screen(om.active_config(saved))
+    assert saved["postfx"]["effects"]["spectrum"] == global_fx
+    assert om.effective_params(saved, restored)["postfx"]["effects"]["spectrum"]["on"] is False
     assert om.effective_params(saved, restored)["postfx"]["effects"]["spectrum"]["level"] == 24
+    assert om.effective_params(saved, restored_main)["postfx"]["effects"]["spectrum"]["level"] == 71
+
+
+@pytest.mark.parametrize("mode", ["single", "multi"])
+def test_bpm_speed_sync_is_per_screen_including_main(qtbot, config_factory, mode):
+    from settings_output_controller import SettingsOutputController
+    import output_model as om
+    cfg = config_factory()
+    plan = om.new_config("Demo")
+    plan["mode"] = mode
+    main = om.main_screen(plan)
+    side = om._new_screen("Side", "independent", 640, 360, "#123456")
+    plan["screens"].append(side)
+    cfg["output"].update(configs=[plan], active_config=plan["id"], multi_enabled=True)
+    global_before = bool(cfg["auto"].get("bpm_speed_sync", True))
+    host = SettingsHost(cfg)
+    host.output_studio = SimpleNamespace(selected_id=main["id"])
+    host.engine.set_output_config = lambda plan: None
+    ctrl = SettingsOutputController(host)
+    for key in ("_params_target_screen", "_multi_ui_active", "engine_cfg", "store_screen_param"):
+        setattr(host, key, getattr(ctrl, key))
+    host.engine_cfg("auto", "bpm_speed_sync", not global_before)
+    assert bool(om.effective_params(cfg.data, main)["auto"]["bpm_speed_sync"]) is (not global_before)
+    assert bool(cfg["auto"].get("bpm_speed_sync", True)) is global_before
+    # Side still inherits global, unaffected by main's override.
+    assert bool(om.effective_params(cfg.data, side)["auto"]["bpm_speed_sync"]) is global_before
+    host.output_studio.selected_id = side["id"]
+    host.engine_cfg("auto", "bpm_speed_sync", not global_before)
+    assert bool(om.effective_params(cfg.data, side)["auto"]["bpm_speed_sync"]) is (not global_before)
+    assert bool(om.effective_params(cfg.data, main)["auto"]["bpm_speed_sync"]) is (not global_before)
+    assert bool(cfg["auto"].get("bpm_speed_sync", True)) is global_before
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])

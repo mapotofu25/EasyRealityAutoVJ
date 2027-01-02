@@ -1273,6 +1273,7 @@ ZH2EN = {
     "筛选后 {} / {} 首": "Filtered: {} / {}",
     # ==================== ASIO 低延迟输入 ====================
     "ASIO（低延迟）": "ASIO (low latency)",
+    "正在检测 ASIO 驱动…": "Detecting ASIO driver…",
     "不可用：": "Unavailable: ",
     "绕过系统混音器直连声卡驱动，延迟 1~10ms。"
     "⚠ 同一驱动同时只允许一个程序使用 —— VirtualDJ / DAW 占着时会连不上，"
@@ -2305,4 +2306,40 @@ ZH2EN.update({
     "已标记 Build Up 演出：{} 段": "Build Up performance markers: {}",
     "曲库扫描完成": "Music library scan complete",
     "本次成功扫描 {} 首，其中 {} 首带有 Build Up 演出标记。": "Scanned {} songs successfully, including {} with Build Up performance markers.",
+})
+
+ZH2EN.update({
+    "该屏还没有图层 —— 点「+ 图层」新建，或点「复用」引用已有图层": "This screen has no layers yet — click “+ Layer” to create one, or “Reuse” to reference existing layers",
+    "初始图层": "Initial layers",
+    "空图层（不显示任何图层）": "Empty (show no layers)",
+    "复用主屏图层（不含码表）": "Reuse main screen layers (without cue sheet)",
+    "复用主屏全部图层": "Reuse all main screen layers",
+    "复用表示与主屏幕共享同一批图层（同帧同步、零额外解码），创建后仍可单独增删差异层。": "Reuse shares the same layers with the main screen (frame-synced, no extra decoding); after creation you can still add or remove individual layers.",
+    "独立屏幕可从空图层开始，或一键复用主屏图层后再单独增删（如去掉码表、叠加副屏专属文字）。": "An independent screen can start with no layers, or reuse the main screen's layers in one click and then adjust them (for example, remove the cue sheet or overlay extra text).",
+    "复用": "Reuse",
+    "从其他屏幕复用已有图层（共享画面与素材进度，零额外解码）": "Reuse existing layers from another screen (shares visuals and clip progress, no extra decoding)",
+    "显示/隐藏（点亮=显示中；多屏复用图层按屏幕独立控制）": "Show/hide (lit = visible; reused layers are controlled per screen)",
+    "Solo：只显示本图层（多屏模式下按当前屏幕独立控制）": "Solo: show only this layer (per-screen in multi-screen mode)",
+    "已复用到 {} 个屏幕：{}\n共享同一图层实例与显存纹理，修改素材/透明度/混合模式将同步生效。": "Reused on {} screens: {}\nShares the same layer instance and GPU texture; changes to clips, opacity, or blend mode apply everywhere.",
+    "复用图层到「{}」": "Reuse layers on “{}”",
+    "勾选要在本屏显示的图层（与原屏共享同一图层，切换素材与进度严格同步、零额外解码）：": "Check the layers to show on this screen (shared with the original screen, clips and progress stay in sync, no extra decoding):",
+    "同步主屏（不含码表）": "Sync main screen (without cue sheet)",
+    "同步主屏全部": "Sync all main screen layers",
+    "未挂载": "Not attached",
+    "显示到屏幕（图层复用）": "Show on screen (layer reuse)",
+    "勾选后本图层将同步显示在该屏幕（共享同一实例、零额外解码）": "When checked, this layer will also show on that screen (shared instance, no extra decoding)",
+    "仅从本屏移除": "Remove from this screen only",
+    "只把本图层从当前屏幕隐藏移除，其他复用此图层的屏幕不受影响": "Hide/remove this layer from the current screen only; other screens reusing it are unaffected",
+    "只显示本层（多屏模式下仅对当前屏幕生效）": "Show only this layer (applies to the current screen only in multi-screen mode)",
+    "彻底删除图层（影响 {} 屏）": "Delete layer permanently (affects {} screens)",
+    "确认彻底删除共享图层": "Confirm permanent deletion of shared layer",
+    "图层「{}」当前被 {} 个屏幕共用（{}）。\n彻底删除后所有屏幕都会失去该图层；如果只想从某一块屏隐藏，请用右键「仅从本屏移除」。\n\n确定要彻底删除吗？": "Layer “{}” is shared by {} screens ({}).\nDeleting it permanently removes it from all screens; to hide it on one screen only, use “Remove from this screen only”.\n\nDelete permanently?",
+})
+
+
+ZH2EN.update({
+    "选一个目标屏后，本屏画面叠到它的输出上（本屏仍保留自己的输出）；位置/透明度等可在下方或「输出画布」调整。": "Pick a target screen: this screen is also drawn onto its output while keeping its own output; adjust position/opacity below or in Output Canvas.",
+    "切分/复制屏由源屏派生，不单独设置叠加；主屏和独立屏可互相叠加。": "Split/copy screens derive from their source and do not set overlays; main and independent screens can overlay each other.",
+    "选「叠加到」把本屏画面盖到目标输出上（本屏仍保留自己的输出）；需开启本屏透明背景。": "Choose “Overlay onto” to draw this screen onto a target output (this screen keeps its own output); enable a transparent background for this screen.",
+    "叠加到「%s」（本屏仍保留自己的输出）；尺寸 0 表示用源屏尺寸。": "Overlay onto “%s” (this screen keeps its own output); size 0 uses the source screen size.",
 })

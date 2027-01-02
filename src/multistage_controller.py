@@ -539,7 +539,13 @@ class MultiStageController:
                 for _i in range(hdr.count()):
                     _w = hdr.itemAt(_i).widget()
                     if _w is not None:
-                        _w.setFixedHeight(min(24, max(20, int(_w.sizeHint().height()))))
+                        _w.setFixedHeight(24)
+                        # 全局 QSS 的 QPushButton min-height:26+padding 会把 24px
+                        # 的块头按钮撑出分配区，按钮底部/文字被裁；块头按钮改用紧凑
+                        # 内边距并取消额外 min-height，与 24px 行高一致。
+                        if isinstance(_w, QPushButton):
+                            _w.setStyleSheet(
+                                "QPushButton{min-height:0;max-height:22px;padding:0 8px;}")
                 panel.layout().setContentsMargins(2, 1, 2, 1)
                 panel.layout().setSpacing(1)
                 blk.layout().setContentsMargins(2, 1, 2, 1)
@@ -588,7 +594,11 @@ class MultiStageController:
                 cur.add(lid)
             else:
                 cur.discard(lid)
-            screen["layers"] = [x for x in all_ids if x in cur]
+            _new_layers = [x for x in all_ids if x in cur]
+            screen["layers"] = _new_layers
+            _prune = getattr(_mw, "_prune_screen_layer_state", None)
+            if callable(_prune):
+                _prune(screen, _new_layers)
             _mw.output_studio.apply()
         except Exception:                                         # noqa: BLE001
             pass
@@ -2111,9 +2121,10 @@ class MultiStageController:
         kind = current.get("type", "main")
         _mw.btn_follow_global.setVisible(kind == "independent" and bool(current.get("params")))
         _mw.settings._sections["演出行为"].setVisible(kind not in ("split", "copy"))
-        # Beat clock and playback speed are shared by all outputs.
+        # Beat clock is shared; video speed sync can be set per main/independent screen.
         _mw.settings.chk_beat_grid.setVisible(kind == "main")
-        _mw.settings.bpm_sync.setVisible(kind == "main")
+        _mw.settings.bpm_sync.setVisible(kind in ("main", "independent"))
+        _mw.settings.bpm_sync.setEnabled(kind in ("main", "independent"))
         _mw.settings.mode_combo.setEnabled(kind not in ("split", "copy"))
         _mw.settings.chk_beat_grid.setEnabled(kind == "main")
         # ★ BUG-D：选中屏变了 ⇒ 把右侧面板回填成该屏的**生效值**
